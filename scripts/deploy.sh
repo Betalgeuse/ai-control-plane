@@ -64,6 +64,12 @@
 #                           checkout of it, so VPC Service Controls perimeters that restrict Cloud Storage do not stop
 #                           the build)
 #   --skip-preflight-blockers  Continue even when the organization policy preflight finds blockers
+#   --preflight-only        Run every pre-install check read-only (caller roles, billing, Caps API health, organization
+#                           policies, VPC Service Controls), write the install report and exit: 0 ready, 1 warnings,
+#                           2 blocked. Nothing is created or changed (get approvals before install day)
+#   --report-format md|json Install report format (default md): install-report-YYYYMMDD-HHMM.md in the directory the
+#                           command was started from, written on success, on blockers and on any error
+#   --lang ko|en            Language of the install report and its terminal summary (default ko)
 #   --config FILE           Read settings from FILE (CLI flags override FILE values)
 #   --dry-run               Print commands that would run without changing anything
 #   -y, --yes               Accepted for scripts/install.sh compatibility (deploy.sh never prompts)
@@ -73,6 +79,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# The install report goes to the directory the command was started from (install.sh passes it on).
+export INSTALL_GUIDE_REPORT_DIR="${INSTALL_GUIDE_REPORT_DIR:=$PWD}"
 cd "$ROOT" 2>/dev/null || cd /tmp
 # shellcheck source=lib/common.sh
 source "$ROOT/scripts/lib/common.sh"
@@ -109,6 +117,7 @@ CLI_VPC_EGRESS=""
 CLI_PREFLIGHT_STRICT=""
 CLI_IMAGE=""
 CLI_WORKER_POOL=""
+PREFLIGHT_ONLY=0
 
 # Prints the comment block at the top of this file (every line after the shebang up to `set -euo pipefail`).
 usage() { awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"; exit "${1:-0}"; }
@@ -117,6 +126,8 @@ need_arg() { [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || die "$1 needs a value";
 normalize_cli_args "$@"
 set -- ${NORMALIZED_ARGS[@]+"${NORMALIZED_ARGS[@]}"}
 ORIG_ARGS=("$@")
+# Install result report + administrator hand-off guide (written when this run ends, whatever the outcome).
+guide_init acp deploy "$@"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --config) need_arg "$@"; CONFIG="$2"; CONFIG_EXPLICIT=1; shift 2 ;;
@@ -160,11 +171,19 @@ while [[ $# -gt 0 ]]; do
     --auto-discover-projects) CLI_SCAN_ALL="true"; shift ;;
     --no-auto-discover-projects) CLI_SCAN_ALL="false"; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
+    --preflight-only) PREFLIGHT_ONLY=1; DRY_RUN=1; shift ;;
+    --report-format|--lang) need_arg "$@"; shift 2 ;;
     -y|--yes) shift ;;
     -h|--help) usage 0 ;;
     *) echo "unknown argument: $1" >&2; usage 2 ;;
   esac
 done
+
+if [[ "$PREFLIGHT_ONLY" == "1" ]]; then
+  guide_mode preflight
+elif [[ "$DRY_RUN" == "1" ]]; then
+  guide_mode dry-run
+fi
 
 # Multi-project orchestration: invoke this script once per project and print a combined summary.
 if [[ -n "$CLI_PROJECTS" ]]; then
@@ -172,6 +191,7 @@ if [[ -n "$CLI_PROJECTS" ]]; then
   SUMMARY_LINES=()
   FORWARD_ARGS=()
   idx=0
+  multi_rc=0
   while [[ $idx -lt ${#ORIG_ARGS[@]} ]]; do
     arg="${ORIG_ARGS[$idx]}"
     if [[ "$arg" == "--projects" || "$arg" == "--project" ]]; then
@@ -187,9 +207,20 @@ if [[ -n "$CLI_PROJECTS" ]]; then
     log "========================================================================"
     log "Multi-project deployment target: ${pid}"
     log "========================================================================"
-    "$0" --project "$pid" ${FORWARD_ARGS[@]+"${FORWARD_ARGS[@]}"}
+    _child_rc=0
+    "$0" --project "$pid" ${FORWARD_ARGS[@]+"${FORWARD_ARGS[@]}"} || _child_rc=$?
+    if [[ "$_child_rc" != "0" ]]; then
+      # --preflight-only checks every project and exits with the worst result; an install stops at the first failure.
+      [[ "$PREFLIGHT_ONLY" == "1" ]] || exit "$_child_rc"
+      [[ "$_child_rc" -gt "$multi_rc" ]] && multi_rc="$_child_rc"
+    fi
     SUMMARY_LINES+=("${pid}")
   done
+  guide_ctx projects "${SUMMARY_LINES[*]}"
+  if [[ "$PREFLIGHT_ONLY" == "1" ]]; then
+    log "Preflight finished for ${#SUMMARY_LINES[@]} project(s): ${SUMMARY_LINES[*]}"
+    exit "$multi_rc"
+  fi
   log "All ${#SUMMARY_LINES[@]} project deployment(s) completed: ${SUMMARY_LINES[*]}"
   exit 0
 fi
@@ -277,7 +308,7 @@ is_none "${CLOUD_BUILD_WORKER_POOL:-}" && CLOUD_BUILD_WORKER_POOL=""
 # never appears on a command line or in the output. Step 1 stores it in Secret Manager; the file is deleted on exit.
 CAPS_KEY_DIR="$(umask 077; mktemp -d)"
 CAPS_KEY_FILE="${CAPS_KEY_DIR}/key"
-trap 'rm -rf "$CAPS_KEY_DIR"' EXIT
+guide_add_cleanup 'rm -rf "$CAPS_KEY_DIR"'
 CAPS_KEY_SOURCE=""   # env | secret | issued
 if [[ -n "${CAPS_API_KEY-}" ]]; then
   (umask 077; printf '%s' "$CAPS_API_KEY" >"$CAPS_KEY_FILE")
@@ -288,6 +319,7 @@ unset CAPS_API_KEY
 for tool in gcloud bq python3; do command -v "$tool" >/dev/null || die "$tool is required"; done
 ACCOUNT="$(ensure_gcloud_auth)"
 CALLER_MEMBER="$(caller_iam_member "$ACCOUNT")"
+guide_ctx account "$ACCOUNT"
 
 # ------------------------------------------------------------------------------------ settings
 PROJECT_ID="$(normalize_project_id "${PROJECT_ID:-}")"
@@ -537,7 +569,13 @@ done
 PROJECT_NUMBER=""
 GCLOUD_ERR="$(mktemp)"
 IAM_CACHE="$(mktemp)"
-trap 'rm -f "$GCLOUD_ERR" "$IAM_CACHE"; rm -rf "$CAPS_KEY_DIR"' EXIT
+guide_add_cleanup 'rm -f "$GCLOUD_ERR" "$IAM_CACHE"'
+guide_ctx project "$PROJECT_ID"
+guide_ctx region "$REGION"
+guide_ctx dataset_location "$DATASET_LOCATION"
+guide_ctx service "$SERVICE_NAME"
+guide_ctx caps_url "$CAPS_API_BASE_URL"
+guide_ctx caps_project "$CAPS_API_PROJECT"
 
 # Bootstrap foundational control-plane APIs first so brand-new empty projects can answer project/IAM APIs.
 bootstrap_foundation_apis "$PROJECT_ID"
@@ -547,6 +585,7 @@ for attempt in 1 2 3; do
   PROJECT_NUMBER="$(gcloud projects describe "$PROJECT_ID" --format='value(projectNumber)' 2>"$GCLOUD_ERR" || true)"
   PROJECT_NUMBER="$(printf '%s\n' "$PROJECT_NUMBER" | tail -n 1 | tr -d '[:space:]')"
   [[ "$PROJECT_NUMBER" =~ ^[0-9]+$ ]] && break
+  [[ $attempt -lt 3 ]] || { guide_block project_inaccessible "$(tail -n 3 "$GCLOUD_ERR")"; guide_stopped_by_blockers; }
   [[ $attempt -lt 3 ]] || die "cannot read project ${PROJECT_ID} with ${ACCOUNT}: $(tail -n 3 "$GCLOUD_ERR")
   [한국어 안내] 현재 로그인된 계정(${ACCOUNT})이 '${PROJECT_ID}' 프로젝트를 조회할 수 없습니다.
    - 프로젝트 ID 오타 여부를 확인하거나, 올바른 계정으로 로그인하세요: gcloud auth login
@@ -568,6 +607,7 @@ BRIDGE_URL="https://${BRIDGE_NAME}-${PROJECT_NUMBER}.${REGION}.run.app"
 IAP_AGENT="service-${PROJECT_NUMBER}@gcp-sa-iap.iam.gserviceaccount.com"
 BRIDGE_SA_ID="${SERVICE_NAME:0:23}-signin"
 BRIDGE_SA="${BRIDGE_SA_ID}@${PROJECT_ID}.iam.gserviceaccount.com"
+guide_ctx project_number "$PROJECT_NUMBER"
 
 NEED_BUILD=0; [[ -z "$IMAGE" ]] && NEED_BUILD=1
 NEED_SINK=0; [[ "$CREATE_LOG_SINK" == "true" ]] && NEED_SINK=1
@@ -579,7 +619,11 @@ NEED_AUDIT=0; [[ "$ENABLE_DATA_ACCESS_LOGS" == "true" ]] && NEED_AUDIT=1
 
 log "Deploying ${SERVICE_NAME} to ${PROJECT_ID} (${REGION}) as ${ACCOUNT}"
 info "access mode: ${ACCESS_MODE}    dashboard URL: ${BASE_URL}"
-[[ "$DRY_RUN" == "1" ]] && info "dry run: commands that change anything are printed, not executed"
+if [[ "$PREFLIGHT_ONLY" == "1" ]]; then
+  info "preflight only (사전 점검 전용): every check is read-only; nothing is created or changed"
+elif [[ "$DRY_RUN" == "1" ]]; then
+  info "dry run: commands that change anything are printed, not executed"
+fi
 info "Caps API: ${CAPS_API_BASE_URL} (usage, caps and enforcement; key in Secret Manager ${CAPS_KEY_SECRET_NAME})"
 
 # _retry_sleep SECONDS: sleeps SECONDS unless ACP_RETRY_SLEEP overrides the duration (used by unit tests).
@@ -627,13 +671,18 @@ caps_api_get() {
 CAPS_HEALTH_STATUS=""
 CAPS_HEALTH_SERVICE=""
 CAPS_HEALTH_VERSION=""
-if [[ "$DRY_RUN" == "1" ]]; then
+# The read-only checks below (Caps API health, caller roles, billing, organization policies) collect their blockers
+# and stop once, in preflight_finish, so one run reports all of them (install report: every owner at once).
+PREFLIGHT_COLLECT=1
+if [[ "$DRY_RUN" == "1" && "$PREFLIGHT_ONLY" != "1" ]]; then
   info "[dry-run] Caps API preflight skipped (a real run checks GET ${CAPS_API_BASE_URL}/v1/health and GET /v1/caps/policy with the key)"
 else
   command -v curl >/dev/null || die "curl is required for the Caps API preflight"
   CAPS_HEALTH_CODE="$(caps_api_get /v1/health)"
   [[ "$CAPS_HEALTH_CODE" == "200" ]] \
-    || die "Caps API ${CAPS_API_BASE_URL} is not reachable or not healthy (GET /v1/health returned HTTP ${CAPS_HEALTH_CODE}$( [[ "$CAPS_HEALTH_CODE" == "000" ]] && printf ': %s' "$(tail -n 1 "${CAPS_KEY_DIR}/curl.err" 2>/dev/null)" )). Install the Caps API first or fix CAPS_API_BASE_URL (--caps-api-url), then re-run."
+    || guide_block caps_api_unhealthy "GET /v1/health returned HTTP ${CAPS_HEALTH_CODE}" "code=${CAPS_HEALTH_CODE}"
+  [[ "$CAPS_HEALTH_CODE" == "200" ]] \
+    || preflight_stop "Caps API ${CAPS_API_BASE_URL} is not reachable or not healthy (GET /v1/health returned HTTP ${CAPS_HEALTH_CODE}$( [[ "$CAPS_HEALTH_CODE" == "000" ]] && printf ': %s' "$(tail -n 1 "${CAPS_KEY_DIR}/curl.err" 2>/dev/null)" )). Install the Caps API first or fix CAPS_API_BASE_URL (--caps-api-url), then re-run."
   _CAPS_HEALTH_META="$(python3 - "${CAPS_KEY_DIR}/body" <<'PYHEALTH'
 import json, sys
 try:
@@ -651,15 +700,26 @@ PYHEALTH
 )"
   IFS='|' read -r CAPS_HEALTH_STATUS CAPS_HEALTH_SERVICE CAPS_HEALTH_VERSION <<<"$_CAPS_HEALTH_META"
   [[ -z "$CAPS_HEALTH_STATUS" || "$CAPS_HEALTH_STATUS" == "ok" ]] \
-    || die "Caps API ${CAPS_API_BASE_URL} reports status '${CAPS_HEALTH_STATUS}' on GET /v1/health (expected ok); fix the Caps API first, then re-run"
+    || guide_block caps_api_unhealthy "GET /v1/health status ${CAPS_HEALTH_STATUS}" "code=200 status ${CAPS_HEALTH_STATUS}"
+  [[ -z "$CAPS_HEALTH_STATUS" || "$CAPS_HEALTH_STATUS" == "ok" ]] \
+    || preflight_stop "Caps API ${CAPS_API_BASE_URL} reports status '${CAPS_HEALTH_STATUS}' on GET /v1/health (expected ok); fix the Caps API first, then re-run"
   info "Caps API healthy (GET /v1/health: HTTP 200)${CAPS_HEALTH_VERSION:+ [v${CAPS_HEALTH_VERSION}]}"
 fi
 
 # Verify caller IAM permissions upfront (and auto-grant missing deployment roles when caller has IAM Admin).
 preflight_caller_permissions deploy "$PROJECT_ID" "$ACCOUNT" "$NEED_BUILD" "$NEED_SINK" "$NEED_IAP" "$NEED_SCHED" "$NEED_AUDIT"
 
-# Verify Cloud Billing is linked (auto-links when accessible) and detect account ID.
-DETECTED_BA="$(ensure_project_billing "$PROJECT_ID" "$BILLING_ACCOUNT_ID")"
+# Verify Cloud Billing is linked (auto-links when accessible) and detect account ID. --preflight-only, and a run that
+# already has blockers, only read it.
+if [[ "$PREFLIGHT_ONLY" == "1" || ${#PREFLIGHT_PENDING[@]} -gt 0 ]]; then
+  _billing="$(gcloud billing projects describe "$PROJECT_ID" --format='value(billingEnabled)' 2>/dev/null || true)"
+  if [[ "$(printf '%s' "$_billing" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')" == "false" ]]; then
+    guide_block billing_disabled "billingEnabled=False" "project=${PROJECT_ID}"
+    preflight_stop "Cloud Billing is not enabled on project ${PROJECT_ID}: link an active billing account (Billing > Link a billing account) or pass --billing-account ACCOUNT_ID, then re-run. [안내] '${PROJECT_ID}' 프로젝트에 결제 계정이 연결되어 있지 않습니다. 결제 담당자에게 연결을 요청하세요."
+  fi
+fi
+DETECTED_BA=""
+[[ ${#PREFLIGHT_PENDING[@]} -gt 0 ]] || DETECTED_BA="$(ensure_project_billing "$PROJECT_ID" "$BILLING_ACCOUNT_ID")"
 if [[ -z "$BILLING_ACCOUNT_ID" && -n "$DETECTED_BA" ]]; then
   BILLING_ACCOUNT_ID="$DETECTED_BA"
   info "detected Cloud Billing account: ${BILLING_ACCOUNT_ID}"
@@ -668,6 +728,7 @@ fi
 # Organization policies, VPC Service Controls and restricted services: adapt automatically or stop before creating
 # anything, with remediation (customer projects often enforce these; see README 14).
 preflight_org_policies "$PROJECT_ID" "$REGION" "$DATASET_LOCATION"
+preflight_finish
 if [[ "$ORGPOL_VPC_EGRESS" == "1" && -n "$VPC_NETWORK" && "$VPC_EGRESS" != "all-traffic" ]]; then
   warn "run.allowedVPCEgress requires all-traffic; overriding --vpc-egress ${VPC_EGRESS} -> all-traffic"
   VPC_EGRESS="all-traffic"
@@ -682,6 +743,10 @@ fi
 if [[ -n "$ORGPOL_BINAUTHZ" ]]; then
   run gcloud services enable binaryauthorization.googleapis.com --project "$PROJECT_ID" --quiet >/dev/null 2>&1 \
     || warn "could not enable binaryauthorization.googleapis.com (Cloud Run deploys may be rejected)"
+fi
+if [[ "$PREFLIGHT_ONLY" == "1" ]]; then
+  log "Preflight finished for ${PROJECT_ID} (사전 점검 완료: 아무것도 만들거나 바꾸지 않았습니다)"
+  guide_preflight_exit
 fi
 
 # ------------------------------------------------------------------------------- 1. APIs & Service Agents
@@ -743,7 +808,9 @@ caps_check_key() {  # caps_check_key [fresh]: GET /v1/caps/policy with the key: 
   done
   case "$code" in
     200) info "Caps API key accepted (GET /v1/caps/policy: HTTP 200)" ;;
-    401|403) die "the Caps API refused the key (GET /v1/caps/policy returned HTTP ${code}): it is invalid, revoked or lacks the scope caps:read. Issue a new one with --rotate-caps-api-key --caps-api-project CAPS_PROJECT, or export CAPS_API_KEY with a key that has the scopes usage:read caps:read caps:write users:write models:read models:write, then re-run." ;;
+    401|403) guide_block caps_api_key_rejected "GET /v1/caps/policy returned HTTP ${code}" "code=${code}"
+      guide_stopped_by_blockers
+      die "the Caps API refused the key (GET /v1/caps/policy returned HTTP ${code}): it is invalid, revoked or lacks the scope caps:read. Issue a new one with --rotate-caps-api-key --caps-api-project CAPS_PROJECT, or export CAPS_API_KEY with a key that has the scopes usage:read caps:read caps:write users:write models:read models:write, then re-run." ;;
     *) die "Caps API key check failed: GET ${CAPS_API_BASE_URL}/v1/caps/policy returned HTTP ${code}; fix the Caps API, then re-run." ;;
   esac
 }
@@ -1218,6 +1285,7 @@ cloud_build() {
     if [[ $attempt -lt 4 ]] && grep -Eiq 'PERMISSION_DENIED|AccessDenied|denied|unauthorized|403|NOT_FOUND|does not exist|serviceAccount|actAs|propagation|UNAVAILABLE|DEADLINE_EXCEEDED' "$out"; then
       wait_s="${waits[$((attempt - 1))]}"
       warn "Cloud Build attempt ${attempt}/4 hit IAM/API propagation; retrying in ${wait_s}s..."
+      guide_auto "Cloud Build IAM/API 전파 지연: 자동 재시도(최대 4회, 15/20/30초 대기)"
       _retry_sleep "$wait_s"
     else
       return 1
@@ -1346,6 +1414,7 @@ if [[ -z "$IMAGE" ]]; then
       if cloud_build "${_first%%:*}" global; then
         BUILD_OK=1
         BUILD_USED="Cloud Build, ${_first%%:*} source, global"
+        guide_auto "리전 Cloud Build(${REGION}) 실패 -> 글로벌 Cloud Build 로 자동 전환해 빌드 성공"
       fi
     fi
 
@@ -1374,6 +1443,7 @@ if [[ -z "$IMAGE" ]]; then
         if [[ "$DOCKER_BUILT" == "1" ]] && docker push "$IMAGE"; then
           BUILD_OK=1
           BUILD_USED="local Docker"
+          guide_auto "Cloud Build 를 쓸 수 없어 이 환경의 Docker 로 자동 빌드·push"
         fi
       fi
     fi
@@ -1382,7 +1452,15 @@ if [[ -z "$IMAGE" ]]; then
       rm -rf "$CB_DIR"
       if [[ "$BUILD_VPCSC" == "1" || "$VPCSC_STORAGE" == "1" ]]; then
         vpcsc_build_help
+        _vsvcs="storage.googleapis.com"
+        [[ ",${VPCSC_RESTRICTED}," != *",artifactregistry.googleapis.com,"* ]] || _vsvcs+=",artifactregistry.googleapis.com"
+        guide_block vpcsc_perimeter "VPC Service Controls refused the Cloud Build run" "member=serviceAccount:${BUILD_SA}" \
+          "services=${_vsvcs}"
+      else
+        guide_block cloud_build_failed "$BUILD_TAIL" \
+          "log_url=$(printf '%s' "$BUILD_TAIL" | grep -Eo 'https://console\.cloud\.google\.com/cloud-build/builds[^ ]*' | tail -n 1 || true)"
       fi
+      guide_stopped_by_blockers
       die "container image build failed for ${PROJECT_ID} (as ${ACCOUNT}):
 ${BUILD_TAIL}"
     fi
@@ -1863,6 +1941,7 @@ run_gcloud_deploy_with_nic_retry() {
     warn "  [한국어 안내] Cloud Run 네트워크 인터페이스 준비 중 일시적 오류('Failed to prepare network interface')가 발생해 15초 후 1회 재시도합니다. VPC-SC Ingress 예외 방식을 사용 중이라면 --vpc-network none 옵션을 추가해 다시 실행하세요."
     _retry_sleep 15
     if gcloud run deploy "$@" 2>&1 | tee "$log_file"; then
+      guide_auto "Cloud Run 네트워크 인터페이스 일시 오류: 15초 후 자동 재시도로 배포 성공"
       return 0
     fi
     if is_transient_network_interface_error "$log_file"; then
@@ -1896,6 +1975,7 @@ deploy_main_resilient() {
     fi
     is_vpc_deploy_error "$deploy_log" && die_vpc_deploy_error "$deploy_log"
     warn "--no-invoker-iam-check was rejected; retrying with --allow-unauthenticated..."
+    guide_auto "Cloud Run --no-invoker-iam-check 거부 -> --allow-unauthenticated 로 자동 재시도"
   fi
   if [[ "$ORGPOL_DRS" == "1" && "$ORGPOL_REQUIRE_INVOKER_IAM" == "1" ]]; then
     info "organization policies allow neither --no-invoker-iam-check nor allUsers; deploying with Cloud Run IAP"

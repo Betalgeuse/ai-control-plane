@@ -24,6 +24,9 @@ ENV/
 /*.env
 !/deploy.env.example
 client_secret*.json
+# Install reports written by scripts/install.sh / deploy.sh in the starting directory (may name projects and accounts)
+install-report-*.md
+install-report-*.json
 *oauth-client*.json
 
 # Node / JS

@@ -434,6 +434,29 @@ bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/i
 - 이후 대시보드를 배포할 때 `install.sh` 또는 `scripts/deploy.sh`는 같은 이름의 데이터셋과 싱크를 찾아 그대로 재사용합니다.
 - `--prepare-only`는 로그 수집 옵션(`--dataset`, `--dataset-location`, `--ge-locations`, `--service-name`, `--[no-]data-access-logs`, `--[no-]log-prompts`)만 쓰고 그 밖의 배포 옵션은 무시하며, 설정 스냅샷도 저장하지 않습니다.
 
+### 3.6 설치 결과 리포트와 사전 점검 (`--preflight-only`)
+
+설치 명령은 끝날 때마다(성공, 사전 점검 차단, 중간 오류 모두) 실행한 디렉터리에 **`install-report-YYYYMMDD-HHMM.md`** 를 남기고 터미널에 요약을 출력합니다. 스크립트가 스스로 처리할 수 있는 것(권한 자동 부여, 도메인 제한 공유·Binary Authorization 대응, 빌드 경로 전환, IAM 전파 재시도 등)은 자동으로 처리하고, 더 이상 할 수 없는 항목만 리포트로 넘깁니다.
+
+| 리포트 항목 | 내용 |
+|---|---|
+| 상태 | ✅ 완료 / ⚠ 완료(경고 n) / ⛔ 중단(조치 필요 n) |
+| 자동으로 처리한 것 | 스크립트가 직접 처리·우회한 항목 |
+| 막힌 항목 | 항목별 원인, 영향, 담당자(설치자·프로젝트 소유자·조직 정책 관리자·보안(VPC-SC)·네트워크·결제 관리자), 실제 값이 채워진 gcloud 조치 명령, 확인 방법 |
+| 요청 메일 초안 | 담당자별로 묶은, 복사해서 보낼 수 있는 한국어 문안 |
+| 재실행 명령 | 원래 인자를 그대로 둔 명령(비밀값은 `****`) |
+| 진행 범위 | 아무것도 만들지 않았는지, 어느 단계까지 만들었는지(이어서 재실행 / `scripts/teardown.sh`) |
+
+설치일 전에 승인부터 받으려면 아무것도 만들지 않는 사전 점검만 실행합니다(종료 코드 0 준비 완료, 1 경고, 2 차단).
+
+```bash
+bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/install.sh) \
+  --preflight-only --project PROJECT_ID --caps-api-url https://CAPS_API_URL
+```
+
+- `--report-format json`(지원팀 전달용), `--lang en`(영어 리포트)을 함께 쓸 수 있습니다. `INSTALL_GUIDE_REPORT_DIR` 로 저장 위치를, `INSTALL_GUIDE=0` 으로 리포트를 끌 수 있습니다.
+- 리포트에는 API 키·비밀번호를 남기지 않습니다. 프로젝트 ID와 설치 계정은 조치에 필요하므로 그대로 적힙니다.
+
 ---
 
 ## 4. deploy.env 설정 항목 전체

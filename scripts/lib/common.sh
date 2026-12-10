@@ -5,10 +5,25 @@
 # Callers set DRY_RUN (0 or 1) before calling run() or any ensure_* function. With DRY_RUN=1 commands
 # that change anything are printed instead of executed.
 
-log()  { printf '\n==> %s\n' "$*"; }
+# Install result report + administrator hand-off guide (guide_* functions; no-ops until guide_init runs).
+if [[ -f "$(dirname "${BASH_SOURCE[0]}")/guide.sh" ]]; then
+  # shellcheck source=guide.sh
+  source "$(dirname "${BASH_SOURCE[0]}")/guide.sh"
+else
+  # A partial copy of the scripts without the guide: every guide_* call is a no-op (no report).
+  for _guide_fn in guide_init guide_ctx guide_mode guide_auto guide_warn guide_error guide_step guide_mark_changes \
+      guide_stopped_by_blockers guide_block guide_block_json guide_add_cleanup guide_report guide_warn_hook; do
+    eval "${_guide_fn}() { :; }"
+  done
+  guide_count() { printf '0'; }
+  guide_preflight_exit() { exit 0; }
+  unset _guide_fn
+fi
+
+log()  { printf '\n==> %s\n' "$*"; guide_step "$*"; }
 info() { printf '    %s\n' "$*"; }
-warn() { printf '    warning: %s\n' "$*" >&2; }
-die()  { printf 'error: %s\n' "$*" >&2; exit 1; }
+warn() { printf '    warning: %s\n' "$*" >&2; guide_warn_hook "$*"; }
+die()  { printf 'error: %s\n' "$*" >&2; guide_error "$*"; exit 1; }
 
 # Runs a command, or prints it with DRY_RUN=1.
 run() {
@@ -24,6 +39,8 @@ retry() {
     [[ $n -ge 6 ]] && return 1
     sleep 10
   done
+  [[ $n -eq 0 ]] || guide_auto "IAM 전파 지연: ${n}회 자동 재시도 후 성공 (${1-} ${2-} ${3-})"
+  return 0
 }
 
 # Like retry(), but buffers stderr so transient propagation errors (such as a just-created scheduler service account
@@ -35,6 +52,7 @@ retry_quiet() {
     if [[ -n "$err" ]]; then
       if "$@" 2>"$err"; then
         rm -f "$err"
+        [[ $n -eq 0 ]] || guide_auto "일시 오류(전파 지연): ${n}회 자동 재시도 후 성공 (${1-} ${2-} ${3-})"
         return 0
       else
         rc=$?
@@ -764,6 +782,7 @@ except Exception:
       if gcloud billing projects link "$project" --billing-account="$cand" --quiet >/dev/null 2>"$link_err"; then
         acct_name="$cand"
         enabled="true"
+        guide_auto "프로젝트 ${project}에 결제 계정 ${cand} 자동 연결"
         break
       fi
       last_err="$(tr '\n' ' ' <"$link_err" | tr -s '[:space:]' ' ' | cut -c1-240)"
@@ -784,6 +803,8 @@ except Exception:
     fi
 
     if [[ "$enabled" == "false" ]]; then
+      guide_block billing_disabled "${last_err:-billingEnabled=false}" "project=${project}"
+      guide_stopped_by_blockers
       die "Cloud Billing is not enabled on project ${project}${last_err:+ (${last_err})}.
   Link an active billing account in Google Cloud Console (Billing > Link a billing account) or pass --billing-account ACCOUNT_ID, then re-run.${open_hint:+
   Open billing accounts visible to your account:
@@ -1109,6 +1130,39 @@ else:
 PYPREFLIGHT
 }
 
+# preflight_stop MESSAGE: a blocker found before anything is created (already recorded with guide_block). With
+# --preflight-only (PREFLIGHT_ONLY=1), or while scripts/deploy.sh collects the blockers of its read-only checks
+# (PREFLIGHT_COLLECT=1, ended by preflight_finish), the checks go on so that one run reports every blocker; otherwise
+# the run stops here with MESSAGE.
+PREFLIGHT_PENDING=()
+preflight_stop() {
+  if [[ "${PREFLIGHT_ONLY:-0}" == "1" || "${PREFLIGHT_COLLECT:-0}" == "1" ]]; then
+    printf '    [중단] %s\n' "$(printf '%s' "$1" | head -n 1)" >&2
+    PREFLIGHT_PENDING+=("$1")
+    return 0
+  fi
+  guide_stopped_by_blockers
+  die "$1"
+}
+
+# preflight_finish: end of the read-only checks of an install: stops with every collected blocker (nothing was created).
+preflight_finish() {
+  PREFLIGHT_COLLECT=0
+  [[ ${#PREFLIGHT_PENDING[@]} -gt 0 && "${PREFLIGHT_ONLY:-0}" != "1" ]] || return 0
+  local msg="" item i=1
+  if [[ ${#PREFLIGHT_PENDING[@]} -eq 1 ]]; then
+    msg="${PREFLIGHT_PENDING[0]}"
+  else
+    msg="the pre-install checks found ${#PREFLIGHT_PENDING[@]} blockers; nothing was created (사전 점검에서 설치를 막는 항목 ${#PREFLIGHT_PENDING[@]}건을 찾았습니다. 아무 리소스도 만들지 않았습니다):"
+    for item in "${PREFLIGHT_PENDING[@]}"; do
+      msg+=$'\n'"  ${i}) ${item}"
+      i=$((i + 1))
+    done
+  fi
+  guide_stopped_by_blockers
+  die "$msg"
+}
+
 # preflight_caller_permissions MODE PROJECT ACCOUNT [NEED_BUILD] [NEED_SINK] [NEED_IAP] [NEED_SCHEDULER] [NEED_AUDIT_ADMIN]
 # Verifies caller IAM permissions upfront. When the caller has Project IAM Admin (setIamPolicy) but lacks
 # operational roles (such as Cloud Build Editor, Cloud Run Admin, Secret Manager Admin or IAP Admin),
@@ -1140,7 +1194,9 @@ preflight_caller_permissions() {
       if ! gcloud projects get-iam-policy "$project" --format='value(etag)' >/dev/null 2>"$iam_probe_err"; then
         if grep -Eiq 'PERMISSION_DENIED|does not have permission' "$iam_probe_err"; then
           rm -f "$iam_probe_err"
-          die "account ${account} lacks required IAM permissions on project ${project} (cannot read project IAM policy).
+          guide_block caller_missing_roles "cannot read the IAM policy of ${project}" "project=${project}" \
+            "account=${account}" "roles=roles/owner"
+          preflight_stop "account ${account} lacks required IAM permissions on project ${project} (cannot read project IAM policy).
 
   Fix option 1 — log in as a Project Owner and re-run:
     gcloud auth login
@@ -1152,6 +1208,7 @@ preflight_caller_permissions() {
    1) 다른 Google 계정으로 잘못 로그인된 경우: gcloud auth login 실행 후 소유자 계정으로 다시 로그인하세요.
    2) 프로젝트 관리자에게 '${account}' 계정에 소유자(roles/owner) 또는 편집자+프로젝트 IAM 관리자 권한 부여를 요청하신 뒤 다시 실행해 주세요."
         fi
+        [[ "${PREFLIGHT_ONLY:-0}" == "1" ]] && { rm -f "$iam_probe_err"; return 0; }
       fi
       rm -f "$iam_probe_err"
     fi
@@ -1165,6 +1222,7 @@ preflight_caller_permissions() {
       return 0
     fi
     info "account ${account} has IAM admin access; granting missing deployment roles: ${roles_csv}"
+    guide_auto "설치 계정(${account})에 부족한 배포 역할을 자동 부여: ${roles_csv}"
     for role in $roles_csv; do
       run retry gcloud projects add-iam-policy-binding "$project" --member "$member" --role "$role" \
         --condition=None --quiet >/dev/null 2>&1 \
@@ -1178,7 +1236,9 @@ preflight_caller_permissions() {
     done
     return 0
   fi
-  die "account ${account} lacks required permissions on project ${project}:
+  guide_block caller_missing_roles "missing permissions: ${perms_csv}" "project=${project}" "account=${account}" \
+    "roles=${roles_csv}"
+  preflight_stop "account ${account} lacks required permissions on project ${project}:
     missing permissions: ${perms_csv}
 
   Fix option 1 — log in as a Project Owner and re-run:
@@ -1300,6 +1360,18 @@ def acm(args):
     return rc, so, se
 
 
+GUIDE_PERIMETER = {}
+
+
+def guide(gid, detail, **params):
+    """One structured blocker for the install report (scripts/lib/install_guide.py catalog id + template values)."""
+    guides.append(json.dumps({"id": gid, "detail": detail, "params": {k: str(v) for k, v in params.items()}},
+                             ensure_ascii=False))
+
+
+guides = []
+
+
 def vpcsc_perimeter():
     """(title, restricted services) of the regular service perimeter that holds this project, or None when there is
     none or Access Context Manager cannot be read (roles/accesscontextmanager.policyReader on the organization)."""
@@ -1330,6 +1402,7 @@ def vpcsc_perimeter():
                 restricted = [str(s) for s in (status.get("restrictedServices") or [])]
                 if "*" in restricted:
                     restricted = sorted(set(restricted + VPCSC_SERVICES) - {"*"})
+                GUIDE_PERIMETER.update(perimeter=str(per.get("name", "")).rsplit("/", 1)[-1], policy_id=pid)
                 return name, restricted
     return None
 
@@ -1440,6 +1513,10 @@ if pol:
                 detail = "(모든 위치 차단)"
             blockers.append("gcp.resourceLocations: %s '%s' 가 허용되지 않습니다 %s. 허용된 위치로 다시 실행하세요: %s"
                             % (what, loc, detail, fix))
+            ok_regions = [r for r in ("asia-northeast3", "asia-northeast1", "asia-southeast1", "us-central1", "us-east1",
+                                      "europe-west1", "europe-west4") if loc_verdict(r, pol) is True]
+            guide("resource_location_denied", blockers[-1], region=region, dataset_location=dsloc,
+                  allowed=", ".join(raw_allowed[:8]), suggest_region=(ok_regions[0] if ok_regions else ""))
         elif v is None:
             lines.append("WARN|gcp.resourceLocations: %s '%s' 허용 여부를 확정할 수 없습니다 (허용: %s). 실패하면 허용된 위치로 "
                          "다시 실행하세요: %s" % (what, loc, allowed_txt, fix))
@@ -1480,6 +1557,7 @@ if (allowed and "all" not in allowed) or "all" in denied or allv == "DENY":
     blockers.append("run.allowedIngress: Cloud Run 외부 접속(ingress=all)이 금지되어 브라우저로 대시보드에 접속할 수 없습니다 (허용: %s). "
                     "조직 관리자에게 이 프로젝트만 예외(run.allowedIngress 에 all 허용)를 요청하거나, 외부 HTTPS 부하 분산기+IAP 뒤에 "
                     "배치해야 합니다." % (", ".join(allowed) or "-"))
+    guide("ingress_internal_only", blockers[-1], allowed=", ".join(allowed) or "-")
 else:
     lines.append("OK|run.allowedIngress: 외부 접속 허용")
 
@@ -1493,6 +1571,7 @@ if allowed and "private-ranges-only" not in allowed:
     else:
         blockers.append("run.allowedVPCEgress=%s: Cloud Run 이 VPC 를 통해서만 송신해야 합니다. 비공개 Google 액세스가 켜진 서브넷을 "
                         "지정해 다시 실행하세요: --vpc-network <네트워크> --vpc-subnet <서브넷>" % ",".join(allowed))
+        guide("vpc_egress_subnet", blockers[-1], allowed=",".join(allowed))
 
 # 6. Binary Authorization
 allowed, denied, allv = listed(lp("run.allowedBinaryAuthorizationPolicies"))
@@ -1507,6 +1586,7 @@ need = sorted(CMEK_SERVICES if allv == "DENY" else (set(denied) & CMEK_SERVICES)
 if need:
     blockers.append("gcp.restrictNonCmekServices: %s 리소스를 고객 관리 암호화 키(CMEK) 없이 만들 수 없습니다. 이 설치 스크립트는 CMEK 를 "
                     "지원하지 않으므로 조직 관리자에게 이 프로젝트만 예외를 요청하세요." % ", ".join(need))
+    guide("cmek_required", blockers[-1], services=", ".join(need))
 
 # 8. Restricted services
 allowed, denied, allv = listed(lp("serviceuser.services"))
@@ -1517,6 +1597,7 @@ if allowed or denied:
     req = sorted(blocked & REQUIRED_APIS)
     if req:
         blockers.append("serviceuser.services: 필수 API 사용이 금지되어 있습니다: %s. 조직 관리자에게 허용을 요청하세요." % ", ".join(req))
+        guide("required_api_denied", blockers[-1], apis=" ".join(req))
     for api in sorted(blocked & set(OPTIONAL_APIS)):
         lines.append("WARN|serviceuser.services: %s 금지 -> %s 기능 제한" % (api, OPTIONAL_APIS[api]))
 
@@ -1535,6 +1616,7 @@ if (allowed or allv == "DENY") and not prebuilt:
             blockers.append("cloudbuild.allowedWorkerPools: 기본 Cloud Build 풀이 금지되어 있고 이 환경에 Docker 가 없습니다. "
                             "허용된 private pool 로 빌드하거나(--worker-pool projects/P/locations/R/workerPools/POOL), "
                             "미리 빌드한 이미지를 지정하거나(--image), Docker 가 있는 환경(Google Cloud Shell 등)에서 다시 실행하세요.")
+            guide("build_pool_denied", blockers[-1])
 
 # 10. Constraints this deployment already satisfies
 for name, text in (("storage.publicAccessPrevention", "버킷 공개 차단"), ("storage.uniformBucketLevelAccess", "균일 버킷 접근"),
@@ -1549,6 +1631,12 @@ if rc != 0 and re.search(r"VPC Service Controls|vpcServiceControls|SECURITY_POLI
     blockers.append("VPC Service Controls: 이 프로젝트가 서비스 경계 안에 있고 현재 실행 환경은 경계 밖입니다. 보안 담당자에게 이 계정의 "
                     "인그레스 규칙(또는 액세스 수준) 추가를 요청하거나 경계 안의 환경에서 실행하세요.")
     sets.setdefault("VPCSC_RESTRICTED", "storage.googleapis.com")
+    used_restricted = [s for s in VPCSC_SERVICES if perimeter and s in perimeter[1]] or [
+        "storage.googleapis.com", "cloudbuild.googleapis.com", "artifactregistry.googleapis.com", "run.googleapis.com",
+        "secretmanager.googleapis.com", "bigquery.googleapis.com", "logging.googleapis.com"]
+    guide("vpcsc_perimeter", blockers[-1] + " " + (se or "").strip()[-300:], services=",".join(used_restricted),
+          perimeter=GUIDE_PERIMETER.get("perimeter", "") or (perimeter[0] if perimeter else ""),
+          policy_id=GUIDE_PERIMETER.get("policy_id", ""), project_number=project_number)
 
 # 12. The VPC Service Controls perimeter that holds the project (Access Context Manager; skipped silently without access).
 if perimeter:
@@ -1568,6 +1656,8 @@ for line in lines:
     print("LINE|" + line)
 for b in blockers:
     print("BLOCK|" + b)
+for g in guides:
+    print("GUIDE|" + g)
 for k, v in sets.items():
     print("SET|%s=%s" % (k, re.sub(r"[^A-Za-z0-9_.:/,-]", "", v)))
 PYORG
@@ -1581,12 +1671,13 @@ PYORG
         kind="${line%%|*}"; body="${line#*|}"
         case "$kind" in
           OK) info "[OK]   ${body}" ;;
-          AUTO) info "[자동] ${body}" ;;
+          AUTO) info "[자동] ${body}"; guide_auto "조직 정책 자동 대응: ${body}" ;;
           WARN) warn "[주의] ${body}" ;;
           SKIP) warn "[건너뜀] ${body}" ;;
           *) info "${body}" ;;
         esac ;;
       BLOCK) blockers+=("$line"); printf '    [중단] %s\n' "$line" >&2 ;;
+      GUIDE) guide_block_json "$line" ;;
       SET)
         var="${line%%=*}"
         case "$var" in
@@ -1600,7 +1691,7 @@ PYORG
     if [[ "${PREFLIGHT_STRICT:-true}" == "false" ]]; then
       warn "PREFLIGHT_STRICT=false: continuing despite ${#blockers[@]} blocking organization policy finding(s)"
     else
-      die "조직 정책 때문에 이 프로젝트에는 지금 배포할 수 없습니다 (${#blockers[@]}건). 대시보드 리소스는 아직 하나도 만들지 않았습니다.
+      preflight_stop "조직 정책 때문에 이 프로젝트에는 지금 배포할 수 없습니다 (${#blockers[@]}건). 대시보드 리소스는 아직 하나도 만들지 않았습니다.
    위 [중단] 항목을 조치한 뒤 같은 명령을 다시 실행하세요. 판단이 틀렸다고 확신하면 --skip-preflight-blockers 를 붙여 계속할 수 있습니다.
    (Organization policies block this deployment; no dashboard resources were created. Fix the [중단] items and re-run.)"
     fi

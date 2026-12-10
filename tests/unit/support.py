@@ -17,6 +17,14 @@ if SRC not in sys.path:
 # image would ask GitHub (git ls-remote) whether the checkout is public; the uploaded source keeps them offline and
 # deterministic. The Git source has its own tests (test_scripts.BuildSourceTest, with a fake git).
 os.environ.setdefault("BUILD_SOURCE", "upload")
+# Every installer run ends with an install report (install-report-*.md in the starting directory); script tests write
+# theirs to a temporary directory instead of the checkout.
+if not os.environ.get("INSTALL_GUIDE_REPORT_DIR"):
+    import atexit
+    import shutil
+    import tempfile
+    os.environ["INSTALL_GUIDE_REPORT_DIR"] = tempfile.mkdtemp(prefix="acp-test-reports-")
+    atexit.register(shutil.rmtree, os.environ["INSTALL_GUIDE_REPORT_DIR"], True)
 
 from controlplane import config  # noqa: E402  pylint: disable=wrong-import-position
 from controlplane.cache import TTLCache  # noqa: E402  pylint: disable=wrong-import-position

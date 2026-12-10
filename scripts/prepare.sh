@@ -28,6 +28,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export INSTALL_GUIDE_REPORT_DIR="${INSTALL_GUIDE_REPORT_DIR:-$PWD}"
 cd "$ROOT" 2>/dev/null || cd /tmp
 # shellcheck source=lib/common.sh
 source "$ROOT/scripts/lib/common.sh"
@@ -47,6 +48,7 @@ need() { [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || die "$1 needs a value"; }
 normalize_cli_args "$@"
 set -- ${NORMALIZED_ARGS[@]+"${NORMALIZED_ARGS[@]}"}
 ORIG_ARGS=("$@")
+guide_init acp prepare "$@"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --project) need "$@"; PROJECT_ID="$2"; shift 2 ;;

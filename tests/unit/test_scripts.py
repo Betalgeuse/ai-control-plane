@@ -943,6 +943,8 @@ class MultiProjectHubAndTeardownTest(unittest.TestCase):
             "scripts/prepare.sh",
             "scripts/teardown.sh",
             "scripts/lib/common.sh",
+            "scripts/lib/guide.sh",
+            "scripts/lib/install_guide.py",
         ):
             src = os.path.join(ROOT, rel)
             dst = os.path.join(ws, rel)
@@ -1738,9 +1740,9 @@ class LegacyEnforcementTeardownTest(unittest.TestCase):
 # whose `describe` succeeds; FAKE_POLICY / FAKE_ROLES answer get-iam-policy (JSON / value(bindings.role));
 # FAKE_SETTINGS is the dashboard's settings object (gcloud storage cat); FAKE_FAIL lists call prefixes that fail and
 # FAKE_FAIL_RE is a regular expression for calls that fail. FAKE_SAY maps regular expressions to the output of matching
-# calls (printed before a FAKE_FAIL exit, so a failing call can explain itself). The Cloud Build config of every
-# `builds submit` is logged on a CONFIG line (newlines as " | "), the content of a secret version added from a file on a
-# STORED line. `secrets versions access` prints FAKE_BOOTSTRAP_KEY for the Caps bootstrap key and FAKE_CAPS_KEY otherwise.
+# calls (printed before a FAKE_FAIL exit, so a failing call can explain itself); FAKE_SAY_ERR does the same on
+# stderr. The Cloud Build config of every `builds submit` is logged on a CONFIG line (newlines as " | "), the content
+# of a secret version added from a file on a STORED line. `secrets versions access` prints FAKE_BOOTSTRAP_KEY for the Caps bootstrap key and FAKE_CAPS_KEY otherwise.
 FAKE_GCLOUD = """#!/usr/bin/env python3
 import json, os, re, sys
 args = sys.argv[1:]
@@ -1762,6 +1764,10 @@ for pattern, text in json.loads(os.environ.get("FAKE_SAY", "{}")).items():
     if re.search(pattern, line):
         print(text)
         said = True
+        break
+for pattern, text in json.loads(os.environ.get("FAKE_SAY_ERR", "{}")).items():
+    if re.search(pattern, line):
+        sys.stderr.write(text + "\\n")
         break
 if any(line.startswith(p) for p in os.environ.get("FAKE_FAIL", "").split("|") if p):
     sys.exit(1)
@@ -1807,7 +1813,7 @@ if "show" in args:
 sys.exit(0)
 """
 SCRIPT_FILES = ("scripts/install.sh", "scripts/deploy.sh", "scripts/prepare.sh", "scripts/teardown.sh",
-                "scripts/lib/common.sh")
+                "scripts/lib/common.sh", "scripts/lib/guide.sh", "scripts/lib/install_guide.py")
 
 
 def fake_env(tmp, **extra):

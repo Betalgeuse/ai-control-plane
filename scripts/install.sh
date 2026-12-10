@@ -30,6 +30,8 @@
 # deploy.PROJECT_ID.env next to the scripts; a later run (or scripts/deploy.sh --project PROJECT_ID) keeps them
 # unless a flag gives a new value. Run with --help for every option.
 set -euo pipefail
+# The install report (install-report-YYYYMMDD-HHMM.md) goes to the directory this command was started from.
+export INSTALL_GUIDE_REPORT_DIR="${INSTALL_GUIDE_REPORT_DIR:-$PWD}"
 
 REPO_URL="${ACP_REPO_URL:-https://github.com/ldu1225/ai-control-plane.git}"
 INSTALL_DIR="${ACP_INSTALL_DIR:-$HOME/ai-control-plane}"
@@ -76,6 +78,12 @@ Options
                                       and --[no-]log-prompts
   -y, --yes                           Never start the interactive wizard
   --dry-run                           Print what would change and change nothing
+  --preflight-only                    Run every pre-install check read-only and write the install report (exit 0 ready,
+                                      1 warnings, 2 blocked); nothing is created, so approvals can be requested early
+  --report-format md|json             Install report format (default md). Every run ends with
+                                      install-report-YYYYMMDD-HHMM.md in the current directory: status, what was handled
+                                      automatically, blockers with owner and exact fix, mail drafts per owner, re-run command
+  --lang ko|en                        Language of the install report (default ko)
   -h, --help                          Show this help
 
   Passed to scripts/deploy.sh (see scripts/deploy.sh --help) and saved for later runs:
@@ -171,8 +179,12 @@ source "$ROOT/scripts/lib/common.sh"
 
 normalize_cli_args "$@"
 set -- ${NORMALIZED_ARGS[@]+"${NORMALIZED_ARGS[@]}"}
+# Install result report + administrator hand-off guide: written when the install ends, whatever the outcome
+# (scripts/deploy.sh, which this script execs, keeps the same report).
+guide_init acp install "$@"
 
 PREPARE_ONLY=0
+PREFLIGHT_ONLY=0
 AUTO_YES=0
 DRY_RUN=0
 CLI_PROJECT=""
@@ -217,6 +229,9 @@ while [[ $# -gt 0 ]]; do
     --prepare-only) PREPARE_ONLY=1; shift ;;
     -y|--yes) AUTO_YES=1; shift ;;
     --dry-run) DRY_RUN=1; EXTRA_ARGS+=(--dry-run); PREPARE_ARGS+=(--dry-run); shift ;;
+    # Read-only checks only: nothing is saved (deploy.PROJECT_ID.env) or created.
+    --preflight-only) PREFLIGHT_ONLY=1; DRY_RUN=1; EXTRA_ARGS+=(--preflight-only); shift ;;
+    --report-format|--lang) need_val "$@"; EXTRA_ARGS+=("$1" "$2"); shift 2 ;;
     --project) need_val "$@"; CLI_PROJECT="$2"; shift 2 ;;
     --projects) need_val "$@"; CLI_PROJECTS="$2"; shift 2 ;;
     --link-projects|--scan-projects) need_val "$@"; CLI_LINK_PROJECTS="$2"; shift 2 ;;
@@ -314,8 +329,15 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+if [[ "$PREFLIGHT_ONLY" == "1" ]]; then
+  guide_mode preflight
+  PREPARE_ONLY=0
+elif [[ "$DRY_RUN" == "1" ]]; then
+  guide_mode dry-run
+fi
 for tool in gcloud bq python3; do command -v "$tool" >/dev/null || die "$tool is required (Google Cloud Shell has all of them)"; done
 ACCOUNT="$(ensure_gcloud_auth)"
+guide_ctx account "$ACCOUNT"
 
 TARGET_PROJECTS="${CLI_PROJECTS:-$CLI_PROJECT}"
 ACTIVE_PROJECT="$(normalize_project_id "$(gcloud config get-value project 2>/dev/null || true)")"
