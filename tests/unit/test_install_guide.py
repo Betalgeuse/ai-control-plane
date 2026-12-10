@@ -160,6 +160,12 @@ class ModelTest(unittest.TestCase):
         self.assertIn('method: "*"', sec["body"])
         self.assertIn("perimeters update corp_perimeter --policy=998877", sec["body"])
         self.assertIn("projects/123456789012", sec["body"])
+        self.assertIn("accessLevel 을 사내 액세스 수준으로, method 를 필요한 것으로 좁히세요", sec["body"])
+        box = install_guide.render_box(dict(m, auto=["조직 정책 자동 대응: 도메인 제한 공유 사용 중: allUsers 바인딩을 건너뜁니다. "
+                                                    + "긴 설명 " * 40]), "/tmp/r.md")
+        auto_line = [ln for ln in box.splitlines() if ln.startswith("   · ")][0]
+        self.assertTrue(auto_line.endswith("…") or auto_line.endswith("다.") or auto_line.endswith("사용 중"), auto_line)
+        self.assertLessEqual(len(auto_line), 120)
         self.assertIn('--role="roles/run.admin"', owner["body"])
         self.assertIn('--role="roles/iam.serviceAccountAdmin"', owner["body"])
         self.assertEqual(m["progress"]["created"], "none")
