@@ -3,7 +3,7 @@
 
 project_id      = "your-gcp-project-id"
 region          = "us-central1"
-container_image = "us-central1-docker.pkg.dev/your-gcp-project-id/ai-control-plane/ai-control-plane:2.7.1"
+container_image = "us-central1-docker.pkg.dev/your-gcp-project-id/ai-control-plane/ai-control-plane:2.7.2"
 
 # Caps API (required; install it first): per-user usage, caps and their enforcement run there. The API key lives in the
 # existing Secret Manager secret caps_api_key_secret (empty = SERVICE_NAME-caps-api-key, which scripts/deploy.sh issues

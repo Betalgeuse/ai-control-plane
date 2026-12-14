@@ -2,6 +2,18 @@
 
 All notable changes to AI Control Plane are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## 2.7.2 — 2026-12-14
+
+Commercial-grade end-to-end QA hardening across installer, upgrade safety, teardown hygiene, UI/BFF governance workflows, and Caps API v1.6.2 integration.
+
+### Fixed
+
+- **Upgrade safety without saved snapshot (P1, WS2-01 / WS2-02 / WS2-05 / WS2-06 / WS2-07)**: `install.sh` / `deploy.sh` now auto-discovers and inherits the running Cloud Run deployment across regions even when `deploy.<project>.env` is absent, blocks silent region/settings-bucket/session-secret forks (`existing_deployment_conflict`), preserves IAP bindings and operator-added env vars on upgrade, adds rollback documentation to `README.md` / `README.en.md`, and distinguishes missing `--caps-api-url` from health check failures.
+- **Group cap `services` preservation (P1, WS4-01)**: Editing a group in the policy editor now displays and preserves `cap_rule.services` instead of silently widening scope to all services.
+- **Review queue restore & live refresh (P2, WS1-11 / WS1-12 / WS1-13)**: Restoring a user with an individual cost cap warns explicitly if their per-user cap will be replaced by an allow-until-period-end rule, shows accurate blocked service labels (`default_block_services`), immediately invalidates cache & refreshes tables with toast feedback, and backfills suspension start timestamps.
+- **Teardown & preflight hygiene (P2, WS1-20 / WS1-09 / WS1-19 / WS1-21)**: `scripts/teardown.sh` deletes `ai-control-plane-caps-api-key`, prints the exact Caps API key revocation command, and documents preserved linked-project datasets/sinks; `--preflight-only` preserves `--caps-api-project`; upgrade output no longer prints fresh-install initial admin password instructions; changing the initial admin password best-effort disables the initial Secret Manager version.
+- **Account security & UX polish (P2, WS4-02 / WS4-03 / WS4-04 / WS4-06 / WS4-07..13 / WS1-10 / WS1-14..16)**: Unified minimum 8-character password policy across self-service and admin flows; added self-service password change UI in user menu; surfaced unknown-principal warnings & enforcement failure badges; aligned `wtu_cycle` period preview, WTU `as_of` picker, and governance timestamps to workspace timezone; added per-project user cap scope editor; completed Korean translations and command palette/shortcut entries; adapted to Caps API v1.6.2 (`by_model` multi-surface parity, `current_window.timezone`, `restoring` propagation state, cold-start Caps timezone detection).
+
 ## 2.7.1 — 2026-12-14
 
 ### Added
