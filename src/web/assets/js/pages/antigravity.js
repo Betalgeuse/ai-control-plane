@@ -3460,7 +3460,7 @@ function policyUsersPanel(ctx, policy) {
   const list = h('div');
   let status = null;
   const subCtx = { ...ctx, rerender: () => { ctx.rerender(); reload(); } };
-  const emailIn = textInput({ type: 'email', placeholder: 'name@company.com', attrs: { 'aria-label': t('Email') } });
+  const emailIn = textInput({ type: 'email', placeholder: 'name@example.com', attrs: { 'aria-label': t('Email') } });
   const openFor = (email) => {
     const users = (status && status.users) || [];
     const existing = users.find((u) => u.email === email);

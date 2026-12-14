@@ -177,7 +177,7 @@ function quotaLookupCard(ctx) {
     mount(host, emptyState({ icon: 'lock', compact: true, title: t('Administrators only'), body: t('Looking up a person\u2019s quota status needs the administrator role.') }));
     return card({ title: t('Personal quota status'), body: host });
   }
-  const input = textInput({ type: 'email', placeholder: 'name@company.com', attrs: { 'aria-label': t('Email') } });
+  const input = textInput({ type: 'email', placeholder: 'name@example.com', attrs: { 'aria-label': t('Email') } });
   const result = h('div');
   const run = async () => {
     const email = String(input.value || '').trim();
