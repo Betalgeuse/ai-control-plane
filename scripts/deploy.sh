@@ -219,6 +219,7 @@ if [[ -n "$CLI_PROJECTS" ]]; then
   guide_ctx projects "${SUMMARY_LINES[*]}"
   if [[ "$PREFLIGHT_ONLY" == "1" ]]; then
     log "Preflight finished for ${#SUMMARY_LINES[@]} project(s): ${SUMMARY_LINES[*]}"
+    guide_exit_intended "$multi_rc"
     exit "$multi_rc"
   fi
   log "All ${#SUMMARY_LINES[@]} project deployment(s) completed: ${SUMMARY_LINES[*]}"

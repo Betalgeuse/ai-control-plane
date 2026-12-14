@@ -200,6 +200,31 @@ class ModelTest(unittest.TestCase):
         en = self.model([], exit_code=0, lang="en")
         self.assertEqual(en["status_text"], "✅ Completed")
 
+    def test_warnings_only_preflight_is_ready_not_an_error(self):
+        # A read-only check that ends with exit 1 (warnings) is a result: no blocker, no "unclassified error".
+        events = [("warn", "warning %d" % i) for i in range(5)] + [("meta", "exit_intended", "1")]
+        m = self.model(events, exit_code=1, mode="preflight", args=["--project", "p1", "--preflight-only"])
+        self.assertEqual(m["status_text"], "⚠ 설치 가능(경고 5)")
+        self.assertEqual(m["blockers"], [])
+        box = install_guide.render_box(m, "/tmp/r.md")
+        self.assertIn("· … 외 1건 (리포트 참고)", box)
+        self.assertIn("설치 명령:", box)
+        self.assertNotIn("조치 후 재실행", box)
+        self.assertNotIn("--preflight-only", box.split("설치 명령:")[1].splitlines()[1])
+        self.assertIn("## 5. 설치 명령 (그대로 복사)", install_guide.render_markdown(m))
+        # An install that exits 1 without such a marker is still an error.
+        self.assertEqual(self.model([("warn", "w")], exit_code=1)["status"], "blocked")
+
+    def test_next_command_label_follows_the_status(self):
+        ok = self.model([], exit_code=0)
+        self.assertIn("재실행(업그레이드) 명령:", install_guide.render_box(ok, ""))
+        self.assertIn("## 5. 재실행(업그레이드) 명령", install_guide.render_markdown(ok))
+        bad = self.model([("block", "billing_disabled", "x")], exit_code=1)
+        self.assertIn("조치 후 재실행 명령:", install_guide.render_box(bad, ""))
+        dry = self.model([], exit_code=0, mode="dry-run", args=["--project", "p1", "--dry-run"])
+        self.assertIn("설치 명령:", install_guide.render_box(dry, ""))
+        self.assertNotIn("--dry-run", dry["resume"]["install"])
+
     def test_unclassified_error_keeps_the_last_log_lines(self):
         with tempfile.TemporaryDirectory() as tmp:
             state = write_state(tmp, [("error", "something odd happened"), ("step", "5/8 Secrets")])
