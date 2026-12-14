@@ -1302,6 +1302,10 @@ bq update --time_partitioning_expiration 10368000 PROJECT_ID:ge_analytics.modela
 
 Cloud Shell에서 설치 명령 한 줄(`bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/install.sh) --project PROJECT_ID`)을 다시 실행하거나, 저장소를 최신으로 받은 뒤 `scripts/deploy.sh --project PROJECT_ID`를 실행합니다. 둘 다 저장된 `deploy.<PROJECT_ID>.env`(연동 프로젝트, 리전, 관리자 등)를 그대로 쓰므로 바꿀 옵션만 붙입니다. `install.sh`에 준 옵션은 이 파일에 저장되어 다음 실행에도 쓰이고, `scripts/deploy.sh`에 준 옵션은 그 실행에만 적용됩니다. 저장된 연동 프로젝트나 viewer를 모두 빼려면 `--link-projects none`, `--viewers none`(대소문자 무관)을 붙입니다. 빈 값은 거절합니다. 화면 설정, 예산, 위젯 배치는 설정 버킷에 있어 그대로 유지됩니다.
 
+저장된 `deploy.<PROJECT_ID>.env`가 없는 PC(다른 관리자의 Cloud Shell, 새로 받은 저장소, 예전 버전으로 설치한 경우)에서도 같은 명령을 그대로 쓰면 됩니다. 설치 스크립트가 프로젝트에서 실행 중인 대시보드(Cloud Run `ai-control-plane`, 모든 리전)를 찾아 리전, 설정 버킷(`SETTINGS_BUCKET`), 세션 시크릿, 관리자·뷰어, 연동 프로젝트, 결제 내보내기 테이블, Caps API URL, 접근 방식 등을 읽어 그대로 이어받고, 설치 리포트의 '자동으로 처리한 것'에 `기존 배포 설정 상속` 항목으로 보여 준 뒤 이 파일에 저장합니다. 우선순위는 명령 옵션 > 저장 파일 > 실행 중인 대시보드 > 기본값입니다. 옵션이나 저장 파일 때문에 기존 배포의 리전·설정 버킷·세션 시크릿이 바뀌게 되면(두 번째 대시보드가 생기거나 설정이 비어 보이고 전원 로그아웃) 아무것도 바꾸지 않고 멈추고 리포트에 조치 방법을 적습니다. 의도한 변경이면 `--allow-config-change`, 완전히 별도의 새 대시보드면 `--new-deployment`를 붙입니다. 그 밖의 설정이 실행 중인 값과 달라지면 경고로 알려 줍니다. 필요하면 `--settings-bucket`, `--session-secret`, `--billing-export PROJECT.DATASET.TABLE`로 직접 지정할 수 있습니다.
+
+업그레이드는 IAP 로그인 허용 목록(`roles/iap.httpsResourceAccessor`)을 그대로 둡니다. 처음 설치할 때만 조직 도메인 등을 자동으로 등록하고, 업그레이드에서는 새 주체나 도메인을 추가하지 않으며 처음 설치였다면 추가했을 항목을 경고로 알려 줍니다(필요하면 대시보드 설정 > 접근 제어에서 추가하거나 `--sync-iap-access`). Cloud Run에 설치 스크립트 밖에서 직접 추가한 환경 변수와 시크릿 참조도 업그레이드 후 그대로 유지됩니다(리포트에 목록 표시). 이전 버전에서 쓰던 폐기된 변수만 정리합니다.
+
 **2.2.x 이하에서 2.3.0으로 (Caps API 전환)**
 
 2.3.0부터 집행은 Caps API만 합니다. 기존 배포는 자동으로 바뀌지 않으므로 아래 순서를 지킵니다. 순서를 바꾸면 같은 사람이 두 번 정지되거나, 정지되어 있던 사람이 풀릴 수 있습니다. 두 스크립트 모두 기본값은 시험 실행(명령만 출력)이고 `--apply`를 붙여야 바뀝니다.
@@ -1367,6 +1371,27 @@ done
 ```
 
 화면에서 그 프로젝트의 텔레메트리 라우팅을 만들었다면 설명이 `AI Control Plane telemetry route`인 싱크도 Logging > 로그 라우터에서 지웁니다.
+
+**롤백 (이전 리비전으로 되돌리기)**
+
+업그레이드 후 문제가 있으면 Cloud Run 트래픽을 이전 리비전으로 돌립니다. 대시보드(`ai-control-plane`)와 로그인 브리지(`ai-control-plane-signin`)는 따로 돌립니다. 이미지는 리비전마다 남아 있어 다시 빌드하지 않고, 전환은 수십 초 안에 끝나며 다운타임이 없습니다. 화면 설정·예산·조직 데이터는 설정 버킷(버전 관리 사용)에 있어 리비전과 무관하므로 트래픽 롤백으로 바뀌지 않습니다.
+
+```bash
+P=PROJECT_ID; R=REGION   # 실행 중인 리전: gcloud run services list --project $P --filter=metadata.name:ai-control-plane
+# 1) 현재 트래픽과 리비전 목록 (최신이 위)
+gcloud run services describe ai-control-plane --project $P --region $R --format="value(status.traffic)"
+gcloud run revisions list --service ai-control-plane --project $P --region $R --limit 5
+gcloud run revisions list --service ai-control-plane-signin --project $P --region $R --limit 5
+# 2) 이전 리비전으로 100% 전환 (대시보드, 그다음 로그인 브리지)
+gcloud run services update-traffic ai-control-plane --project $P --region $R --to-revisions=PREVIOUS_REVISION=100
+gcloud run services update-traffic ai-control-plane-signin --project $P --region $R --to-revisions=PREVIOUS_SIGNIN_REVISION=100
+# 3) 확인: 로그인 후 /api/v1/health 가 200 이면 OK
+```
+
+- `--to-revisions`는 트래픽을 그 리비전에 고정합니다. 문제를 고친 뒤에는 반드시 `--to-latest`로 되돌려야 이후 `install.sh` 배포가 새 리비전에 트래픽을 보냅니다: `gcloud run services update-traffic ai-control-plane --project $P --region $R --to-latest` (로그인 브리지도 같게).
+- 설정 자체를 되돌려야 하면 설정 버킷의 이전 객체 버전을 복원합니다: `gcloud storage ls -a gs://SETTINGS_BUCKET/control-plane/settings.json`으로 세대를 확인하고 `gcloud storage cp gs://SETTINGS_BUCKET/control-plane/settings.json#GENERATION gs://SETTINGS_BUCKET/control-plane/settings.json`.
+- 새 버전이 설정 형식을 바꾼 경우 이전 리비전이 새 형식을 읽지 못할 수 있습니다. 이 경우 위의 설정 버전 복원을 함께 합니다.
+- Caps API 롤백(서비스와 Enforcer Job)은 Caps API 저장소의 [운영 런북 9.3 롤백](https://github.com/ldu1225/gcp-ai-usage-caps-api/blob/main/docs/operations-runbook.md#93-롤백)을 따릅니다.
 
 ### 14.4 고객 프로젝트 사전 점검 (조직 정책·VPC Service Controls)
 

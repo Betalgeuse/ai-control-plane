@@ -3807,6 +3807,161 @@ class VpcScHardeningTest(unittest.TestCase):
             self.assertEqual(rc == "1", expect, f"version={cur}")
 
 
+def running_service_json(region="us-central1", caps_url=None, extra_env=(), extra_secrets=()):
+    """`gcloud run services list --format=json` of a project where the dashboard already runs (QA WS2: duleetest, whose
+    settings were made by an earlier install on another machine)."""
+    env = [{"name": k, "value": v} for k, v in (
+        ("PROJECT_ID", "demo-hub-proj"), ("AUDIT_PROJECT", "demo-hub-proj"), ("AUDIT_DATASET_ID", "ge_analytics"),
+        ("WORKSPACE_TIMEZONE", "Asia/Seoul"), ("ORGANIZATION_NAME", "Demo Organization"), ("DEFAULT_LOCALE", "ko"),
+        ("ADMIN_EMAILS", "lead@example.org,ops@example.org,owner@example.org"),
+        ("SETTINGS_BUCKET", "demo-hub-proj-control-plane"), ("DISCOVERY_ENGINE_LOCATIONS", "global,us"),
+        ("AGENT_ENGINE_REGIONS", "us-central1"), ("SCAN_PROJECTS", "demo-spoke-a"),
+        ("BILLING_PROJECT_ID", "demo-billing-proj"), ("BILLING_DATASET_ID", "billing_detailed_usage"),
+        ("BILLING_TABLE_ID", "gcp_billing_export_resource_v1_TEST"), ("AI_LOCATION", "global"),
+        ("ALLOWED_USERS", "*"), ("CAPS_API_BASE_URL", caps_url or os.environ["CAPS_API_BASE_URL"]),
+        ("OAUTH_CONNECT_SECRET", "projects/demo-hub-proj/secrets/ai-control-plane-oauth-connected-secret"),
+        ("AUTH_MODE", "google"), ("TELEMETRY_DATASET_LOCATION", region),
+        ("SIGN_IN_BRIDGE_URL", "https://ai-control-plane-signin-123456789012.%s.run.app" % region),
+        ("PUBLIC_BASE_URL", "https://ai-control-plane-123456789012.%s.run.app" % region),
+        ("ENFORCEMENT_BACKEND", "iam_deny")) + tuple(extra_env)]
+    secrets = (("SESSION_SECRET", "control-plane-session-secret"), ("ADMIN_INITIAL_PASSWORD", "ai-control-plane-admin-password"),
+               ("CAPS_API_KEY", "ai-control-plane-caps-api-key")) + tuple(extra_secrets)
+    env += [{"name": k, "valueFrom": {"secretKeyRef": {"name": v.split(":")[0], "key": (v.split(":") + ["latest"])[1]}}}
+            for k, v in secrets]
+    return json.dumps([
+        {"metadata": {"name": "ai-control-plane-signin", "labels": {"cloud.googleapis.com/location": region}}},
+        {"metadata": {"name": "ai-control-plane", "labels": {"cloud.googleapis.com/location": region}},
+         "spec": {"template": {
+             "metadata": {"annotations": {"autoscaling.knative.dev/maxScale": "5"}},
+             "spec": {"serviceAccountName": "ai-control-plane-sa@demo-hub-proj.iam.gserviceaccount.com",
+                      "containers": [{"env": env, "resources": {"limits": {"cpu": "1", "memory": "2Gi"}}}]}}}}])
+
+
+class ExistingDeploymentInheritTest(unittest.TestCase):
+    """QA WS2-01/02/06: re-running the documented install/upgrade command on a machine without the saved
+    deploy.PROJECT_ID.env updates the running dashboard in place (its region, settings bucket, session secret,
+    administrators, ...) instead of installing a second one; a run that would move it stops with a guide; variables set
+    on the service by hand survive the update."""
+
+    def run(self, result=None):  # noqa: D401 - each test gets its own working directory for the install report
+        with tempfile.TemporaryDirectory() as tmp:
+            self.tmp = tmp
+            return super().run(result)
+
+    def deploy(self, *args, service=None, ws=None, script="scripts/deploy.sh", **fake):
+        fake.setdefault("CAPS_API_BASE_URL", None)        # nothing saved or given: it must come from the service
+        say = {"^run services list": service if service is not None else running_service_json()}
+        env, log = fake_env(self.tmp, FAKE_SAY=json.dumps(say), INSTALL_GUIDE_REPORT_DIR=self.tmp, **fake)
+        root = ws or ROOT
+        res = run_script(os.path.join(root, script), ["--project", "demo-hub-proj", *args, "--dry-run"], env,
+                         cwd=self.tmp)
+        return res, read_log(log)
+
+    def report(self):
+        names = [n for n in os.listdir(self.tmp) if n.startswith("install-report-") and n.endswith(".md")]
+        self.assertTrue(names, "no install report")
+        with open(os.path.join(self.tmp, sorted(names)[-1]), encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_inherits_the_running_dashboard_without_a_snapshot(self):
+        res, _ = self.deploy()
+        self.assertEqual(res.returncode, 0, msg=(res.stdout, res.stderr))
+        out = res.stdout + res.stderr
+        self.assertIn("Deploying ai-control-plane to demo-hub-proj (us-central1)", res.stdout)
+        self.assertNotIn("asia-northeast3", out)
+        for text in ("##SETTINGS_BUCKET=demo-hub-proj-control-plane", "SESSION_SECRET=control-plane-session-secret:latest",
+                     "##ADMIN_EMAILS=lead@example.org,ops@example.org,owner@example.org", "##ALLOWED_USERS=*",
+                     "##SCAN_PROJECTS=demo-spoke-a", "##BILLING_TABLE_ID=gcp_billing_export_resource_v1_TEST",
+                     "##BILLING_PROJECT_ID=demo-billing-proj", "##ORGANIZATION_NAME=Demo Organization",
+                     "--memory 2Gi", "--max-instances 5", "##CAPS_API_BASE_URL=" + os.environ["CAPS_API_BASE_URL"]):
+            self.assertIn(text, res.stderr, text)
+        self.assertNotIn("ADMIN_EMAILS defaulted to active gcloud account", out)
+        self.assertNotIn("gs://demo-hub-proj-ai-control-plane-settings", out)
+        self.assertIn("inherited SETTINGS_BUCKET=demo-hub-proj-control-plane", res.stdout)
+        report = self.report()
+        self.assertIn("기존 배포 설정 상속: SETTINGS_BUCKET=demo-hub-proj-control-plane (실행 중인 ai-control-plane, us-central1)",
+                      report)
+        self.assertIn("기존 배포 설정 상속: REGION=us-central1", report)
+        self.assertIn("기존 배포 설정 상속: SESSION_SECRET_NAME=control-plane-session-secret", report)
+        self.assertIn("기존 배포 설정 상속: ADMIN_EMAILS=lead@example.org,ops@example.org,owner@example.org", report)
+
+    def test_flags_and_snapshot_win_over_the_running_dashboard_and_changes_are_warned(self):
+        res, _ = self.deploy("--admins", "new-lead@example.org", "--viewers", "none")
+        self.assertEqual(res.returncode, 0, msg=(res.stdout, res.stderr))
+        self.assertIn("##ADMIN_EMAILS=new-lead@example.org##", res.stderr)
+        self.assertNotIn("ALLOWED_USERS=", res.stderr.replace("changes ALLOWED_USERS", ""))
+        self.assertIn("this run changes ADMIN_EMAILS of the running dashboard", res.stderr)
+        self.assertIn("##SETTINGS_BUCKET=demo-hub-proj-control-plane", res.stderr)   # the rest is still inherited
+
+    def test_region_bucket_or_session_secret_change_is_blocked_with_a_guide(self):
+        for args, change in ((("--region", "asia-northeast3"), "REGION: us-central1 -> asia-northeast3"),
+                             (("--settings-bucket", "demo-other-bucket"),
+                              "SETTINGS_BUCKET: demo-hub-proj-control-plane -> demo-other-bucket"),
+                             (("--session-secret", "other-secret"),
+                              "SESSION_SECRET_NAME: control-plane-session-secret -> other-secret")):
+            for name in os.listdir(self.tmp):
+                if name.startswith("install-report-"):
+                    os.remove(os.path.join(self.tmp, name))
+            res, calls = self.deploy(*args)
+            self.assertNotEqual(res.returncode, 0, args)
+            self.assertIn("already runs in demo-hub-proj (us-central1) and this run would change: " + change,
+                          res.stderr, args)
+            self.assertNotIn("run deploy", calls, args)
+            self.assertNotIn("[dry-run] gcloud run deploy", res.stderr, args)
+            report = self.report()
+            self.assertIn("existing_deployment_conflict", report, args)
+            self.assertIn("--allow-config-change", report, args)
+        res, _ = self.deploy("--region", "asia-northeast3", "--allow-config-change")
+        self.assertEqual(res.returncode, 0, msg=(res.stdout, res.stderr))
+        self.assertIn("--allow-config-change: going ahead", res.stderr)
+        self.assertIn("Deploying ai-control-plane to demo-hub-proj (asia-northeast3)", res.stdout)
+        # --new-deployment: a separate dashboard, nothing inherited
+        res, _ = self.deploy("--region", "asia-northeast3", "--new-deployment",
+                             CAPS_API_BASE_URL=os.environ["CAPS_API_BASE_URL"])
+        self.assertEqual(res.returncode, 0, msg=(res.stdout, res.stderr))
+        self.assertIn("##SETTINGS_BUCKET=demo-hub-proj-ai-control-plane-settings", res.stderr)
+
+    def test_several_regions_need_region(self):
+        two = json.loads(running_service_json("us-central1")) + json.loads(running_service_json("europe-west1"))
+        res, _ = self.deploy(service=json.dumps(two))
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("runs in several regions (europe-west1,us-central1)", res.stderr)
+        res, _ = self.deploy("--region", "europe-west1", service=json.dumps(two))
+        self.assertEqual(res.returncode, 0, msg=(res.stdout, res.stderr))
+        self.assertIn("Deploying ai-control-plane to demo-hub-proj (europe-west1)", res.stdout)
+
+    def test_variables_set_by_hand_survive_the_update(self):
+        res, _ = self.deploy(service=running_service_json(extra_env=(("KEY_ROTATED_AT", "20261203T123730Z"),),
+                                                          extra_secrets=(("PARTNER_TOKEN", "partner-token:3"),)))
+        self.assertEqual(res.returncode, 0, msg=(res.stdout, res.stderr))
+        self.assertIn("##KEY_ROTATED_AT=20261203T123730Z", res.stderr)
+        self.assertIn(",PARTNER_TOKEN=partner-token:3", res.stderr)
+        self.assertNotIn("ENFORCEMENT_BACKEND=", res.stderr)          # retired: removed on purpose
+        self.assertIn("kept variables set on ai-control-plane outside the installer: KEY_ROTATED_AT PARTNER_TOKEN",
+                      res.stdout)
+        self.assertIn("설치 스크립트 밖에서 추가된 Cloud Run 환경 변수 유지: KEY_ROTATED_AT PARTNER_TOKEN", self.report())
+
+    def test_installer_without_snapshot_writes_no_defaults_over_the_running_dashboard(self):
+        ws = os.path.join(self.tmp, "ws")
+        copy_scripts(ws, *SCRIPT_FILES)
+        res, _ = self.deploy(ws=ws, script="scripts/install.sh", ACP_SAVE_ENV_ON_DRY_RUN="1")
+        self.assertEqual(res.returncode, 0, msg=(res.stdout, res.stderr))
+        self.assertIn("a dashboard already runs there; its settings are inherited", res.stdout)
+        self.assertIn("Deploying ai-control-plane to demo-hub-proj (us-central1)", res.stdout)
+        with open(os.path.join(ws, "deploy.demo-hub-proj.env"), encoding="utf-8") as fh:
+            saved = fh.read()
+        for key in ("REGION=", "ADMIN_EMAILS=", "ALLOWED_USERS=", "SCAN_PROJECTS=", "ACCESS_MODE="):
+            self.assertNotIn(key, saved)
+
+    def test_missing_caps_url_is_not_reported_as_an_unhealthy_caps_api(self):
+        res, _ = self.deploy(service="[]")
+        self.assertNotEqual(res.returncode, 0)
+        report = self.report()
+        self.assertIn("Caps API URL 미지정(저장값 없음)", report)
+        self.assertNotIn("Caps API 상태 확인 실패", report)
+        self.assertIn("--caps-api-url <CAPS_URL> --caps-api-project demo-caps-proj", report)
+
+
 if __name__ == "__main__":
     unittest.main()
 

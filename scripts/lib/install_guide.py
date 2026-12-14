@@ -218,6 +218,48 @@ CATALOG = {
         ],
         "verify": ["curl -sS -o /dev/null -w '%{{http_code}}\\n' {caps_url}/v1/health   # 200 이면 OK"],
     },
+    "caps_api_url_missing": {
+        "title": ("Caps API URL 미지정(저장값 없음)", "Caps API URL not given (nothing saved)"),
+        "cause": ("--caps-api-url 이 없고, 이 PC에 저장된 값(deploy.PROJECT_ID.env)도, 이 프로젝트에서 실행 중인 대시보드도 없어 "
+                  "Caps API 주소를 알 수 없습니다. Caps API 상태 이상이 아닙니다.",
+                  "No --caps-api-url, no saved value on this machine (deploy.PROJECT_ID.env) and no running dashboard in "
+                  "this project to take it from. The Caps API itself was not checked."),
+        "impact": ("대시보드의 사용량·한도 기능이 Caps API 에 의존하므로 아무것도 설치하지 않았습니다.",
+                   "Usage and caps run in the Caps API, so nothing was installed."),
+        "owner": "installer",
+        "actions": [
+            "# Caps API 주소 확인 (Caps API 설치 결과에도 출력됩니다)",
+            "gcloud run services list --project {caps_project} --filter=metadata.name:gcp-ai-usage-caps-api "
+            "--format='value(status.url)'",
+            "# 재실행 명령 끝에 --caps-api-url <URL> --caps-api-project {caps_project} 를 붙여 다시 실행",
+            "# Caps API 가 아직 없다면 Caps API 를 먼저 설치하세요 (README 2장)",
+        ],
+        "verify": ["curl -sS -o /dev/null -w '%{{http_code}}\\n' <URL>/v1/health   # 200 이면 OK"],
+        "rerun_extra": ["--caps-api-url", "<CAPS_URL>", "--caps-api-project", "{caps_project}"],
+    },
+    "existing_deployment_conflict": {
+        "title": ("기존 배포와 다른 리전/설정 버킷/세션 시크릿", "Run would change the existing deployment"),
+        "cause": ("'{project}' 에서 {service} 가 이미 {existing_region} 에서 실행 중입니다 (설정 버킷 gs://{existing_bucket}, "
+                  "세션 시크릿 {existing_secret}). 이번 실행은 다음을 바꾸려 했습니다: {changes}",
+                  "{service} already runs in '{project}' ({existing_region}; settings bucket gs://{existing_bucket}, "
+                  "session secret {existing_secret}). This run would change: {changes}"),
+        "impact": ("그대로 진행하면 다른 리전에 두 번째 대시보드가 생기거나, 빈(또는 오래된) 설정 버킷으로 바뀌어 설정·예산·조직·계정이 "
+                   "사라진 것처럼 보이고, 세션 시크릿이 바뀌면 전원 로그아웃됩니다. 아무것도 바꾸지 않고 멈췄습니다.",
+                   "Going ahead would install a second dashboard in another region or switch to an empty (or stale) "
+                   "settings bucket - settings, budgets and accounts would look lost - and a new session secret signs "
+                   "everybody out. Nothing was changed."),
+        "owner": "installer",
+        "actions": [
+            "# 권장(업그레이드): 충돌하는 인자(--region / --settings-bucket / --session-secret)를 빼고 다시 실행 - "
+            "실행 중인 대시보드의 값을 자동 상속합니다",
+            "# 또는 기존 값으로 명시: --region {existing_region} --settings-bucket {existing_bucket} "
+            "--session-secret {existing_secret}",
+            "# 정말 바꾸려는 경우에만: --allow-config-change (다른 리전이면 기존 대시보드는 그대로 남음), "
+            "완전히 별도 배포는 --new-deployment",
+        ],
+        "verify": ["gcloud run services list --project {project} --filter=metadata.name:{service} "
+                   "--format='table(metadata.name,region,status.url)'"],
+    },
     "caps_api_key_rejected": {
         "title": ("Caps API 키 거부", "Caps API key rejected"),
         "cause": ("Caps API 가 대시보드용 API 키를 거부했습니다(만료·폐기 또는 caps:read 범위 없음).",
@@ -563,7 +605,9 @@ _BUILD_URL_RE = re.compile(r"https://console\.cloud\.google\.com/cloud-build/bui
 
 RULES = [
     ("caps_api_key_rejected", re.compile(r"Caps API refused the key|invalid_api_key", re.I)),
-    ("caps_api_unhealthy", re.compile(r"Caps API .*(not reachable|not healthy|reports status)|CAPS_API_BASE_URL is required", re.I)),
+    ("caps_api_url_missing", re.compile(r"CAPS_API_BASE_URL is required", re.I)),
+    ("existing_deployment_conflict", re.compile(r"already runs in .* and this run would change", re.I)),
+    ("caps_api_unhealthy", re.compile(r"Caps API .*(not reachable|not healthy|reports status)", re.I)),
     ("vpcsc_perimeter", re.compile(r"vpcServiceControls|VPC Service Controls|SECURITY_POLICY_VIOLATED|"
                                    r"SecurityPolicyViolated|prohibited by organization", re.I)),
     ("resource_location_denied", re.compile(r"gcp\.resourceLocations|location[_ ]restriction|"
@@ -788,7 +832,7 @@ def build_model(st: dict, exit_code: int, lang: str = "ko") -> dict:
             "verify": [mask(fill(v, values)) for v in entry.get("verify") or []],
             "detail": mask(b.get("detail") or "")[:1500],
             "project": values.get("project", ""),
-            "rerun_extra": entry.get("rerun_extra") or [],
+            "rerun_extra": [fill(x, values) for x in entry.get("rerun_extra") or []],
             "warn_only": bool(b.get("warn_only")),
         })
 

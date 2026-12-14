@@ -57,6 +57,17 @@
 #   --vpc-subnet NAME       Subnet for --vpc-network (enable Private Google Access on it; "none" clears)
 #   --vpc-egress MODE       Cloud Run VPC egress mode when --vpc-network is set: all-traffic (default) or
 #                           private-ranges-only
+#   --settings-bucket NAME  Cloud Storage bucket of the dashboard's settings (default: PROJECT-SERVICE-settings, or the
+#                           bucket the running dashboard uses)
+#   --session-secret NAME   Secret Manager secret that signs sessions (default: SERVICE-session-secret, or the one the
+#                           running dashboard uses; a different one signs everybody out)
+#   --billing-export PROJECT.DATASET.TABLE  BigQuery billing export table (alias --billing-table; default: the one the
+#                           running dashboard reads, else auto-detected)
+#   --allow-config-change   Go ahead although this run would move an existing dashboard to another region, settings
+#                           bucket or session secret (without it the run stops with a guide)
+#   --new-deployment        Deploy as a new, separate dashboard: do not inherit from (or check against) a running one
+#   --sync-iap-access       On an update, add the IAP sign-in allowlist entries a first install would add (by default an
+#                           update keeps the existing IAP allowlist exactly and only reports differences)
 #   --image IMAGE           Deploy this prebuilt image and skip the build (REGION-docker.pkg.dev/PROJECT/REPO/NAME:TAG)
 #   --worker-pool POOL      Build in this Cloud Build private pool: a pool name in --region, or
 #                           projects/PROJECT/locations/REGION/workerPools/POOL ("none" clears a saved pool; default:
@@ -76,6 +87,11 @@
 #   -h, --help              Show this help
 #
 # Every setting can also be put in deploy.env (see deploy.env.example for the full list).
+#
+# Settings come from, in this order: flags > deploy.env / the saved deploy.PROJECT_ID.env > the running dashboard
+# (Cloud Run service SERVICE in any region of the project: its region, settings bucket, session secret, administrators,
+# viewers, linked projects, billing export, Caps API URL, ...) > defaults. A machine without the saved snapshot
+# therefore updates the existing dashboard in place instead of installing a second one.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -117,6 +133,12 @@ CLI_VPC_EGRESS=""
 CLI_PREFLIGHT_STRICT=""
 CLI_IMAGE=""
 CLI_WORKER_POOL=""
+CLI_SETTINGS_BUCKET=""
+CLI_SESSION_SECRET=""
+CLI_BILLING_EXPORT=""
+ALLOW_CONFIG_CHANGE=0
+NEW_DEPLOYMENT=0
+CLI_SYNC_IAP=""
 PREFLIGHT_ONLY=0
 
 # Prints the comment block at the top of this file (every line after the shebang up to `set -euo pipefail`).
@@ -167,6 +189,12 @@ while [[ $# -gt 0 ]]; do
     --vpc-egress) need_arg "$@"; CLI_VPC_EGRESS="$2"; shift 2 ;;
     --image) need_arg "$@"; CLI_IMAGE="$2"; shift 2 ;;
     --worker-pool) need_arg "$@"; CLI_WORKER_POOL="$2"; shift 2 ;;
+    --settings-bucket) need_arg "$@"; CLI_SETTINGS_BUCKET="$2"; shift 2 ;;
+    --session-secret) need_arg "$@"; CLI_SESSION_SECRET="$2"; shift 2 ;;
+    --billing-export|--billing-table) need_arg "$@"; CLI_BILLING_EXPORT="$2"; shift 2 ;;
+    --allow-config-change) ALLOW_CONFIG_CHANGE=1; shift ;;
+    --new-deployment) NEW_DEPLOYMENT=1; shift ;;
+    --sync-iap-access) CLI_SYNC_IAP="true"; shift ;;
     --skip-preflight-blockers) CLI_PREFLIGHT_STRICT="false"; shift ;;
     --auto-discover-projects) CLI_SCAN_ALL="true"; shift ;;
     --no-auto-discover-projects) CLI_SCAN_ALL="false"; shift ;;
@@ -240,6 +268,8 @@ elif [[ -f "$CONFIG" ]]; then
   # shellcheck disable=SC1090
   source "$CONFIG"
 fi
+# Every variable the environment or the settings file defined (even empty): those win over the running dashboard.
+ACP_PRESET_VARS=" $(compgen -v | tr '\n' ' ') "
 
 if [[ "$CONFIG_EXPLICIT" == "1" ]]; then
   LOADED_CFG_LABEL="$(basename "$CONFIG")"
@@ -287,6 +317,17 @@ SCAN_ALL_PROJECTS="${SCAN_ALL_PROJECTS:-${AUTO_DISCOVER_PROJECTS:-}}"
 [[ -n "$CLI_IMAGE" ]] && IMAGE="$CLI_IMAGE"
 [[ -n "$CLI_WORKER_POOL" ]] && CLOUD_BUILD_WORKER_POOL="$CLI_WORKER_POOL"
 [[ -n "$CLI_PREFLIGHT_STRICT" ]] && PREFLIGHT_STRICT="$CLI_PREFLIGHT_STRICT"
+[[ -n "$CLI_SETTINGS_BUCKET" ]] && SETTINGS_BUCKET="$CLI_SETTINGS_BUCKET"
+[[ -n "$CLI_SESSION_SECRET" ]] && SESSION_SECRET_NAME="$CLI_SESSION_SECRET"
+[[ -n "$CLI_SYNC_IAP" ]] && IAP_SYNC_ON_UPGRADE="$CLI_SYNC_IAP"
+if [[ -n "$CLI_BILLING_EXPORT" ]]; then
+  # PROJECT.DATASET.TABLE (or PROJECT:DATASET.TABLE, as bq prints it)
+  [[ "$CLI_BILLING_EXPORT" =~ ^([a-z][a-z0-9-]{4,28}[a-z0-9])[.:]([A-Za-z0-9_]+)\.([A-Za-z0-9_-]+)$ ]] \
+    || die "--billing-export must be PROJECT.DATASET.TABLE (for example my-billing-proj.billing_export.gcp_billing_export_resource_v1_XXXXXX)"
+  BILLING_PROJECT_ID="${BASH_REMATCH[1]}"
+  BILLING_DATASET="${BASH_REMATCH[2]}"
+  BILLING_TABLE="${BASH_REMATCH[3]}"
+fi
 # "none" is an explicit empty value (--link-projects none, --viewers none, --vpc-network none, --vpc-subnet none,
 # --worker-pool none): it clears what deploy.env or the installer's snapshot holds, where an empty flag value would be
 # refused as a likely mistake.
@@ -330,6 +371,74 @@ if [[ -z "$PROJECT_ID" || "$PROJECT_ID" == your-* || "$PROJECT_ID" == "PROJECT_I
   if [[ -n "$ACTIVE_GCP_PROJECT" && "$CONFIG_EXPLICIT" == "0" ]]; then
     PROJECT_ID="$ACTIVE_GCP_PROJECT"
     info "using active gcloud project: ${PROJECT_ID}"
+  fi
+fi
+
+# ----------------------------------------------------------------- existing deployment (inherit, never fork silently)
+# A dashboard that already runs in this project (any region) is the deployment this run updates. Settings that neither
+# a flag nor the settings file gives are read from it, so a machine without the saved deploy.PROJECT_ID.env (another
+# administrator's Cloud Shell, a fresh clone, an old installer) keeps its region, settings bucket, session secret,
+# administrators, viewers, linked projects, billing export and Caps API instead of falling back to the defaults.
+EXISTING_STATUS="none"
+EXISTING_ERROR=""
+EXISTING_REGIONS=""
+EXISTING_REGION=""
+EXISTING_KEYS=()
+EXISTING_VALS=()
+EXISTING_EXTRA_ENV=()       # KEY=VALUE set on the service by hand (kept on update)
+EXISTING_EXTRA_SECRETS=()   # KEY=SECRET:VERSION set on the service by hand (kept on update)
+EXISTING_RETIRED=()
+INHERITED_KEYS=()
+# existing_value KEY: the value the running dashboard has for the deploy setting KEY (empty when none).
+existing_value() {
+  local i
+  for i in ${EXISTING_KEYS[@]+"${!EXISTING_KEYS[@]}"}; do
+    [[ "${EXISTING_KEYS[$i]}" == "$1" ]] && { printf '%s' "${EXISTING_VALS[$i]}"; return 0; }
+  done
+  return 0
+}
+if [[ "$NEW_DEPLOYMENT" == "1" ]]; then
+  info "--new-deployment: a running dashboard is neither inherited nor checked against"
+elif [[ "$PROJECT_ID" =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]$ ]]; then
+  _lookup_service="$(trim_ws "${SERVICE_NAME:-ai-control-plane}")"
+  while IFS=$'\t' read -r _kind _key _val; do
+    case "$_kind" in
+      STATUS) EXISTING_STATUS="$_key"; [[ "$_key" == "error" ]] && EXISTING_ERROR="$_val" ;;
+      REGIONS) EXISTING_REGIONS="$_key" ;;
+      CHOSEN) EXISTING_REGION="$_key" ;;
+      MAP) EXISTING_KEYS+=("$_key"); EXISTING_VALS+=("$_val") ;;
+      EXTRA_ENV) EXISTING_EXTRA_ENV+=("${_key}=${_val}") ;;
+      EXTRA_SECRET) EXISTING_EXTRA_SECRETS+=("${_key}=${_val}") ;;
+      RETIRED) EXISTING_RETIRED+=("$_key") ;;
+    esac
+  done < <(acp_discover_existing "$PROJECT_ID" "$_lookup_service" "$(trim_ws "${REGION:-}")")
+  if [[ "$EXISTING_STATUS" == "error" ]]; then
+    warn "could not check for a running ${_lookup_service} in ${PROJECT_ID} (${EXISTING_ERROR}): settings that are not saved on this machine fall back to the defaults. [한국어] 실행 중인 기존 대시보드를 확인하지 못했습니다. 이 PC에 저장되지 않은 설정은 기본값이 됩니다. 기존 배포를 업그레이드하는 중이라면 --region / --settings-bucket / --session-secret 를 기존 값으로 지정하세요."
+  elif [[ "$EXISTING_STATUS" == "found" && -n "$EXISTING_REGION" ]]; then
+    info "existing deployment: ${_lookup_service} in ${EXISTING_REGION} (settings that no flag or saved file gives are inherited from it)"
+    for _i in "${!EXISTING_KEYS[@]}"; do
+      _key="${EXISTING_KEYS[$_i]}"
+      # A value a flag, the environment or the settings file gives wins. An empty value there means "the default"
+      # (deploy.env.example), so it is filled in, except for lists where empty is a choice of its own ("none").
+      case "$_key" in
+        ALLOWED_USERS) [[ -n "$CLI_VIEWERS" || "$ACP_PRESET_VARS" =~ \ (ALLOWED_USERS|INITIAL_VIEWERS|VIEWERS|VIEWER_EMAILS)\  ]] && continue ;;
+        SCAN_PROJECTS) [[ -n "$CLI_LINK_PROJECTS" || "$ACP_PRESET_VARS" =~ \ (SCAN_PROJECTS|LINKED_PROJECTS|WORKSPACE_PROJECTS)\  ]] && continue ;;
+        SCAN_ALL_PROJECTS) [[ "$ACP_PRESET_VARS" =~ \ (SCAN_ALL_PROJECTS|AUTO_DISCOVER_PROJECTS)\  ]] && continue ;;
+        VPC_NETWORK|VPC_SUBNET|VPC_EGRESS) [[ -n "$CLI_VPC_NETWORK$CLI_VPC_SUBNET" || "$ACP_PRESET_VARS" == *" ${_key} "* ]] && continue ;;
+        BILLING_PROJECT_ID|BILLING_DATASET|BILLING_TABLE) [[ -n "$CLI_BILLING_EXPORT" ]] && continue ;;
+      esac
+      [[ -z "${!_key:-}" ]] || continue
+      printf -v "$_key" '%s' "${EXISTING_VALS[$_i]}"
+      INHERITED_KEYS+=("$_key")
+    done
+    if [[ ${#INHERITED_KEYS[@]} -gt 0 ]]; then
+      for _key in "${INHERITED_KEYS[@]}"; do
+        _shown="$(existing_value "$_key")"
+        [[ ${#_shown} -le 90 ]] || _shown="${_shown:0:87}..."
+        info "  inherited ${_key}=${_shown}"
+        guide_auto "기존 배포 설정 상속: ${_key}=${_shown} (실행 중인 ${_lookup_service}, ${EXISTING_REGION})"
+      done
+    fi
   fi
 fi
 
@@ -384,7 +493,7 @@ case "$(trim_ws "${ROTATE_CAPS_API_KEY:-0}" | tr '[:upper:]' '[:lower:]')" in
   1|true|yes) ROTATE_CAPS_API_KEY=1 ;;
   *) ROTATE_CAPS_API_KEY=0 ;;
 esac
-CAPS_KEY_SECRET_NAME="${SERVICE_NAME}-caps-api-key"
+CAPS_KEY_SECRET_NAME="$(trim_ws "${CAPS_KEY_SECRET_NAME:-${SERVICE_NAME}-caps-api-key}")"
 CAPS_BOOTSTRAP_SECRET="${CAPS_API_SERVICE}-bootstrap-key"
 # Settings of the retired local enforcement engine (older deploy.env files and saved deploy.PROJECT_ID.env snapshots):
 # ignored with a warning. ENFORCEMENT_JOB_REGION is still used to look for that engine's leftovers (end of step 8).
@@ -467,6 +576,68 @@ fi
 [[ "$SERVICE_ACCOUNT_ID" =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]$ ]] || die "SERVICE_ACCOUNT_ID '${SERVICE_ACCOUNT_ID}' must be 6-30 lowercase letters, digits and hyphens, starting with a letter and ending with a letter or digit"
 [[ -n "$SETTINGS_BUCKET" ]] || SETTINGS_BUCKET="$(default_settings_bucket "$PROJECT_ID" "$SERVICE_NAME")"
 [[ ${#SETTINGS_BUCKET} -le 63 ]] || die "SETTINGS_BUCKET '${SETTINGS_BUCKET}' is longer than 63 characters; set a shorter SETTINGS_BUCKET"
+
+# An update must never quietly fork the deployment: a second dashboard in another region, another (empty or stale)
+# settings bucket or another session secret (everybody signed out) is a stop with a guide unless --allow-config-change.
+# Other differences from the running dashboard (flags or the saved file win) are reported as warnings.
+CONFIG_CONFLICTS=()
+EXISTING_IN_REGION=0
+if [[ "$NEW_DEPLOYMENT" != "1" && "$EXISTING_STATUS" == "found" ]]; then
+  if [[ -z "$EXISTING_REGION" ]]; then
+    # Several dashboards of this name and none in the region this run names: which one to update is not guessed.
+    CONFIG_CONFLICTS+=("REGION: ${SERVICE_NAME} runs in several regions (${EXISTING_REGIONS}); pass --region with the one to update (this run: ${REGION})")
+  else
+    [[ "$REGION" == "$EXISTING_REGION" ]] && EXISTING_IN_REGION=1
+    for _key in REGION SETTINGS_BUCKET SESSION_SECRET_NAME; do
+      _old="$(existing_value "$_key")"
+      [[ -n "$_old" && "$_old" != "${!_key}" ]] && CONFIG_CONFLICTS+=("${_key}: ${_old} -> ${!_key}")
+    done
+    for _key in ADMIN_EMAILS ALLOWED_USERS SCAN_PROJECTS BILLING_PROJECT_ID BILLING_DATASET BILLING_TABLE \
+        CAPS_API_BASE_URL ACCESS_MODE AUDIT_DATASET DATASET_LOCATION WORKSPACE_TIMEZONE ADMIN_SECRET_NAME \
+        CAPS_KEY_SECRET_NAME SERVICE_ACCOUNT_ID VPC_NETWORK; do
+      _old="$(existing_value "$_key")"
+      _new="${!_key:-}"
+      [[ -n "$_old" && "$(trim_ws "$_old" | tr -d ' ')" != "$(trim_ws "$_new" | tr -d ' ')" ]] || continue
+      warn "this run changes ${_key} of the running dashboard: '${_old}' -> '${_new:-(empty)}' [한국어] 기존 배포와 다른 설정이 적용됩니다(플래그/저장 파일 값 우선): ${_key} '${_old}' → '${_new:-(비움)}'"
+    done
+  fi
+  _where="$EXISTING_REGION"
+  [[ -n "$_where" ]] || _where="$EXISTING_REGIONS"
+  if [[ ${#CONFIG_CONFLICTS[@]} -gt 0 ]]; then
+    _conflicts="$(printf '%s; ' "${CONFIG_CONFLICTS[@]}")"
+    _conflicts="${_conflicts%; }"
+    if [[ "$ALLOW_CONFIG_CHANGE" == "1" ]]; then
+      warn "--allow-config-change: going ahead although this changes the existing deployment (${_conflicts}). A dashboard in another region is a second deployment: the one in ${EXISTING_REGIONS} keeps running until you remove it. [한국어] 기존 배포 설정 변경을 허용했습니다: ${_conflicts}"
+    else
+      guide_block existing_deployment_conflict "$_conflicts" "service=${SERVICE_NAME}" \
+        "existing_region=${_where}" \
+        "existing_bucket=$(existing_value SETTINGS_BUCKET)" "existing_secret=$(existing_value SESSION_SECRET_NAME)" \
+        "changes=${_conflicts}"
+      guide_stopped_by_blockers
+      if [[ "$PREFLIGHT_ONLY" == "1" ]]; then
+        warn "preflight: this run would change the existing deployment (${_conflicts})"
+        guide_preflight_exit
+      fi
+      die "${SERVICE_NAME} already runs in ${PROJECT_ID} (${_where}) and this run would change: ${_conflicts}. That would install a second dashboard or switch it to another settings bucket / session secret (settings, budgets and accounts look lost; everybody is signed out). Re-run without the conflicting flags (the running dashboard's values are inherited), set them to the running values, or pass --allow-config-change (or --new-deployment for a separate dashboard) if this is intended. [한국어] 기존 배포(${_where})와 리전/설정 버킷/세션 시크릿이 달라 중단했습니다: ${_conflicts}. 충돌하는 인자를 빼고 다시 실행하면 기존 값을 상속합니다. 정말 바꾸려면 --allow-config-change 를 붙이세요."
+    fi
+  fi
+fi
+# An update keeps the IAP sign-in allowlist as it is (configure_iap_access reports what a first install would add).
+IAP_UPGRADE="$EXISTING_IN_REGION"
+IAP_SYNC_ON_UPGRADE="$(trim_ws "${IAP_SYNC_ON_UPGRADE:-false}" | tr '[:upper:]' '[:lower:]')"
+# Persist what was inherited in the per-project snapshot, so later runs on this machine read it from there.
+if [[ ${#INHERITED_KEYS[@]} -gt 0 && "$DRY_RUN" != "1" && "$CONFIG_EXPLICIT" != "1" && -n "$CLI_PROJECT" ]]; then
+  _pairs=("PROJECT_ID=${PROJECT_ID}")
+  for _key in "${INHERITED_KEYS[@]}"; do
+    _pairs+=("${_key}=$(existing_value "$_key")")
+  done
+  if [[ ! -f "$PER_PROJ_CFG" ]]; then
+    printf '# AI Control Plane settings for %s, inherited from the running dashboard by scripts/deploy.sh (git-ignored).\n' "$PROJECT_ID" >"$PER_PROJ_CFG"
+  fi
+  acp_update_snapshot "$PER_PROJ_CFG" "${_pairs[@]}" \
+    && info "saved the inherited settings in $(basename "$PER_PROJ_CFG")" \
+    || warn "could not save the inherited settings in $(basename "$PER_PROJ_CFG")"
+fi
 case "$ACCESS_MODE" in
   google|password) ;;
   google_oauth) [[ -f "$OAUTH_CLIENT_JSON" ]] || die "ACCESS_MODE=google_oauth needs OAUTH_CLIENT_JSON (downloaded OAuth client JSON)" ;;
@@ -495,6 +666,11 @@ esac
 if [[ "$MAINTENANCE_SCHEDULE" != "off" ]]; then
   read -r -a _cron_fields <<<"$MAINTENANCE_SCHEDULE"
   [[ "${#_cron_fields[@]}" -eq 5 ]] || die "MAINTENANCE_SCHEDULE must be a 5-field cron expression (for example */15 * * * *) or off"
+fi
+if [[ -z "$CAPS_API_BASE_URL" ]]; then
+  # Not given, not saved and no running dashboard to take it from: a missing setting, not an unhealthy Caps API.
+  guide_block caps_api_url_missing "CAPS_API_BASE_URL is required (${LOADED_CFG_LABEL})" "caps_project=${CAPS_API_PROJECT:-<CAPS_PROJECT>}"
+  guide_stopped_by_blockers
 fi
 [[ -n "$CAPS_API_BASE_URL" ]] || die "CAPS_API_BASE_URL is required: install the Caps API first (its deployment prints the URL), then pass --caps-api-url https://... and --caps-api-project <Caps API project> (no saved CAPS_API_BASE_URL on this machine: ${LOADED_CFG_LABEL}). Usage, caps and enforcement run in the Caps API. [한국어] Caps API 주소가 없습니다. Caps API를 먼저 설치한 뒤 --caps-api-url https://... --caps-api-project <Caps API 프로젝트>를 함께 넣어 다시 실행하세요(이 PC에 저장된 CAPS_API_BASE_URL 없음: ${LOADED_CFG_LABEL})."
 valid_caps_api_url "$CAPS_API_BASE_URL" \
@@ -1852,6 +2028,42 @@ add_env TELEMETRY_DATASET_LOCATION "$DATASET_LOCATION"   # routed telemetry stay
 IAP_ORG_DOMAIN="$(iap_org_domain "$PROJECT_ID")"
 [[ -n "$IAP_ORG_DOMAIN" ]] && info "organization domain: ${IAP_ORG_DOMAIN}"
 add_env IAP_ORG_DOMAIN "$IAP_ORG_DOMAIN"
+# --set-env-vars / --set-secrets replace every variable of the service (that is how settings of earlier releases go
+# away). Variables someone set on the running dashboard by hand are not the installer's to drop: they are carried over
+# (and listed), retired ones of earlier releases are removed on purpose, and one that cannot be carried over is named.
+EXTRA_SECRETS=""
+if [[ "$EXISTING_IN_REGION" == "1" ]]; then
+  _kept=()
+  _dropped=()
+  for _pair in ${EXISTING_EXTRA_ENV[@]+"${EXISTING_EXTRA_ENV[@]}"}; do
+    if [[ "$_pair" == *"##"* ]]; then
+      _dropped+=("${_pair%%=*}")
+    else
+      ENV_VARS+="##${_pair}"
+      _kept+=("${_pair%%=*}")
+    fi
+  done
+  for _pair in ${EXISTING_EXTRA_SECRETS[@]+"${EXISTING_EXTRA_SECRETS[@]}"}; do
+    if [[ "$_pair" == *,* ]]; then
+      _dropped+=("${_pair%%=*}")
+    else
+      EXTRA_SECRETS+=",${_pair}"
+      _kept+=("${_pair%%=*}")
+    fi
+  done
+  if [[ ${#_kept[@]} -gt 0 ]]; then
+    info "kept variables set on ${SERVICE_NAME} outside the installer: ${_kept[*]}"
+    guide_auto "설치 스크립트 밖에서 추가된 Cloud Run 환경 변수 유지: ${_kept[*]}"
+  fi
+  if [[ ${#_dropped[@]} -gt 0 ]]; then
+    warn "these variables set on ${SERVICE_NAME} by hand cannot be carried over and are removed by this update: ${_dropped[*]} (set them again after the update with gcloud run services update ${SERVICE_NAME} --region ${REGION} --update-env-vars ...) [한국어] 수동 추가 환경 변수가 이번 업데이트로 제거됩니다: ${_dropped[*]}"
+  fi
+  if [[ ${#EXISTING_RETIRED[@]} -gt 0 ]]; then
+    info "removed variables of earlier releases: ${EXISTING_RETIRED[*]}"
+    guide_auto "이전 버전의 폐기된 환경 변수 정리: ${EXISTING_RETIRED[*]}"
+  fi
+fi
+MAIN_SECRETS+="${EXTRA_SECRETS}"
 COMMON=(--image "$IMAGE" --project "$PROJECT_ID" --region "$REGION" --cpu-boost --quiet)
 [[ -n "$ORGPOL_BINAUTHZ" ]] && COMMON+=(--binary-authorization "$ORGPOL_BINAUTHZ")
 [[ -n "$VPC_NETWORK" ]] && COMMON+=(--network "$VPC_NETWORK" --subnet "$VPC_SUBNET" --vpc-egress "$VPC_EGRESS")

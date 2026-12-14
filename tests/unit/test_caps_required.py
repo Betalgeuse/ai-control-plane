@@ -59,6 +59,22 @@ class HealthStatusTest(CapsBase):
         self.assertTrue(caps_governance.caps_api_status(ctx, probe=False)["reachable"])   # bootstrap: no call
         self.assertEqual(self.state.count("GET", "/v1/health"), 1)
 
+    def test_timezone_is_known_right_after_a_restart(self):
+        """QA WS2-08: a new instance (no /v1/usage answer yet) had capsApi.timezone null, so the time zone check was
+        skipped after every deployment or restart. The status now takes the Caps time zone from the policy."""
+        self.state.policy["reset_timezone"] = "America/New_York"
+        ctx = self.ctx(tz="Asia/Seoul")
+        status = caps_governance.caps_api_status(ctx)
+        self.assertEqual((status["timezone"], status["timezoneMismatch"]), ("America/New_York", True))
+        self.assertEqual(caps_governance.caps_api_status(ctx, probe=False)["timezone"], "America/New_York")
+        self.assertEqual(self.state.count("GET", "/v1/caps/policy"), 1)   # looked up once per instance
+        caps_governance.caps_api_status(ctx)
+        self.assertEqual(self.state.count("GET", "/v1/caps/policy"), 1)
+        # A /v1/usage answer (the authoritative time zone) wins over the hint.
+        self.client.caps_timezone = "Asia/Seoul"
+        status = caps_governance.caps_api_status(ctx, probe=False)
+        self.assertEqual((status["timezone"], status["timezoneMismatch"]), ("Asia/Seoul", False))
+
     def test_unreachable(self):
         self.state.fail(503, times=10, path_prefix="/v1/health")
         status = caps_governance.caps_api_status(self.ctx())

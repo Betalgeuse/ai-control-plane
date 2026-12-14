@@ -225,6 +225,209 @@ default_settings_bucket() {
   printf '%s' "${pid}-${short_svc}-settings"
 }
 
+# acp_discover_existing PROJECT SERVICE [PREFERRED_REGION]
+# Finds the running dashboard (Cloud Run service SERVICE, any region) of an earlier deployment and prints what a re-run
+# must keep, as tab-separated lines (read-only; nothing is changed):
+#   STATUS  found|none|error  [message]        whether such a service exists (error: the list could not be read)
+#   REGIONS r1,r2                              every region with a service of that name
+#   CHOSEN  region                             the one this run updates (PREFERRED_REGION when it has one, else the
+#                                              only one; empty when several exist and none is preferred)
+#   MAP     KEY VALUE                          a deploy setting (deploy.env name) as the running service has it
+#   EXTRA_ENV KEY VALUE / EXTRA_SECRET KEY NAME:VERSION   variables the installer does not manage (set by hand)
+#   RETIRED KEY                                variables of earlier releases that an update takes off on purpose
+# Settings come from the service's environment, its Secret Manager references, resources, scaling and network.
+acp_discover_existing() {
+  local project="$1" service="$2" preferred="${3:-}"
+  python3 - "$project" "$service" "$preferred" <<'PYDISC' 2>/dev/null || printf 'STATUS\terror\tdiscovery failed\n'
+import json, re, subprocess, sys
+
+project, service, preferred = sys.argv[1], sys.argv[2], (sys.argv[3] or "").strip().lower()
+
+
+def out(*fields):
+    clean = [str(f).replace("\t", " ").replace("\r", " ").replace("\n", " ") for f in fields]
+    print("\t".join(clean))
+
+
+def gcloud(*args):
+    try:
+        r = subprocess.run(["gcloud", *args], capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+        return r.returncode, r.stdout, r.stderr
+    except Exception as err:  # pylint: disable=broad-except
+        return 1, "", str(err)
+
+
+def parse(text, default):
+    text = (text or "").strip()
+    if not text:
+        return default
+    for opener in ("[", "{"):
+        if opener in text:
+            try:
+                return json.loads(text[text.index(opener):])
+            except ValueError:
+                pass
+    return default
+
+
+rc, so, se = gcloud("run", "services", "list", "--project", project, "--format=json")
+if rc != 0:
+    msg = (se or so or "").strip().splitlines()
+    msg = msg[-1] if msg else "gcloud run services list failed"
+    # A project where Cloud Run was never turned on has no earlier deployment.
+    if re.search(r"SERVICE_DISABLED|has not been used|is disabled|not enabled", msg, re.I):
+        out("STATUS", "none")
+    else:
+        out("STATUS", "error", msg[:240])
+    sys.exit(0)
+items = [s for s in parse(so, []) if isinstance(s, dict) and (s.get("metadata") or {}).get("name") == service]
+
+
+def region_of(svc):
+    meta = svc.get("metadata") or {}
+    return ((meta.get("labels") or {}).get("cloud.googleapis.com/location") or svc.get("region") or "").strip().lower()
+
+
+regions = sorted({region_of(s) for s in items if region_of(s)})
+if not items:
+    out("STATUS", "none")
+    sys.exit(0)
+out("STATUS", "found")
+out("REGIONS", ",".join(regions))
+chosen = preferred if preferred in regions else (regions[0] if len(regions) == 1 else "")
+out("CHOSEN", chosen)
+if not chosen:
+    sys.exit(0)
+svc = next(s for s in items if region_of(s) == chosen)
+template = (svc.get("spec") or {}).get("template") or {}
+if not ((template.get("spec") or {}).get("containers")):
+    rc, so, _ = gcloud("run", "services", "describe", service, "--project", project, "--region", chosen,
+                       "--format=json")
+    svc = parse(so, {}) if rc == 0 else svc
+    template = (svc.get("spec") or {}).get("template") or {}
+tspec = template.get("spec") or {}
+container = (tspec.get("containers") or [{}])[0]
+env, secrets = {}, {}
+for item in container.get("env") or []:
+    name = item.get("name")
+    if not name:
+        continue
+    if "value" in item:
+        env[name] = str(item.get("value") or "")
+    else:
+        ref = ((item.get("valueFrom") or {}).get("secretKeyRef") or {})
+        if ref.get("name"):
+            secrets[name] = "%s:%s" % (ref["name"], ref.get("key") or "latest")
+
+PLAIN = {  # environment variable of the service -> deploy setting
+    "SETTINGS_BUCKET": "SETTINGS_BUCKET", "AUDIT_PROJECT": "AUDIT_PROJECT", "AUDIT_DATASET_ID": "AUDIT_DATASET",
+    "WORKSPACE_TIMEZONE": "WORKSPACE_TIMEZONE", "ORGANIZATION_NAME": "ORGANIZATION_NAME",
+    "DEFAULT_LOCALE": "DEFAULT_LOCALE", "ADMIN_EMAILS": "ADMIN_EMAILS", "ALLOWED_USERS": "ALLOWED_USERS",
+    "DISCOVERY_ENGINE_LOCATIONS": "DISCOVERY_ENGINE_LOCATIONS", "AGENT_ENGINE_REGIONS": "AGENT_ENGINE_REGIONS",
+    "SCAN_PROJECTS": "SCAN_PROJECTS", "SCAN_ALL_PROJECTS": "SCAN_ALL_PROJECTS",
+    "BILLING_PROJECT_ID": "BILLING_PROJECT_ID", "BILLING_DATASET_ID": "BILLING_DATASET",
+    "BILLING_TABLE_ID": "BILLING_TABLE", "BILLING_ACCOUNT_ID": "BILLING_ACCOUNT_ID", "AI_LOCATION": "AI_LOCATION",
+    "AI_DEFAULT_MODEL": "AI_DEFAULT_MODEL", "PRODUCT_NAME": "PRODUCT_NAME", "DISABLED_MODULES": "DISABLED_MODULES",
+    "CAPS_API_BASE_URL": "CAPS_API_BASE_URL", "PRICING_SYNC_TIME": "PRICING_SYNC_TIME",
+    "PRICING_CURRENCY": "PRICING_CURRENCY", "TELEMETRY_AI_MODEL": "TELEMETRY_AI_MODEL",
+    "TELEMETRY_DATASET": "TELEMETRY_DATASET", "TELEMETRY_DATASET_LOCATION": "DATASET_LOCATION",
+    "GOOGLE_OAUTH_CLIENT_ID": "GOOGLE_OAUTH_CLIENT_ID", "GOOGLE_OAUTH_REDIRECT_URI": "GOOGLE_OAUTH_REDIRECT_URI",
+    "GOOGLE_OAUTH_START_URL": "GOOGLE_OAUTH_START_URL", "GUEST_ACCESS": "GUEST_ACCESS",
+    "GUEST_REDACT_TERMS": "GUEST_REDACT_TERMS",
+}
+SECRET_KEYS = {"SESSION_SECRET": "SESSION_SECRET_NAME", "ADMIN_INITIAL_PASSWORD": "ADMIN_SECRET_NAME",
+               "CAPS_API_KEY": "CAPS_KEY_SECRET_NAME", "GOOGLE_OAUTH_CLIENT_SECRET": "OAUTH_SECRET_NAME"}
+# Set by the installer on every deploy (derived values included): never "extra".
+MANAGED = set(PLAIN) | set(SECRET_KEYS) | {
+    "PROJECT_ID", "OAUTH_CONNECT_SECRET", "RUNTIME_SERVICE_ACCOUNT", "IAP_ORG_DOMAIN", "AUTH_MODE",
+    "SIGN_IN_BRIDGE_URL", "PUBLIC_BASE_URL", "IAP_ACCESS_RESOURCE", "IAP_OAUTH_CLIENT", "IAP_AUDIENCE",
+    "BRIDGE_RETURN_URL"}
+RETIRED = {"ENFORCEMENT_BACKEND", "DENY_ATTACHMENT", "ENFORCEMENT_JOB", "ENFORCEMENT_JOB_REGION",
+           "USAGE_EVENTS_SUBSCRIPTION", "SCHEDULER_INVOKERS", "PYTHONPATH", "REALTIME_ENFORCEMENT",
+           "ENFORCEMENT_SCHEDULE", "GRANT_ORG_ROLES"}
+
+out("MAP", "REGION", chosen)
+for key, setting in PLAIN.items():
+    if env.get(key, "").strip():
+        out("MAP", setting, env[key].strip())
+for key, setting in SECRET_KEYS.items():
+    if key in secrets:
+        out("MAP", setting, secrets[key].split(":", 1)[0])
+connect = env.get("OAUTH_CONNECT_SECRET", "")
+if "/secrets/" in connect:
+    out("MAP", "OAUTH_CONNECT_SECRET_NAME", connect.rsplit("/secrets/", 1)[1])
+public = env.get("PUBLIC_BASE_URL", "").strip()
+if public and not re.match(r"^https://[^/]+\.run\.app/?$", public):
+    out("MAP", "PUBLIC_BASE_URL", public)   # a custom domain; *.run.app follows the region by itself
+auth = env.get("AUTH_MODE", "").strip().lower()
+if auth == "iap":
+    out("MAP", "ACCESS_MODE", "iap")
+elif auth == "google":
+    bridge = env.get("SIGN_IN_BRIDGE_URL") or env.get("IAP_ACCESS_RESOURCE") or env.get("GOOGLE_OAUTH_CLIENT_ID")
+    out("MAP", "ACCESS_MODE", "google" if bridge else "password")
+limits = (container.get("resources") or {}).get("limits") or {}
+if limits.get("memory"):
+    out("MAP", "MEMORY", limits["memory"])
+if limits.get("cpu"):
+    out("MAP", "CPU", limits["cpu"])
+annotations = (template.get("metadata") or {}).get("annotations") or {}
+if annotations.get("autoscaling.knative.dev/maxScale"):
+    out("MAP", "MAX_INSTANCES", annotations["autoscaling.knative.dev/maxScale"])
+if annotations.get("autoscaling.knative.dev/minScale"):
+    out("MAP", "MIN_INSTANCES", annotations["autoscaling.knative.dev/minScale"])
+nics = parse(annotations.get("run.googleapis.com/network-interfaces") or "", [])
+if isinstance(nics, list) and nics and isinstance(nics[0], dict) and nics[0].get("network"):
+    out("MAP", "VPC_NETWORK", nics[0]["network"])
+    if nics[0].get("subnetwork"):
+        out("MAP", "VPC_SUBNET", nics[0]["subnetwork"])
+    if annotations.get("run.googleapis.com/vpc-access-egress"):
+        out("MAP", "VPC_EGRESS", annotations["run.googleapis.com/vpc-access-egress"])
+sa = (tspec.get("serviceAccountName") or "").strip()
+m = re.match(r"^([a-z][a-z0-9-]{4,28}[a-z0-9])@%s\.iam\.gserviceaccount\.com$" % re.escape(project), sa)
+if m:
+    out("MAP", "SERVICE_ACCOUNT_ID", m.group(1))
+for key in sorted(env):
+    if key in RETIRED:
+        out("RETIRED", key)
+    elif key not in MANAGED:
+        out("EXTRA_ENV", key, env[key])
+for key in sorted(secrets):
+    if key in RETIRED:
+        out("RETIRED", key)
+    elif key not in MANAGED:
+        out("EXTRA_SECRET", key, secrets[key])
+PYDISC
+}
+
+# acp_update_snapshot FILE KEY=VALUE...: replaces each KEY's line in FILE (deploy.PROJECT_ID.env), or appends it; every
+# other line (including lines added by hand) is kept. Values bash would expand inside double quotes are single-quoted.
+acp_update_snapshot() {
+  python3 - "$@" <<'PY'
+import os, re, shlex, sys
+path, pairs = sys.argv[1], sys.argv[2:]
+lines = []
+if os.path.exists(path):
+    with open(path, encoding="utf-8") as fh:
+        lines = fh.read().splitlines()
+SAFE = re.compile(r"^[A-Za-z0-9 @._,:/*+=~%-]*$")
+for pair in pairs:
+    key, _, value = pair.partition("=")
+    text = '%s="%s"' % (key, value) if SAFE.match(value) else "%s=%s" % (key, shlex.quote(value))
+    pattern = re.compile(r"^\s*(?:export\s+)?%s=" % re.escape(key))
+    hits = [i for i, line in enumerate(lines) if pattern.match(line)]
+    if hits:
+        lines[hits[0]] = text
+        for i in reversed(hits[1:]):
+            del lines[i]
+    else:
+        lines.append(text)
+tmp = path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as fh:
+    fh.write("\n".join(lines) + "\n")
+os.replace(tmp, path)
+PY
+}
+
 # Normalizes an IAM member entry for BRIDGE_MEMBERS / IAP_MEMBERS so bare emails ("alice@example.com"),
 # wildcard domains ("*@example.com") or bare domains ("example.com") work without failing gcloud iap.
 normalize_iam_member() {
@@ -321,10 +524,11 @@ except Exception:
 IAP_REPORT=()
 configure_iap_access() {
   local project="$1" number="$2" region="$3" service="$4" mode="$5" extra="${6:-}" out kind a b
-  local admitted="" refused="" failed="" readback=0 human
+  local admitted="" refused="" failed="" readback=0 human missing="" kept="" unread=0
   out="$(ACP_IAP_ADMINS="${ADMIN_EMAILS:-}" ACP_IAP_VIEWERS="${ALLOWED_USERS:-}" ACP_IAP_EXTRA="$extra" \
     ACP_IAP_MODE="$mode" ACP_IAP_DRS="${ORGPOL_DRS:-0}" ACP_IAP_ORG_DOMAIN="${IAP_ORG_DOMAIN:-}" \
     ACP_IAP_GE_LOCATIONS="${DISCOVERY_ENGINE_LOCATIONS:-global}" ACP_IAP_DRY="${DRY_RUN:-0}" \
+    ACP_IAP_UPGRADE="${IAP_UPGRADE:-0}" ACP_IAP_SYNC="${IAP_SYNC_ON_UPGRADE:-false}" \
     python3 - "$project" "$number" "$region" "$service" <<'PYIAP'
 import json, os, re, subprocess, sys, time, urllib.parse, urllib.request
 
@@ -475,19 +679,53 @@ def license_domains():
     return sorted(counts, key=lambda d: (-counts[d], d))
 
 
+def current_members():
+    """Members of the IAP accessor role on SERVICE now (a set), or None when the policy cannot be read."""
+    rc, so, _ = gc("iap", "web", "get-iam-policy", "--resource-type=cloud-run", "--service=" + service,
+                   "--region=" + region, "--project=" + project, "--format=json")
+    if rc != 0:
+        return None
+    try:
+        policy = json.loads(so[so.index("{"):]) if "{" in so else {}
+    except ValueError:
+        return None
+    return {m for b in policy.get("bindings") or [] if b.get("role") == ROLE for m in b.get("members") or []}
+
+
+# An update keeps the allowlist people already pass IAP with exactly as it is (administrators change it in the
+# dashboard): nothing is added quietly, so access never widens on a re-run. What a first install would have added is
+# reported instead. Only a first install (no allowlist yet), or an update with --sync-iap-access, binds.
+upgrade = os.environ.get("ACP_IAP_UPGRADE") == "1" and (os.environ.get("ACP_IAP_SYNC") or "").lower() != "true"
+current = current_members() if upgrade else set()
+if upgrade and current is None:
+    emit("UNREAD", "")
+elif upgrade and current:
+    wanted = (["allAuthenticatedUsers"] if mode == "bridge" and not drs else []) + explicit
+    if mode == "bridge" and drs and "allAuthenticatedUsers" not in current:
+        for dom in [(os.environ.get("ACP_IAP_ORG_DOMAIN") or "").strip().lower()] + entry_domains + project_domains():
+            if usable(dom) and ("domain:" + dom) not in wanted:
+                wanted.append("domain:" + dom)
+    for principal in wanted:
+        if principal not in current:
+            emit("KEEP", principal)
+    emit("KEPT", len(current))
+
 opened = False
-if mode == "bridge" and not drs:
-    opened = bind("allAuthenticatedUsers") in ("ok", "dry")
-for principal in explicit:
-    bind(principal)
-if mode == "bridge" and not opened:
-    candidates = []
-    for dom in [(os.environ.get("ACP_IAP_ORG_DOMAIN") or "").strip().lower()] + entry_domains + project_domains() + \
-            license_domains():
-        if usable(dom) and dom not in candidates:
-            candidates.append(dom)
-    for dom in candidates[:20]:
-        bind("domain:" + dom)
+if upgrade and current != set():
+    pass   # kept as is (or unreadable): nothing is bound on this update
+else:
+    if mode == "bridge" and not drs:
+        opened = bind("allAuthenticatedUsers") in ("ok", "dry")
+    for principal in explicit:
+        bind(principal)
+    if mode == "bridge" and not opened:
+        candidates = []
+        for dom in [(os.environ.get("ACP_IAP_ORG_DOMAIN") or "").strip().lower()] + entry_domains + project_domains() + \
+                license_domains():
+            if usable(dom) and dom not in candidates:
+                candidates.append(dom)
+        for dom in candidates[:20]:
+            bind("domain:" + dom)
 
 if not dry:
     rc, so, _ = gc("iap", "web", "get-iam-policy", "--resource-type=cloud-run", "--service=" + service,
@@ -525,8 +763,21 @@ PYIAP
       FAIL) failed+="${failed:+, }${a}"; warn "IAP access (${service}): ${a} not granted: ${b}" ;;
       MEMBERS) admitted="$a"; readback=1 ;;
       OAUTH) IAP_OAUTH_CLIENT="$a" ;;
+      KEEP) missing+="${missing:+, }${a}" ;;
+      KEPT) kept="$a" ;;
+      UNREAD) unread=1 ;;
     esac
   done <<<"$out"
+  if [[ -n "$kept" ]]; then
+    info "IAP access (${service}): existing allowlist kept as is (${kept} entries; this is an update)"
+    guide_auto "IAP 통과 허용 목록 기존 그대로 유지(업그레이드): ${service}, ${kept}개 주체. 새 주체나 도메인을 자동 추가하지 않음"
+  fi
+  if [[ -n "$missing" ]]; then
+    warn "IAP access (${service}): not added on this update (the existing allowlist is kept exactly): ${missing}. Add them in the dashboard (Settings > Access control > Google sign-in (IAP)), with gcloud iap web add-iam-policy-binding --resource-type=cloud-run --service=${service} --region=${region} --project=${project} --member=<MEMBER> --role=roles/iap.httpsResourceAccessor, or re-run with --sync-iap-access. [한국어] 업그레이드라 IAP 허용 목록을 그대로 두었고 다음 항목은 추가하지 않았습니다: ${missing}"
+  fi
+  if [[ "$unread" == "1" ]]; then
+    warn "IAP access (${service}): the existing allowlist could not be read, so nothing was added on this update (check it in Settings > Access control, or re-run with --sync-iap-access) [한국어] 기존 IAP 허용 목록을 읽지 못해 업그레이드에서 아무것도 추가하지 않았습니다"
+  fi
   [[ "${DRY_RUN:-0}" == "1" ]] && return 0
   human="$(printf '%s' "$admitted" | tr ',' '\n' | grep -v '^serviceAccount:' | paste -sd, - | sed 's/,/, /g' || true)"
   IAP_REPORT+=("Google 로그인(IAP) 점검: ${service}")

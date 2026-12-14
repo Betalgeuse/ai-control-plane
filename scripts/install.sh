@@ -98,7 +98,14 @@ Options
                                       key once (the key itself is stored in Secret Manager, never in a file)
   --worker-pool POOL                  Build the image in this Cloud Build private pool
                                       (projects/P/locations/R/workerPools/NAME, or NAME in --region; none clears)
+  --settings-bucket NAME  --session-secret NAME  --billing-export PROJECT.DATASET.TABLE (alias --billing-table)
+                                      Resources of the deployment; a re-run inherits them from the running dashboard
   Passed to scripts/deploy.sh for this run only: --config FILE  --skip-preflight-blockers
+  --allow-config-change               Go ahead although this run changes the region, settings bucket or session secret
+                                      of the running dashboard (without it the run stops with a guide)
+  --new-deployment                    A new, separate dashboard: nothing is inherited from a running one
+  --sync-iap-access                   On an update, also add the IAP sign-in allowlist entries of a first install
+                                      (by default an update keeps the existing allowlist exactly)
   --image IMAGE                       Deploy this prebuilt image (REGION-docker.pkg.dev/...) instead of building one
   --rotate-caps-api-key               Issue a new Caps API key (needs --caps-api-project) instead of reusing it
   Accepted and ignored with a warning (enforcement runs in the Caps API):
@@ -107,6 +114,9 @@ Options
 
 Running the command again updates the deployment in place. Settings are saved per project in
 deploy.PROJECT_ID.env next to the scripts (git-ignored); later runs keep them unless a flag gives a new value.
+Without that file (another machine, a fresh clone) the settings of the running dashboard are inherited: flags >
+saved file > running dashboard > defaults. A run that would move it to another region, settings bucket or session
+secret stops with a guide unless --allow-config-change is given.
 Remove everything with scripts/teardown.sh --project PROJECT_ID.
 HELP
   exit "${1:-0}"
@@ -195,6 +205,7 @@ CLI_ADMINS=""
 CLI_VIEWERS=""
 CLI_VPC_NETWORK_NONE=0
 CLI_VPC_SUBNET_EXPLICIT=0
+NEW_DEPLOYMENT=0
 EXTRA_ARGS=()      # passed to scripts/deploy.sh
 PREPARE_ARGS=()    # passed to scripts/prepare.sh (--prepare-only); it takes fewer flags than deploy.sh
 # Settings given on this run (KEY and value), written to deploy.<project>.env so that later runs keep them.
@@ -324,6 +335,21 @@ while [[ $# -gt 0 ]]; do
     # Passed to deploy.sh for this run only (never saved; a saved rotation would issue a new key on every run).
     --config|--image) need_val "$@"; EXTRA_ARGS+=("$1" "$2"); shift 2 ;;
     --skip-preflight-blockers|--rotate-caps-api-key) EXTRA_ARGS+=("$1"); shift ;;
+    # This run only as well: change an existing deployment's region / settings bucket / session secret on purpose, deploy
+    # a separate new dashboard, or add the first-install IAP allowlist entries on an update.
+    --allow-config-change|--sync-iap-access) EXTRA_ARGS+=("$1"); shift ;;
+    --new-deployment) NEW_DEPLOYMENT=1; EXTRA_ARGS+=("$1"); shift ;;
+    # Resources of an existing deployment (saved): normally inherited from the running dashboard.
+    --settings-bucket) need_val "$@"; save_setting SETTINGS_BUCKET "$2"; EXTRA_ARGS+=("$1" "$2"); shift 2 ;;
+    --session-secret) need_val "$@"; save_setting SESSION_SECRET_NAME "$2"; EXTRA_ARGS+=("$1" "$2"); shift 2 ;;
+    --billing-export|--billing-table)
+      need_val "$@"
+      [[ "$2" =~ ^([a-z][a-z0-9-]{4,28}[a-z0-9])[.:]([A-Za-z0-9_]+)\.([A-Za-z0-9_-]+)$ ]] \
+        || die "$1 must be PROJECT.DATASET.TABLE"
+      save_setting BILLING_PROJECT_ID "${BASH_REMATCH[1]}"
+      save_setting BILLING_DATASET "${BASH_REMATCH[2]}"
+      save_setting BILLING_TABLE "${BASH_REMATCH[3]}"
+      EXTRA_ARGS+=("$1" "$2"); shift 2 ;;
     -h|--help) show_install_help 0 ;;
     *) echo "unknown argument: $1" >&2; show_install_help 2 ;;
   esac
@@ -517,6 +543,15 @@ if [[ "$CLI_VIEWERS" == "none" ]]; then
 elif [[ -n "$CLI_VIEWERS" ]]; then
   save_setting ALLOWED_USERS "$CLI_VIEWERS"
 fi
+# running_dashboard PROJECT: true when the dashboard (SERVICE_NAME of this run, default ai-control-plane) already runs
+# in PROJECT in any region (read-only lookup).
+running_dashboard() {
+  local svc="ai-control-plane" i
+  for i in ${SAVE_KEYS[@]+"${!SAVE_KEYS[@]}"}; do
+    [[ "${SAVE_KEYS[$i]}" == "SERVICE_NAME" ]] && svc="${SAVE_VALS[$i]}"
+  done
+  acp_discover_existing "$1" "$svc" "" | grep -q $'^STATUS\tfound'
+}
 update_snapshot() {  # update_snapshot FILE KEY=VALUE...: replaces each KEY's line in FILE, or appends it
   python3 - "$@" <<'PY'
 import os, re, shlex, sys
@@ -552,7 +587,13 @@ if [[ "$DRY_RUN" != "1" || "${ACP_SAVE_ENV_ON_DRY_RUN:-0}" == "1" ]]; then
     validate_project_id "$pid" "--project"
     ENV_OUT="$ROOT/deploy.${pid}.env"
     PAIRS=("PROJECT_ID=${pid}")
-    if [[ ! -f "$ENV_OUT" ]]; then
+    if [[ ! -f "$ENV_OUT" && "$NEW_DEPLOYMENT" != "1" ]] && running_dashboard "$pid"; then
+      # No snapshot on this machine, but the dashboard already runs: deploy.sh inherits its settings (region, settings
+      # bucket, session secret, administrators, ...) and saves them here; only this run's flags are written now.
+      printf '# AI Control Plane settings for %s, saved by scripts/install.sh (git-ignored).\n' "$pid" >"$ENV_OUT"
+      printf '# Settings not written here are inherited from the running dashboard by scripts/deploy.sh.\n' >>"$ENV_OUT"
+      info "${pid}: a dashboard already runs there; its settings are inherited (deploy.sh), not reset to the defaults"
+    elif [[ ! -f "$ENV_OUT" ]]; then
       printf '# AI Control Plane settings for %s, saved by scripts/install.sh (git-ignored).\n' "$pid" >"$ENV_OUT"
       printf '# scripts/install.sh and scripts/deploy.sh --project %s read them; flags on the command line win.\n' "$pid" >>"$ENV_OUT"
       NEW_REGION="${CLI_REGION:-asia-northeast3}"

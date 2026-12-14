@@ -173,10 +173,18 @@ def caps_api_status(ctx, probe=True, fresh=False):
         out["error"] = "caps_api_not_configured"
         return out
     caps_tz = getattr(client, "caps_timezone", None)
+    if not (isinstance(caps_tz, str) and caps_tz):
+        # A new instance has seen no /v1/usage answer yet (they name the time zone): use what the health probe or
+        # the policy said, so the time zone check works right after a deployment or restart too.
+        caps_tz = getattr(client, "caps_timezone_hint", None)
     workspace_tz = ((getattr(ctx, "settings", None) or {}).get("workspace") or {}).get("timezone")
-    if isinstance(caps_tz, str) and caps_tz:
-        out["timezone"] = caps_tz
-        out["timezoneMismatch"] = bool(workspace_tz) and caps_tz != workspace_tz
+
+    def _set_tz(tz):
+        if isinstance(tz, str) and tz:
+            out["timezone"] = tz
+            out["timezoneMismatch"] = bool(workspace_tz) and tz != workspace_tz
+
+    _set_tz(caps_tz)
     cache = getattr(getattr(ctx, "app", None), "cache", None)
     key = ("caps_api_health",)
     if fresh and cache is not None and hasattr(cache, "delete"):
@@ -215,7 +223,8 @@ def caps_api_status(ctx, probe=True, fresh=False):
                 "runtimeServiceAccount": _str_or_none(data.get("runtime_service_account")),
                 "enforcerServiceAccount": _str_or_none(data.get("enforcer_service_account")),
                 "auditProject": ap,
-                "auditDataset": _str_or_none(data.get("audit_dataset"))}
+                "auditDataset": _str_or_none(data.get("audit_dataset")),
+                "_timezone": _str_or_none(data.get("workspace_timezone") or data.get("timezone"))}
     if cache is None:
         got = load() if probe else None
     elif fresh:
@@ -226,8 +235,36 @@ def caps_api_status(ctx, probe=True, fresh=False):
     else:
         _found, got = cache.get(key)
     if isinstance(got, dict):
-        out.update(got)
+        out.update({k: v for k, v in got.items() if k != "_timezone"})
+        if out["timezone"] is None and got.get("reachable"):
+            _set_tz(_timezone_hint(client, got.get("_timezone"), probe))
     return out
+
+
+def _timezone_hint(client, health_tz, probe):
+    """The time zone the Caps API counts usage days in, before any /v1/usage answer named it: the health probe's
+    workspace time zone, else the policy's (the Caps API answers reset_timezone with its workspace time zone unless a
+    reset time zone was set). Remembered on the client; None when unknown. Never raises."""
+    tz = health_tz
+    if not tz and probe:
+        try:
+            reply = client.get(POLICY_PATH)
+            data = reply.data if isinstance(reply.data, dict) else {}
+            data = data.get("policy") if isinstance(data.get("policy"), dict) else data
+            for key in ("usage_timezone", "workspace_timezone", "timezone", "reset_timezone"):
+                if isinstance(data.get(key), str) and data[key].strip():
+                    tz = data[key].strip()
+                    break
+        except Exception:  # pylint: disable=broad-except
+            tz = None
+    tz = str(tz or "").strip()[:64] or None
+    if tz and timeutil.valid_timezone(tz):
+        try:
+            client.caps_timezone_hint = tz
+        except AttributeError:   # pragma: no cover - a client without instance attributes
+            pass
+        return tz
+    return None
 
 
 def gone(message):

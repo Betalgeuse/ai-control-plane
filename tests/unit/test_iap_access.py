@@ -424,11 +424,11 @@ class ConfigureIapAccessScriptTest(unittest.TestCase):
     """scripts/lib/common.sh configure_iap_access against a fake gcloud."""
 
     def run_configure(self, mode, drs, refused=(), extra="", settings=None, admins="owner@cymbal.example.com",
-                      viewers="", org_domain="cymbal.example.com"):
+                      viewers="", org_domain="cymbal.example.com", members=(), upgrade=False, sync=False):
         with tempfile.TemporaryDirectory() as tmp:
             state_path = os.path.join(tmp, "state.json")
             with open(state_path, "w", encoding="utf-8") as fh:
-                json.dump({"members": [], "calls": [], "refused": list(refused), "settings": settings or {},
+                json.dump({"members": list(members), "calls": [], "refused": list(refused), "settings": settings or {},
                            "project_members": ["user:owner@cymbal.example.com", "user:carol@corp.example.org",
                                                "serviceAccount:svc@demo.iam.gserviceaccount.com"]}, fh)
             gcloud = os.path.join(tmp, "gcloud")
@@ -438,11 +438,12 @@ class ConfigureIapAccessScriptTest(unittest.TestCase):
             env = dict(os.environ, PATH=tmp + os.pathsep + os.environ.get("PATH", ""), FAKE_IAP_STATE=state_path)
             script = (
                 "set -euo pipefail; source %s; DRY_RUN=0; ADMIN_EMAILS=%s; ALLOWED_USERS=%s; ORGPOL_DRS=%s; "
-                "IAP_ORG_DOMAIN=%s; DISCOVERY_ENGINE_LOCATIONS=global; "
+                "IAP_ORG_DOMAIN=%s; DISCOVERY_ENGINE_LOCATIONS=global; IAP_UPGRADE=%s; IAP_SYNC_ON_UPGRADE=%s; "
                 "configure_iap_access demo 123456789012 asia-northeast3 svc %s %s; "
                 "echo \"OAUTH=${IAP_OAUTH_CLIENT}\"; iap_access_report"
             ) % (os.path.join(ROOT, "scripts/lib/common.sh"), json.dumps(admins), json.dumps(viewers),
-                 "1" if drs else "0", json.dumps(org_domain), mode, json.dumps(extra))
+                 "1" if drs else "0", json.dumps(org_domain), "1" if upgrade else "0", "true" if sync else "false",
+                 mode, json.dumps(extra))
             res = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env, check=False)
             with open(state_path, encoding="utf-8") as fh:
                 state = json.load(fh)
@@ -494,6 +495,29 @@ class ConfigureIapAccessScriptTest(unittest.TestCase):
         )
         self.assertEqual(state["calls"], ["user:owner@cymbal.example.com"])
         self.assertNotIn("gserviceaccount.com", " ".join(state["calls"]))
+
+    # QA WS2-05: a re-run (upgrade) bound domain:<domain of someone on the project IAM policy> without a word.
+    EXISTING = ["allAuthenticatedUsers", "domain:cymbal.example.com", "user:owner@cymbal.example.com"]
+
+    def test_upgrade_keeps_the_existing_allowlist_exactly_and_reports_what_it_did_not_add(self):
+        out, state = self.run_configure("bridge", drs=True, members=self.EXISTING, upgrade=True,
+                                        admins="owner@cymbal.example.com,new@vendor.example.net")
+        self.assertEqual(state["calls"], [])                     # nothing bound on an update
+        self.assertEqual(state["members"], self.EXISTING)        # the allowlist is unchanged
+        self.assertNotIn("domain:corp.example.org", " ".join(state["members"]))
+        self.assertIn("existing allowlist kept as is (3 entries", out)
+        self.assertIn("not added on this update (the existing allowlist is kept exactly): user:new@vendor.example.net",
+                      out)
+        self.assertIn("--sync-iap-access", out)
+        self.assertIn("통과 허용   : allAuthenticatedUsers, domain:cymbal.example.com, user:owner@cymbal.example.com",
+                      out)
+
+    def test_upgrade_without_allowlist_entries_is_a_first_install_and_sync_restores_binding(self):
+        _, state = self.run_configure("bridge", drs=True, members=(), upgrade=True)
+        self.assertEqual(state["members"], ["user:owner@cymbal.example.com", "domain:cymbal.example.com",
+                                            "domain:corp.example.org"])
+        _, state = self.run_configure("bridge", drs=True, members=self.EXISTING, upgrade=True, sync=True)
+        self.assertIn("domain:corp.example.org", state["calls"])   # --sync-iap-access: first-install entries again
 
 
 if __name__ == "__main__":

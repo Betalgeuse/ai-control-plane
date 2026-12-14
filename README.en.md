@@ -1298,6 +1298,10 @@ The **Data sources** icon in the top bar shows the connection status and latency
 
 Run the one-liner again (`bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/install.sh) --project PROJECT_ID`), or update the repository and run `scripts/deploy.sh --project PROJECT_ID`. Both reuse the saved `deploy.<PROJECT_ID>.env` (linked projects, region, administrators and so on), so add only the flags you want to change. Flags given to `install.sh` are saved in that file for later runs; flags given to `scripts/deploy.sh` apply to that run only. To clear the saved linked projects or viewers, add `--link-projects none` or `--viewers none` (any case); an empty value is refused. UI settings, budgets and widget layouts are in the settings bucket and are kept.
 
+The same command works on a machine without the saved `deploy.<PROJECT_ID>.env` (another administrator's Cloud Shell, a fresh clone, an install made by an older release). The installer finds the dashboard running in the project (Cloud Run `ai-control-plane`, any region) and inherits its region, settings bucket (`SETTINGS_BUCKET`), session secret, administrators and viewers, linked projects, billing export table, Caps API URL, access mode and so on; the install report lists them under "Handled automatically" as `기존 배포 설정 상속` (inherited from the existing deployment) and they are saved in that file. Precedence: flags > saved file > running dashboard > defaults. When a flag or the saved file would move the existing deployment to another region, settings bucket or session secret (a second dashboard, settings that look lost, everybody signed out), the run stops without changing anything and the report says how to fix it; add `--allow-config-change` when the change is intended, or `--new-deployment` for a separate new dashboard. Other differences from the running values are reported as warnings. `--settings-bucket`, `--session-secret` and `--billing-export PROJECT.DATASET.TABLE` set them explicitly.
+
+An upgrade keeps the IAP sign-in allowlist (`roles/iap.httpsResourceAccessor`) exactly as it is. Only a first install registers the organization's domain and the like; an upgrade adds no principal or domain and reports what a first install would have added (add them in Settings > Access control, or re-run with `--sync-iap-access`). Environment variables and secret references added to the Cloud Run service outside the installer are kept on upgrade (listed in the report); only retired variables of earlier releases are removed.
+
 **From 2.2.x or earlier to 2.3.0 (move to the Caps API)**
 
 From 2.3.0 on, only the Caps API enforces. Existing deployments are not changed automatically, so follow this order. In another order, people can be suspended twice, or people who were suspended can get access back. Both scripts default to a dry run (they print the commands) and change things only with `--apply`.
@@ -1363,6 +1367,27 @@ done
 ```
 
 If you created telemetry routes for that project in the dashboard, also delete its sinks described as `AI Control Plane telemetry route` in Logging > Log Router.
+
+**Rollback (back to the previous revision)**
+
+If an upgrade misbehaves, send Cloud Run traffic back to the previous revision, for the dashboard (`ai-control-plane`) and the sign-in bridge (`ai-control-plane-signin`) separately. Every revision keeps its image, so nothing is rebuilt; the switch takes seconds and has no downtime. UI settings, budgets and organization data live in the settings bucket (versioned), not in a revision, so a traffic rollback does not change them.
+
+```bash
+P=PROJECT_ID; R=REGION   # running region: gcloud run services list --project $P --filter=metadata.name:ai-control-plane
+# 1) current traffic and the revisions (newest first)
+gcloud run services describe ai-control-plane --project $P --region $R --format="value(status.traffic)"
+gcloud run revisions list --service ai-control-plane --project $P --region $R --limit 5
+gcloud run revisions list --service ai-control-plane-signin --project $P --region $R --limit 5
+# 2) 100% to the previous revision (dashboard, then the sign-in bridge)
+gcloud run services update-traffic ai-control-plane --project $P --region $R --to-revisions=PREVIOUS_REVISION=100
+gcloud run services update-traffic ai-control-plane-signin --project $P --region $R --to-revisions=PREVIOUS_SIGNIN_REVISION=100
+# 3) check: after sign-in, /api/v1/health answers 200
+```
+
+- `--to-revisions` pins traffic to that revision. After the fix, go back with `--to-latest` so that later `install.sh` deployments send traffic to their new revision: `gcloud run services update-traffic ai-control-plane --project $P --region $R --to-latest` (and the same for the sign-in bridge).
+- To roll back the settings themselves, restore an earlier object version of the settings bucket: list generations with `gcloud storage ls -a gs://SETTINGS_BUCKET/control-plane/settings.json`, then `gcloud storage cp gs://SETTINGS_BUCKET/control-plane/settings.json#GENERATION gs://SETTINGS_BUCKET/control-plane/settings.json`.
+- When the new release changed the settings format, the previous revision may not read it; restore the settings version as well.
+- To roll back the Caps API (service and Enforcer Job), follow [operations runbook 9.3 Rollback](https://github.com/ldu1225/gcp-ai-usage-caps-api/blob/main/docs/operations-runbook.md#93-롤백) in the Caps API repository.
 
 ### 14.4 Customer project preflight (organization policies, VPC Service Controls)
 
