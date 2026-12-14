@@ -451,7 +451,7 @@ bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/i
 
 ```bash
 bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/install.sh) \
-  --preflight-only --project PROJECT_ID --caps-api-url https://CAPS_API_URL
+  --preflight-only --project PROJECT_ID --caps-api-url https://CAPS_API_URL --caps-api-project CAPS_PROJECT_ID
 ```
 
 - `--report-format json`(지원팀 전달용), `--lang en`(영어 리포트)을 함께 쓸 수 있습니다. `INSTALL_GUIDE_REPORT_DIR` 로 저장 위치를, `INSTALL_GUIDE=0` 으로 리포트를 끌 수 있습니다.
@@ -1472,10 +1472,10 @@ done
 ## 15. 삭제
 
 ```bash
-scripts/teardown.sh --project PROJECT_ID                # 스케줄러 작업, 서비스, 텔레메트리 라우팅 싱크, IAM 바인딩, 서비스 계정, 시크릿 삭제 (이전 릴리스의 집행 리소스가 있으면 함께)
-scripts/teardown.sh --project PROJECT_ID --delete-data  # 설정 버킷(화면 설정, 예산, 위젯 배치), 감사 로그 싱크, 대시보드가 만든 텔레메트리 데이터셋까지 삭제
-scripts/teardown.sh --project PROJECT_ID --delete-roles # 아무 바인딩도 쓰지 않는 커스텀 역할까지 삭제
-scripts/teardown.sh --project PROJECT_ID --dry-run      # 지울 대상만 출력
+cd ~/ai-control-plane && scripts/teardown.sh --project PROJECT_ID                # 스케줄러 작업, 서비스, 텔레메트리 라우팅 싱크, IAM 바인딩, 서비스 계정, 시크릿 삭제 (이전 릴리스의 집행 리소스가 있으면 함께)
+cd ~/ai-control-plane && scripts/teardown.sh --project PROJECT_ID --delete-data  # 설정 버킷(화면 설정, 예산, 위젯 배치), 감사 로그 싱크, 대시보드가 만든 텔레메트리 데이터셋까지 삭제
+cd ~/ai-control-plane && scripts/teardown.sh --project PROJECT_ID --delete-roles # 아무 바인딩도 쓰지 않는 커스텀 역할까지 삭제
+cd ~/ai-control-plane && scripts/teardown.sh --project PROJECT_ID --dry-run      # 지울 대상만 출력
 ```
 
 - `teardown.sh`는 `deploy.<PROJECT_ID>.env`(없으면 같은 프로젝트의 `deploy.env`, 또는 `--config`), 연동 프로젝트(`SCAN_PROJECTS` 또는 `--link-projects`, `none`이면 연동 프로젝트는 정리하지 않음), 설정 버킷에 저장된 화면 설정을 읽어 대시보드가 만든 리소스를 지웁니다. 시작 전에 프로젝트 ID를 한 번 더 입력받습니다(`--yes`로 생략). `--dry-run`으로 순서와 대상을 먼저 확인합니다.

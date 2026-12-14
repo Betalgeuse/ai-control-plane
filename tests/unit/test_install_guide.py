@@ -424,6 +424,33 @@ class ScriptReportTest(unittest.TestCase):
         self.assertIn("아무 리소스도 만들거나 바꾸지 않았습니다", text)
         self.assertIn("--preflight-only", text)
 
+    def test_preflight_install_command_keeps_caps_api_project(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = write_state(
+                tmp,
+                [("ctx", "project", "demo-hub"), ("ctx", "caps_project", "demo-caps")],
+                args=["--preflight-only", "--project", "demo-hub",
+                      "--caps-api-url", "https://caps.example.org",
+                      "--caps-api-project", "demo-caps"],
+                mode="preflight",
+            )
+            m = install_guide.build_model(install_guide.load_state(state), 0, "ko")
+            self.assertIn("--caps-api-project demo-caps", m["resume"]["install"])
+            self.assertIn("--caps-api-project demo-caps", m["resume"]["preflight"])
+            self.assertEqual(m["resume"]["install"].count("--caps-api-project"), 1)
+
+            # Even when --caps-api-project came from saved settings / env (ctx only), include it in the install command.
+            state_ctx = write_state(
+                tmp + "_ctx",
+                [("ctx", "project", "demo-hub"), ("ctx", "caps_project", "demo-caps")],
+                args=["--preflight-only", "--project", "demo-hub",
+                      "--caps-api-url", "https://caps.example.org"],
+                mode="preflight",
+            )
+            m_ctx = install_guide.build_model(install_guide.load_state(state_ctx), 0, "ko")
+            self.assertIn("--caps-api-project demo-caps", m_ctx["resume"]["install"])
+            self.assertIn("--caps-api-project demo-caps", m_ctx["resume"]["preflight"])
+
 
 if __name__ == "__main__":
     unittest.main()

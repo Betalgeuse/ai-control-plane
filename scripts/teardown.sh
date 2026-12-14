@@ -124,6 +124,9 @@ SESSION_SECRET_NAME="$(trim_ws "${SESSION_SECRET_NAME:-${SERVICE_NAME}-session-s
 OAUTH_SECRET_NAME="$(trim_ws "${OAUTH_SECRET_NAME:-${SERVICE_NAME}-oauth-client-secret}")"
 OAUTH_CONNECT_SECRET_NAME="$(trim_ws "${OAUTH_CONNECT_SECRET_NAME:-${SERVICE_NAME}-oauth-connected-secret}")"
 ADMIN_SECRET_NAME="$(trim_ws "${ADMIN_SECRET_NAME:-${SERVICE_NAME}-admin-password}")"
+CAPS_KEY_SECRET_NAME="$(trim_ws "${CAPS_KEY_SECRET_NAME:-${SERVICE_NAME}-caps-api-key}")"
+CAPS_API_PROJECT="$(normalize_project_id "${CAPS_API_PROJECT:-}")"
+CAPS_API_BASE_URL="$(trim_ws "${CAPS_API_BASE_URL:-}")"
 WHERE_LABEL="$( [[ -f "$CONFIG" ]] && basename "$CONFIG" || echo "--project" )"
 validate_project_id "$PROJECT_ID" "$WHERE_LABEL"
 [[ -n "$SETTINGS_BUCKET" ]] || SETTINGS_BUCKET="$(default_settings_bucket "$PROJECT_ID" "$SERVICE_NAME")"
@@ -203,6 +206,43 @@ while IFS='=' read -r saved_key saved_value; do
   esac
 done <<<"$SAVED_SETTINGS"
 
+# Inspect the running Cloud Run service (read-only, best-effort) before deleting it so a custom CAPS_API_KEY
+# secret name or Caps API project/URL is detected even without a local deploy.<project>.env snapshot.
+SVC_CAPS_META="$(gcloud run services describe "$SERVICE_NAME" --project "$PROJECT_ID" --region "$REGION" --format=json 2>/dev/null \
+  | python3 -c '
+import json, re, sys
+raw = sys.stdin.read()
+try:
+    doc = json.loads(raw[raw.index("{"):])
+except ValueError:
+    sys.exit(0)
+containers = (((doc.get("spec") or {}).get("template") or {}).get("spec") or {}).get("containers") or []
+if not containers or not isinstance(containers[0], dict):
+    sys.exit(0)
+PROJECT = re.compile(r"^[a-z][a-z0-9-]{4,28}[a-z0-9]$")
+SECRET = re.compile(r"^[A-Za-z0-9_-]{1,255}$")
+for item in containers[0].get("env") or []:
+    if not isinstance(item, dict):
+        continue
+    name = item.get("name") or ""
+    val = item.get("value") or ""
+    if name == "CAPS_API_PROJECT" and isinstance(val, str) and PROJECT.match(val.strip()):
+        print("CAPS_API_PROJECT=%s" % val.strip())
+    elif name == "CAPS_API_BASE_URL" and isinstance(val, str) and val.strip().startswith("https://"):
+        print("CAPS_API_BASE_URL=%s" % val.strip())
+    elif name == "CAPS_API_KEY":
+        sec = (((item.get("valueFrom") or {}).get("secretKeyRef") or {}).get("name") or "").strip()
+        if sec and SECRET.match(sec):
+            print("CAPS_KEY_SECRET_NAME=%s" % sec)
+' 2>/dev/null || true)"
+while IFS='=' read -r _sk _sv; do
+  case "$_sk" in
+    CAPS_API_PROJECT) [[ -z "$CAPS_API_PROJECT" ]] && CAPS_API_PROJECT="$_sv" ;;
+    CAPS_API_BASE_URL) [[ -z "$CAPS_API_BASE_URL" ]] && CAPS_API_BASE_URL="$_sv" ;;
+    CAPS_KEY_SECRET_NAME) [[ -n "$_sv" ]] && CAPS_KEY_SECRET_NAME="$_sv" ;;
+  esac
+done <<<"$SVC_CAPS_META"
+
 ACCESS_ROLE="${GOVERNANCE_ACCESS_ROLE:-${SAVED_ACCESS_ROLE:-roles/discoveryengine.agentspaceUser}}"
 CAP_MARKER_ID="${SAVED_CAP_MARKER:-CustomAntigravityCapBlocked}"
 ADMIN_MARKER_ID="${SAVED_ADMIN_MARKER:-CustomAntigravityAdminBlocked}"
@@ -250,7 +290,7 @@ if [[ "$DRY_RUN" == "1" ]]; then
   info "[dry-run] telemetry route sinks (description \"AI Control Plane telemetry route\") on ${PROJECT_ID}${SCAN_PROJECTS:+ and linked projects}"
   info "[dry-run] IAM bindings on ${PROJECT_ID}${SCAN_PROJECTS:+ and linked projects (${SCAN_PROJECTS})} for ${SA_EMAIL} (and ${ENFORCER_SA}); dataset access on ${PROJECT_ID}:${AUDIT_DATASET}"
   info "[dry-run] service accounts: ${SA_EMAIL}, ${BUILD_SA}, ${SCHEDULER_SA}, ${BRIDGE_SA}, ${ENFORCER_SA}"
-  info "[dry-run] secrets: ${SESSION_SECRET_NAME}, ${OAUTH_SECRET_NAME}, ${OAUTH_CONNECT_SECRET_NAME}, ${ADMIN_SECRET_NAME}"
+  info "[dry-run] secrets: ${SESSION_SECRET_NAME}, ${OAUTH_SECRET_NAME}, ${OAUTH_CONNECT_SECRET_NAME}, ${ADMIN_SECRET_NAME}, ${CAPS_KEY_SECRET_NAME}"
   if [[ "$DELETE_ROLES" == "1" ]]; then
     info "[dry-run] custom roles nothing holds: ${CAP_ROLE_IDS//,/, }, ${ADMIN_MARKER_ID}, ${GATEWAY_MANAGER_ROLE_ID}, ${LICENSE_READER_ROLE_ID}, ${GE_FEATURE_MANAGER_ROLE_ID} (also on linked projects)"
   fi
@@ -429,7 +469,7 @@ for sa in "$SA_EMAIL" "$BUILD_SA" "$SCHEDULER_SA" "$BRIDGE_SA" "$ENFORCER_SA"; d
 done
 
 log "Secrets"
-for secret in "$SESSION_SECRET_NAME" "$OAUTH_SECRET_NAME" "$OAUTH_CONNECT_SECRET_NAME" "$ADMIN_SECRET_NAME"; do
+for secret in "$SESSION_SECRET_NAME" "$OAUTH_SECRET_NAME" "$OAUTH_CONNECT_SECRET_NAME" "$ADMIN_SECRET_NAME" "$CAPS_KEY_SECRET_NAME"; do
   quiet gcloud secrets delete "$secret" --project "$PROJECT_ID" --quiet && info "deleted ${secret}" || info "${secret} not found"
 done
 
@@ -517,6 +557,18 @@ fi
 
 log "Kept on purpose"
 info "BigQuery dataset (your audit logs):   bq rm -r -d ${PROJECT_ID}:${AUDIT_DATASET}"
+if [[ ${#TORN_LINKED[@]} -gt 0 ]]; then
+  info "Linked project audit datasets and log sinks (kept by default):"
+  for lp in "${TORN_LINKED[@]}"; do
+    info "  bq rm -r -d ${lp}:${AUDIT_DATASET}"
+    info "  gcloud logging sinks delete ${SINK} --project ${lp}"
+  done
+fi
+CAPS_KEY_PROJ_HINT="${CAPS_API_PROJECT:-<CAPS_PROJECT_ID>}"
+CAPS_KEY_LABEL="ai-control-plane@${PROJECT_ID}"
+info "Caps API key (issued for this dashboard as '${CAPS_KEY_LABEL}'): revoke it in the Caps API project (${CAPS_KEY_PROJ_HINT}):"
+info "  cd ~/gcp-ai-usage-caps-api && bash scripts/issue_api_key.sh --project ${CAPS_KEY_PROJ_HINT} --list"
+info "  cd ~/gcp-ai-usage-caps-api && bash scripts/issue_api_key.sh --project ${CAPS_KEY_PROJ_HINT} --revoke <KEY_ID>"
 info "Container images:                     gcloud artifacts repositories delete ${AR_REPOSITORY} --location ${REGION} --project ${PROJECT_ID}"
 info "Data Access audit logs: IAM & Admin > Audit Logs in the Google Cloud console"
 info "Agent Gateway resources created from the dashboard are yours and stay: Network Services > Agent Gateways"

@@ -36,13 +36,13 @@ PRODUCTS = {
     "acp": {
         "name": "AI Control Plane",
         "install_url": "https://github.com/ldu1225/ai-control-plane/raw/main/scripts/install.sh",
-        "teardown": "scripts/teardown.sh --project {project}",
+        "teardown": "cd ~/ai-control-plane && scripts/teardown.sh --project {project}",
         "install_dir": "~/ai-control-plane",
     },
     "caps": {
         "name": "GCP AI Usage Caps API",
         "install_url": "https://github.com/ldu1225/gcp-ai-usage-caps-api/raw/main/scripts/install.sh",
-        "teardown": "scripts/teardown.sh --project {project}",
+        "teardown": "cd ~/gcp-ai-usage-caps-api && scripts/teardown.sh --project {project}",
         "install_dir": "~/gcp-ai-usage-caps-api",
     },
 }
@@ -912,6 +912,12 @@ def resume_commands(st: dict, product: str, items: list) -> dict:
     root = st["meta"].get("root") or pinfo["install_dir"]
     args = list(st["args"])
     install_args = [a for a in args if a not in ("--preflight-only", "--dry-run")]
+    ctx = st.get("ctx") or {}
+    caps_project = (ctx.get("caps_project") or "").strip()
+    if product == "acp" and caps_project and not any(
+        a == "--caps-api-project" or a.startswith("--caps-api-project=") for a in install_args
+    ):
+        install_args.extend(["--caps-api-project", caps_project])
     check_args = install_args + ["--preflight-only"]
     extras = []
     for it in items:

@@ -922,6 +922,16 @@ if [[ -n "$ORGPOL_BINAUTHZ" ]]; then
     || warn "could not enable binaryauthorization.googleapis.com (Cloud Run deploys may be rejected)"
 fi
 if [[ "$PREFLIGHT_ONLY" == "1" ]]; then
+  # Read-only check of Caps API key readiness when --caps-api-project is given and no stored key exists yet.
+  if [[ -n "$CAPS_API_PROJECT" && "$CAPS_KEY_SOURCE" != "env" ]]; then
+    if gcloud secrets describe "$CAPS_KEY_SECRET_NAME" --project "$PROJECT_ID" >/dev/null 2>&1; then
+      info "Caps API key secret ${CAPS_KEY_SECRET_NAME} already exists in ${PROJECT_ID} (will be reused)"
+    elif gcloud secrets versions access latest --secret "$CAPS_BOOTSTRAP_SECRET" --project "$CAPS_API_PROJECT" >/dev/null 2>"$GCLOUD_ERR"; then
+      info "Caps API bootstrap key (${CAPS_BOOTSTRAP_SECRET} in ${CAPS_API_PROJECT}) is readable; ready to issue ai-control-plane@${PROJECT_ID}"
+    else
+      warn "cannot read ${CAPS_BOOTSTRAP_SECRET} in ${CAPS_API_PROJECT} as ${ACCOUNT}: grant roles/secretmanager.secretAccessor on that secret (or export CAPS_API_KEY) before installing"
+    fi
+  fi
   log "Preflight finished for ${PROJECT_ID} (사전 점검 완료: 아무것도 만들거나 바꾸지 않았습니다)"
   guide_preflight_exit
 fi
@@ -2445,7 +2455,11 @@ case "$EFFECTIVE_ACCESS_MODE" in
   *) info "Dashboard URL : ${BASE_URL}/login (${ADMIN_EMAILS})" ;;
 esac
 if [[ "$EFFECTIVE_ACCESS_MODE" != "iap" ]]; then
-  info "Initial login : ID 'admin' / Password 'admin' on fresh installs (mandatory password change on first sign-in; Secret Manager: ${ADMIN_PW_CMD})"
+  if [[ "$EXISTING_STATUS" == "found" ]]; then
+    info "Admin login   : existing dashboard accounts and passwords were preserved (unchanged on upgrade; manage accounts in Settings > Access control)"
+  else
+    info "Initial login : ID 'admin' / Password 'admin' on fresh installs (mandatory password change on first sign-in; Secret Manager: ${ADMIN_PW_CMD})"
+  fi
 fi
 if [[ -n "$OAUTH_CONNECT_SECRET" && "$EFFECTIVE_ACCESS_MODE" != "iap" ]]; then
   info "Google OAuth  : any approved Google account (other organizations, partners, Gmail) can sign in once an administrator connects an OAuth client in Settings > Access control (no redeployment). Redirect URI: ${BASE_URL}/auth/google/callback"

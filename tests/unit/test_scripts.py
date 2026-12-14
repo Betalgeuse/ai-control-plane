@@ -3961,6 +3961,49 @@ class ExistingDeploymentInheritTest(unittest.TestCase):
         self.assertNotIn("Caps API 상태 확인 실패", report)
         self.assertIn("--caps-api-url <CAPS_URL> --caps-api-project demo-caps-proj", report)
 
+    def test_initial_login_guidance_only_on_fresh_install(self):
+        # Upgrade of an existing deployment: preserve existing accounts, do not print initial Secret Manager password.
+        res_up, _ = self.deploy()
+        self.assertEqual(res_up.returncode, 0, msg=(res_up.stdout, res_up.stderr))
+        self.assertIn("existing dashboard accounts and passwords were preserved", res_up.stdout)
+        self.assertNotIn("Initial login :", res_up.stdout)
+        self.assertNotIn("secrets versions access latest --secret=ai-control-plane-admin-password", res_up.stdout)
+
+        # Fresh install: print initial login guidance with the Secret Manager command.
+        res_new, _ = self.deploy(service="[]", CAPS_API_BASE_URL=os.environ["CAPS_API_BASE_URL"])
+        self.assertEqual(res_new.returncode, 0, msg=(res_new.stdout, res_new.stderr))
+        self.assertIn("Initial login :", res_new.stdout)
+        self.assertIn("secrets versions access latest --secret=ai-control-plane-admin-password", res_new.stdout)
+        self.assertNotIn("existing dashboard accounts and passwords were preserved", res_new.stdout)
+
+    def test_teardown_deletes_caps_api_key_secret_and_prints_revoke_and_linked_kept_guidance(self):
+        ws = os.path.join(self.tmp, "teardown-ws")
+        copy_scripts(ws, *SCRIPT_FILES)
+        with open(os.path.join(ws, "deploy.demo-hub-proj.env"), "w", encoding="utf-8") as fh:
+            fh.write(
+                'PROJECT_ID="demo-hub-proj"\n'
+                'REGION="asia-northeast3"\n'
+                'SCAN_PROJECTS="demo-spoke-a"\n'
+                'CAPS_API_PROJECT="demo-caps-proj"\n'
+            )
+        env, log_path = fake_env(self.tmp)
+        res_dry = run_script(os.path.join(ws, "scripts/teardown.sh"),
+                             ["--project", "demo-hub-proj", "--dry-run"], env)
+        self.assertEqual(res_dry.returncode, 0, msg=(res_dry.stdout, res_dry.stderr))
+        self.assertIn("ai-control-plane-caps-api-key", res_dry.stdout)
+
+        res_live = run_script(os.path.join(ws, "scripts/teardown.sh"),
+                              ["--project", "demo-hub-proj", "--yes"], env)
+        self.assertEqual(res_live.returncode, 0, msg=(res_live.stdout, res_live.stderr))
+        calls = read_log(log_path)
+        self.assertIn("secrets delete ai-control-plane-caps-api-key --project demo-hub-proj", calls)
+        self.assertIn("ai-control-plane@demo-hub-proj", res_live.stdout)
+        self.assertIn("issue_api_key.sh --project demo-caps-proj --list", res_live.stdout)
+        self.assertIn("issue_api_key.sh --project demo-caps-proj --revoke <KEY_ID>", res_live.stdout)
+        self.assertIn("Linked project audit datasets and log sinks (kept by default):", res_live.stdout)
+        self.assertIn("bq rm -r -d demo-spoke-a:ge_analytics", res_live.stdout)
+        self.assertIn("gcloud logging sinks delete ai-control-plane-ai-logs --project demo-spoke-a", res_live.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -448,7 +448,7 @@ To get approvals before install day, run the read-only preflight (exit 0 ready, 
 
 ```bash
 bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/install.sh) \
-  --preflight-only --project PROJECT_ID --caps-api-url https://CAPS_API_URL
+  --preflight-only --project PROJECT_ID --caps-api-url https://CAPS_API_URL --caps-api-project CAPS_PROJECT_ID
 ```
 
 `--report-format json` (for support) and `--lang en` are available; `INSTALL_GUIDE_REPORT_DIR` sets the directory and `INSTALL_GUIDE=0` turns the report off. API keys and passwords never appear in the report.
@@ -1468,10 +1468,10 @@ Then add the Gemini Enterprise project under **Settings > Workspace and data sou
 ## 15. Removal
 
 ```bash
-scripts/teardown.sh --project PROJECT_ID                 # deletes scheduler jobs, services, telemetry route sinks, IAM bindings, service accounts and secrets (and enforcement resources of earlier releases, if any)
-scripts/teardown.sh --project PROJECT_ID --delete-data   # also deletes the settings bucket (UI settings, budgets, widget layouts), the audit log sink and the telemetry dataset the dashboard created
-scripts/teardown.sh --project PROJECT_ID --delete-roles  # also deletes the custom roles no binding uses any more
-scripts/teardown.sh --project PROJECT_ID --dry-run       # only prints what would be deleted
+cd ~/ai-control-plane && scripts/teardown.sh --project PROJECT_ID                 # deletes scheduler jobs, services, telemetry route sinks, IAM bindings, service accounts and secrets (and enforcement resources of earlier releases, if any)
+cd ~/ai-control-plane && scripts/teardown.sh --project PROJECT_ID --delete-data   # also deletes the settings bucket (UI settings, budgets, widget layouts), the audit log sink and the telemetry dataset the dashboard created
+cd ~/ai-control-plane && scripts/teardown.sh --project PROJECT_ID --delete-roles  # also deletes the custom roles no binding uses any more
+cd ~/ai-control-plane && scripts/teardown.sh --project PROJECT_ID --dry-run       # only prints what would be deleted
 ```
 
 - `teardown.sh` reads `deploy.<PROJECT_ID>.env` (else a `deploy.env` for the same project, or `--config`), the linked projects (`SCAN_PROJECTS` or `--link-projects`; `none` cleans no linked project) and the settings saved in the settings bucket, and removes the resources the dashboard created. It asks for the project ID once more before it starts (`--yes` skips the question). Check the order and targets first with `--dry-run`.
