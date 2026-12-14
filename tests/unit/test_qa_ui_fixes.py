@@ -24,9 +24,9 @@ class PasswordPolicyAndSecretCleanupTest(unittest.TestCase):
     def test_retire_initial_admin_secret_best_effort(self):
         gcp = mock.MagicMock()
         gcp.request.side_effect = [
-            {"name": "projects/123456/secrets/ai-control-plane-admin-password/versions/1", "state": "ENABLED"},
-            {},
-            {},
+            ({"name": "projects/123456/secrets/ai-control-plane-admin-password/versions/1", "state": "ENABLED"}, {}),
+            ({}, {}),
+            ({}, {}),
         ]
         ctx = types.SimpleNamespace(
             project="demo-hub",
@@ -96,8 +96,8 @@ class SuspensionBackfillAndSessionRateLimitTest(unittest.TestCase):
             def request(self, method, url, **kwargs):
                 calls.append((method, url, kwargs.get("json_body")))
                 if method == "GET":
-                    return {"name": "projects/123456/secrets/ai-control-plane-admin-password/versions/1", "state": "ENABLED"}
-                return {}
+                    return ({"name": "projects/123456/secrets/ai-control-plane-admin-password/versions/1", "state": "ENABLED"}, {})
+                return ({}, {})
         ctx = types.SimpleNamespace(
             project="demo-proj",
             quota_project="demo-proj",

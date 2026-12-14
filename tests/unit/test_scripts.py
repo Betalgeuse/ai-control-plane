@@ -2335,8 +2335,8 @@ class TerraformAndTutorialTest(unittest.TestCase):
         for name in ("public_base_url", "enable_optional_apis", "caps_api_base_url", "caps_api_key_secret"):
             self.assertIn('variable "%s"' % name, variables)
             self.assertRegex(example, r"(?m)^%s\s+=" % name)
-        self.assertIn("ai-control-plane:2.7.3", variables)
-        self.assertIn("ai-control-plane:2.7.3", example)
+        self.assertIn("ai-control-plane:2.7.4", variables)
+        self.assertIn("ai-control-plane:2.7.4", example)
         self.assertIn("Not created by this module", tf)
         # Caps API: required https URL, key from an existing secret mounted as CAPS_API_KEY, accessor for the runtime only.
         caps_var = variables[variables.index('variable "caps_api_base_url"'):]

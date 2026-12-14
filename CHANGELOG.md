@@ -2,6 +2,12 @@
 
 All notable changes to AI Control Plane are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## 2.7.4 — 2026-12-14
+
+### Fixed
+
+- **Initial admin password secret retirement (WS1-19)**: Unpack `(payload, headers)` 2-tuple returned by `Gcp.request()` in `_retire_initial_admin_secret()` so version 1 is reliably disabled and replaced with the `__RETIRED__` sentinel version on first password change.
+
 ## 2.7.3 — 2026-12-14
 
 ### Fixed

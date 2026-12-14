@@ -197,8 +197,9 @@ def _retire_initial_admin_secret(ctx):
     qp = getattr(ctx, "quota_project", project) or project
     base = "https://secretmanager.googleapis.com/v1/projects/%s/secrets/%s" % (project, secret)
     try:
-        meta = gcp.request("GET", base + "/versions/latest", quota_project=qp,
-                           timeout=10, quiet_statuses=(403, 404))
+        res = gcp.request("GET", base + "/versions/latest", quota_project=qp,
+                          timeout=10, quiet_statuses=(403, 404))
+        meta = res[0] if isinstance(res, tuple) and res else res
         old_name = str((meta or {}).get("name") or "").strip() if isinstance(meta, dict) else ""
         if not old_name or old_name.endswith("/latest"):
             return
