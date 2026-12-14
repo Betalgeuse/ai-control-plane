@@ -2,6 +2,12 @@
 
 All notable changes to AI Control Plane are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## 2.7.3 — 2026-12-14
+
+### Fixed
+
+- **Initial admin password secret retirement (WS1-19)**: Fixed Secret Manager retirement when the built-in `admin` account changes off the initial password — now resolves the numeric version via `GET .../versions/latest`, adds a non-usable `__RETIRED__` sentinel version so Cloud Run `:latest` secret mounts never break on cold start and future upgrades never re-add `admin`, disables the old numeric version (`.../versions/1:disable`), and grants `roles/secretmanager.secretVersionManager` scoped exclusively to `ai-control-plane-admin-password`.
+
 ## 2.7.2 — 2026-12-14
 
 Commercial-grade end-to-end QA hardening across installer, upgrade safety, teardown hygiene, UI/BFF governance workflows, and Caps API v1.6.2 integration.

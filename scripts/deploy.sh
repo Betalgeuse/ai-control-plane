@@ -1917,6 +1917,9 @@ else
 fi
 run retry gcloud secrets add-iam-policy-binding "$ADMIN_SECRET_NAME" --project "$PROJECT_ID" \
   --member "serviceAccount:${SA_EMAIL}" --role roles/secretmanager.secretAccessor --condition=None >/dev/null
+# Scoped ONLY to the initial admin password secret so the app can retire version 1 once the admin sets a real password.
+run retry gcloud secrets add-iam-policy-binding "$ADMIN_SECRET_NAME" --project "$PROJECT_ID" \
+  --member "serviceAccount:${SA_EMAIL}" --role roles/secretmanager.secretVersionManager --condition=None >/dev/null
 MAIN_SECRETS="${SECRETS},ADMIN_INITIAL_PASSWORD=${ADMIN_SECRET_NAME}:latest"
 # Caps API key (stored in step 1): only the dashboard's runtime service account may read it, on this secret only; it
 # reaches the service as the CAPS_API_KEY environment variable (Secret Manager mount), never as a plain value.

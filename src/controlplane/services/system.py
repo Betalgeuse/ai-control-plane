@@ -181,9 +181,10 @@ def password_login(ctx, handler):
 
 
 def _retire_initial_admin_secret(ctx):
-    """Best-effort: once the built-in admin moves off the initial password, disable the latest version of Secret
-    Manager `ai-control-plane-admin-password` so the initial plaintext password is no longer left active (QA WS1-19).
-    Never raises: local environments or deployments without secretmanager.versions.disable permission just log."""
+    """Best-effort: once the built-in admin moves off the initial password, rotate the Secret Manager
+    `ai-control-plane-admin-password` latest version to a retired sentinel and disable the old numeric version
+    so the initial plaintext password is no longer active while Cloud Run's `:latest` mount stays healthy (QA WS1-19).
+    Never raises: local environments or deployments without secretmanager.versions.* permission just log."""
     app = getattr(ctx, "app", None)
     gcp = getattr(app, "gcp", None)
     if gcp is None:
@@ -193,13 +194,25 @@ def _retire_initial_admin_secret(ctx):
     secret = str(env.get("ADMIN_PASSWORD_SECRET_NAME") or "ai-control-plane-admin-password").strip()
     if not project or not secret:
         return
-    url = "https://secretmanager.googleapis.com/v1/projects/%s/secrets/%s/versions/latest:disable" % (project, secret)
+    qp = getattr(ctx, "quota_project", project) or project
+    base = "https://secretmanager.googleapis.com/v1/projects/%s/secrets/%s" % (project, secret)
     try:
-        gcp.request("POST", url, quota_project=getattr(ctx, "quota_project", project) or project,
-                    json_body={}, timeout=10, quiet_statuses=(403, 404, 412))
-        LOG.info("disabled initial admin password secret version secret=%s", secret)
+        meta = gcp.request("GET", base + "/versions/latest", quota_project=qp,
+                           timeout=10, quiet_statuses=(403, 404))
+        old_name = str((meta or {}).get("name") or "").strip() if isinstance(meta, dict) else ""
+        if not old_name or old_name.endswith("/latest"):
+            return
+        # Add a non-usable sentinel version first so Cloud Run's `:latest` secret mount never breaks on cold start
+        # and future deploy.sh runs see an ENABLED version and never re-add 'admin'.
+        import base64
+        sentinel_b64 = base64.b64encode(b"__RETIRED__").decode("ascii")
+        gcp.request("POST", base + ":addVersion", quota_project=qp,
+                    json_body={"payload": {"data": sentinel_b64}}, timeout=10, quiet_statuses=(403, 404))
+        gcp.request("POST", "https://secretmanager.googleapis.com/v1/%s:disable" % old_name.lstrip("/"),
+                    quota_project=qp, json_body={}, timeout=10, quiet_statuses=(403, 404, 412))
+        LOG.info("retired initial admin password secret version secret=%s disabled=%s", secret, old_name)
     except Exception as err:  # pylint: disable=broad-except  (best-effort cleanup must never break password change)
-        LOG.warning("could not disable initial admin password secret=%s reason=%s", secret, type(err).__name__)
+        LOG.warning("could not retire initial admin password secret=%s reason=%s", secret, type(err).__name__)
 
 
 def change_password(ctx, handler):

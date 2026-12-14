@@ -23,17 +23,26 @@ class PasswordPolicyAndSecretCleanupTest(unittest.TestCase):
 
     def test_retire_initial_admin_secret_best_effort(self):
         gcp = mock.MagicMock()
+        gcp.request.side_effect = [
+            {"name": "projects/123456/secrets/ai-control-plane-admin-password/versions/1", "state": "ENABLED"},
+            {},
+            {},
+        ]
         ctx = types.SimpleNamespace(
             project="demo-hub",
             quota_project="demo-hub",
             app=types.SimpleNamespace(gcp=gcp, environ={}),
         )
         system._retire_initial_admin_secret(ctx)
-        gcp.request.assert_called_once()
-        args, kwargs = gcp.request.call_args
-        self.assertEqual(args[0], "POST")
-        self.assertIn("projects/demo-hub/secrets/ai-control-plane-admin-password/versions/latest:disable", args[1])
-        self.assertEqual(kwargs["quota_project"], "demo-hub")
+        self.assertEqual(gcp.request.call_count, 3)
+        self.assertEqual(gcp.request.call_args_list[0].args[0], "GET")
+        self.assertIn("projects/demo-hub/secrets/ai-control-plane-admin-password/versions/latest",
+                      gcp.request.call_args_list[0].args[1])
+        self.assertEqual(gcp.request.call_args_list[1].args[0], "POST")
+        self.assertTrue(gcp.request.call_args_list[1].args[1].endswith(":addVersion"))
+        self.assertEqual(gcp.request.call_args_list[2].args[0], "POST")
+        self.assertTrue(gcp.request.call_args_list[2].args[1].endswith("/versions/1:disable"))
+        self.assertEqual(gcp.request.call_args_list[0].kwargs["quota_project"], "demo-hub")
 
         # Permission error or local error must never raise.
         gcp.request.side_effect = RuntimeError("403 forbidden")
@@ -79,6 +88,30 @@ class SuspensionBackfillAndSessionRateLimitTest(unittest.TestCase):
         # Different session of the same account still has its own quota under general_account.
         limiter.check_general("admin", "sess-b")
         limiter.check_general("admin", "sess-b")
+
+    def test_retire_initial_admin_secret_uses_numeric_version_and_sentinel(self):
+        from controlplane.services import system as system_svc
+        calls = []
+        class FakeGcp:
+            def request(self, method, url, **kwargs):
+                calls.append((method, url, kwargs.get("json_body")))
+                if method == "GET":
+                    return {"name": "projects/123456/secrets/ai-control-plane-admin-password/versions/1", "state": "ENABLED"}
+                return {}
+        ctx = types.SimpleNamespace(
+            project="demo-proj",
+            quota_project="demo-proj",
+            app=types.SimpleNamespace(gcp=FakeGcp(), environ={}),
+        )
+        system_svc._retire_initial_admin_secret(ctx)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[0][0], "GET")
+        self.assertTrue(calls[0][1].endswith("/versions/latest"))
+        self.assertEqual(calls[1][0], "POST")
+        self.assertTrue(calls[1][1].endswith(":addVersion"))
+        self.assertEqual(calls[2][0], "POST")
+        self.assertTrue(calls[2][1].endswith("/versions/1:disable"))
+        self.assertNotIn("/versions/latest:disable", calls[2][1])
 
 
 if __name__ == "__main__":

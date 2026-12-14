@@ -345,6 +345,8 @@ class GoogleSignIn:
         custom passwordHash is stored in the settings store, this initial value is never accepted again.
         """
         configured = str(self.environ.get("ADMIN_INITIAL_PASSWORD") or "").strip()
+        if configured == "__RETIRED__":
+            return ""
         return configured if configured else DEFAULT_INITIAL_ADMIN_PASSWORD
 
     def default_admin_password_active(self):
