@@ -1298,6 +1298,7 @@ const ACTION_LABELS = {
   'antigravity.caps_onboarding.apply': 'Caps API IAM roles applied',
   'antigravity.vertex_logging.enable': 'Vertex logging enabled',
   'workspace.projects_excluded': 'Workspace projects excluded',
+  'workspace.projects_restored': 'Workspace projects restored',
   notify: 'Notification sent',
   enforce_run: 'Enforcement run',
   exception_save: 'Exception rule saved',

@@ -573,7 +573,12 @@ const ERROR_COPY = {
   upstream_error: ['Data source unavailable', 'A Google Cloud data source did not respond as expected.', 'alert-triangle'],
   network: ['Connection problem', 'The server could not be reached. Check your connection and retry.', 'globe'],
   not_found: ['Not found', 'The requested item no longer exists or is outside the selected period.', 'search'],
+  bad_request: ['Invalid request', 'The server did not accept the request.', 'alert-circle'],
+  conflict: ['Request conflict', 'The request conflicts with the current state.', 'alert-circle'],
 };
+
+/* Codes whose server message explains the cause to the user (shown under the generic copy; QA WS4-13). */
+const SHOW_SERVER_DETAIL = new Set(['upstream_error', 'bad_request', 'conflict', 'not_found']);
 
 export function emptyState({ icon: iconName = 'info', title, body, action, tone, compact }) {
   return h('div', { class: ['empty', tone || '', compact ? 'compact' : ''] },
@@ -586,7 +591,7 @@ export function emptyState({ icon: iconName = 'info', title, body, action, tone,
 export function errorState(err, { onRetry, compact } = {}) {
   const code = (err && err.code) || 'internal';
   const copy = ERROR_COPY[code] || ['Something went wrong', 'The request could not be completed.', 'alert-circle'];
-  const detail = err && err.message && code === 'upstream_error' ? serverText(err.message) : null;
+  const detail = err && err.message && SHOW_SERVER_DETAIL.has(code) ? serverText(err.message) : null;
   const actions = [];
   if (code === 'module_disabled' || code === 'not_configured') {
     actions.push(button({ label: t('Open settings'), size: 'sm', onClick: () => { window.location.hash = code === 'module_disabled' ? '#/settings/modules' : '#/settings/workspace'; } }));
@@ -636,6 +641,23 @@ export async function load(target, fetcher, render, { skeletonKind = 'block', he
   }
 }
 
+/** Friendly display label for internal meta.warnings source IDs (e.g. "caps_api:/v1/caps/projects"; QA WS4-08). */
+function friendlyWarningSource(src) {
+  const raw = String(src || '').trim();
+  if (!raw) return null;
+  if (raw.startsWith('caps_api:')) {
+    const path = raw.slice('caps_api:'.length);
+    if (path.startsWith('/v1/caps/projects')) return t('Caps API (project caps)');
+    if (path.startsWith('/v1/caps/policy')) return t('Caps API (policy)');
+    if (path.startsWith('/v1/caps/users')) return t('Caps API (user caps)');
+    if (path.startsWith('/v1/groups')) return t('Caps API (groups)');
+    if (path.startsWith('/v1/usage')) return t('Caps API (usage)');
+    if (path.startsWith('/v1/wtu')) return t('Caps API (WTU)');
+    return 'Caps API';
+  }
+  return raw;
+}
+
 /** Data source notices from meta.warnings. */
 export function warningsNotice(warnings) {
   const seen = new Set();
@@ -650,7 +672,10 @@ export function warningsNotice(warnings) {
   const item = (w) => {
     const text = noticeText(w);
     const original = w.message && w.message !== text ? w.message : null;
-    return h('li', original ? { title: original } : null, w.source ? h('code', null, w.source) : null, w.source ? ' \u2014 ' : null, text);
+    const srcLabel = friendlyWarningSource(w.source);
+    return h('li', original ? { title: original } : null,
+      srcLabel ? h('span', { class: 'fw-600', title: w.source || '' }, srcLabel) : null,
+      srcLabel ? ' \u2014 ' : null, text);
   };
   const body = h('div', { class: 'banner-body' },
     h('div', { class: 'banner-title' }, t('{n} data source notices', { n: list.length })),
@@ -1503,6 +1528,7 @@ const STATUS_TONES = {
   suspended: ['Suspended', 'danger'],
   enforced: ['Enforced', 'danger'],
   propagating: ['Propagating', 'info'],
+  restoring: ['Restoring access (up to ~5 min)', 'info'],
   notify_only: ['Notify only', 'info'],
 };
 

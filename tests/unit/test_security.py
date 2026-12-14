@@ -182,7 +182,8 @@ class RateLimitTest(unittest.TestCase):
         self.assertIn("Retry-After", dict(ctx.exception.headers))
 
     def test_rate_limits(self):
-        self.assertEqual(security.RATE_LIMITS["general"], 240)
+        self.assertEqual(security.RATE_LIMITS["general"], 600)
+        self.assertEqual(security.RATE_LIMITS["general_account"], 1800)
         self.assertEqual(security.RATE_LIMITS["ai"], 20)
         self.assertEqual(security.RATE_LIMITS["governance"], 10)
 

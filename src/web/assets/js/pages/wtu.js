@@ -5,7 +5,7 @@
  */
 import { h, mount } from '../core/dom.js';
 import { t } from '../core/i18n.js';
-import { fmt, isNum, DASH } from '../core/format.js';
+import { fmt, isNum, DASH, getTimezone } from '../core/format.js';
 import { api, isAbort } from '../core/api.js';
 import { isAdmin } from '../core/state.js';
 import {
@@ -39,15 +39,49 @@ function untilText(iso) {
   return days > 0 ? t('in {d}d {h}h', { d: days, h: hrs % 24 }) : t('in {h}h {m}m', { h: hrs, m: Math.floor((ms % 3600000) / 60000) });
 }
 
-function toIsoMinute(local) {
-  if (!local) return '';
-  const d = new Date(local);
+/* The point-in-time input is a wall-clock time in the workspace time zone, the zone the banner and every time on the
+ * page are shown in (it used to be read in the browser's zone: 9 hours off for a UTC browser and a Seoul workspace;
+ * QA WS4-12). Offsets come from Intl, so daylight saving time is handled. */
+function zoneOffsetMs(ms, zone) {
+  const parts = {};
+  new Intl.DateTimeFormat('en-US', {
+    timeZone: zone, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit',
+  }).formatToParts(new Date(ms)).forEach((p) => { parts[p.type] = p.value; });
+  const asUtc = Date.UTC(+parts.year, +parts.month - 1, +parts.day, +parts.hour % 24, +parts.minute, +parts.second);
+  return asUtc - Math.floor(ms / 1000) * 1000;
+}
+
+export function wallTimeToIso(local, zone) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(String(local || '').trim());
+  if (!m) return '';
+  const guess = Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +(m[6] || 0));
+  const tz = zone || 'UTC';
+  let ms = guess - zoneOffsetMs(guess, tz);
+  ms = guess - zoneOffsetMs(ms, tz);
+  const d = new Date(ms);
   return Number.isFinite(d.getTime()) ? d.toISOString().replace(/\.\d{3}Z$/, 'Z') : '';
 }
 
+export function isoToWallTime(iso, zone) {
+  const ms = new Date(iso).getTime();
+  if (!Number.isFinite(ms)) return '';
+  return new Date(ms + zoneOffsetMs(ms, zone || 'UTC')).toISOString().slice(0, 16);
+}
+
+/** A deep-link as_of: RFC 3339 instants pass through; a bare wall time (2026-12-10T00:00, a bookmark) is read in the
+ *  workspace zone instead of being sent as is (the API answers 400 to it; QA WS4-13). */
+export function normalizeAsOf(raw, zone) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/i.test(s)) return s;
+  return wallTimeToIso(s, zone) || s;
+}
+
 export default async function render(ctx) {
-  const asOf = (ctx.query && ctx.query.get && ctx.query.get('as_of')) || '';
-  const asOfInput = textInput({ type: 'datetime-local', attrs: { 'aria-label': t('Point in time') } });
+  const zone = getTimezone() || 'UTC';
+  const rawAsOf = (ctx.query && ctx.query.get && ctx.query.get('as_of')) || '';
+  const asOf = normalizeAsOf(rawAsOf, zone);
+  const asOfInput = textInput({ type: 'datetime-local', value: asOf ? isoToWallTime(asOf, zone) : '', attrs: { 'aria-label': t('Point in time ({tz})', { tz: zone }), title: t('Point in time ({tz})', { tz: zone }) } });
   const go = (iso) => {
     const q = iso ? `?as_of=${encodeURIComponent(iso)}` : '';
     window.location.hash = `#/wtu${q}`;
@@ -57,7 +91,8 @@ export default async function render(ctx) {
     desc: t('Gemini Enterprise weekly WTU pools from Cloud Monitoring: how full each pool is, when quota refills, and whether it runs out before then.'),
     actions: h('div', { class: 'row wrap' },
       asOfInput,
-      button({ label: t('View at this time'), icon: 'clock', onClick: () => { const iso = toIsoMinute(asOfInput.value); if (iso) go(iso); } }),
+      h('span', { class: 'cell-sub', 'data-testid': 'wtu-asof-tz' }, zone),
+      button({ label: t('View at this time'), icon: 'clock', onClick: () => { const iso = wallTimeToIso(asOfInput.value, zone); if (iso) go(iso); } }),
       button({ label: t('Now'), icon: 'refresh', variant: asOf ? 'primary' : 'secondary', onClick: () => go('') })),
   });
   return pageFlow(ctx, {
@@ -105,11 +140,25 @@ function renderPage(ctx, body, d, asOf) {
   return null;
 }
 
+const PERIOD_LABELS = {
+  daily: 'Daily',
+  weekly: 'Weekly',
+  monthly: 'Monthly',
+  custom: 'Custom',
+  wtu_cycle: 'Follows the WTU pool (wtu_cycle)',
+};
+
+function periodBadgeText(period) {
+  if (!period) return DASH;
+  const key = String(period).trim().toLowerCase();
+  return t(PERIOD_LABELS[key] || period);
+}
+
 function policyCard(pol) {
   if (!pol) return h('div');
   const aligned = pol.period === 'wtu_cycle';
   const rows = kv([
-    [t('Cap period'), aligned ? badge(t('Follows the WTU pool (wtu_cycle)'), 'success', { dot: true }) : badge(pol.period || DASH, 'neutral')],
+    [t('Cap period'), aligned ? badge(t('Follows the WTU pool (wtu_cycle)'), 'success', { dot: true }) : badge(periodBadgeText(pol.period), 'neutral')],
     [t('Current window'), pol.windowStart ? `${fmt.dateTime(pol.windowStart)} \u2192 ${fmt.dateTime(pol.nextReset)}` : DASH],
     [t('Next cap reset'), pol.nextReset ? `${fmt.dateTime(pol.nextReset)} (${untilText(pol.nextReset)})` : DASH],
     aligned ? [t('Anchor pool'), `${pol.anchorProject || DASH} \u00b7 ${pol.anchorEdition || DASH} \u00b7 ${t(CLOCK_LABELS[String(pol.windowSource || '').replace('wtu_', '')] || pol.windowSource || '')}`] : null,
@@ -214,7 +263,7 @@ function quotaView(q) {
       [t('Status'), q.status || DASH],
       [t('Resets at'), hd.resets_at ? `${fmt.dateTime(hd.resets_at)} (${untilText(hd.resets_at)})` : DASH],
       [t('Runs out at'), hd.projected_exhaustion_at ? fmt.dateTime(hd.projected_exhaustion_at) : t('Not before the reset')],
-      [t('Cap period'), pc.period_type || DASH],
+      [t('Cap period'), periodBadgeText(pc.period_type)],
       [t('Personal cap'), (pc.limit && isNum(pc.limit.cost_cap)) ? fmt.currency(pc.limit.cost_cap, pc.limit.currency || 'USD') : t('None')],
       [t('Spent this period'), pc.usage ? fmt.currency(pc.usage.estimated_cost, pc.usage.currency || 'USD') : DASH],
       [t('Policy source'), pc.rule_source || DASH],

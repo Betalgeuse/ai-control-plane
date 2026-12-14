@@ -355,6 +355,11 @@ SEMANTIC_NOTES = [
     "Product names: Gemini Platform rows carry a former service name in the data: service.description = 'Vertex AI' "
     "or a name containing 'Agent Platform'. A question about Gemini Platform covers both; filter with these "
     "literal values, and always call the product 'Gemini Platform' in the answer and suggestions.",
+    "Per-user estimated cost: BigQuery billing export is project/SKU-level and has no user email column, and audit/"
+    "usage log tables store token/request counts rather than dollar costs. When asked for per-user estimated cost, "
+    "return per-user request and token counts from the available audit/usage log tables (if any) and note in the "
+    "answer that per-user estimated costs (computed from token usage and model pricing) are shown on the Users, "
+    "Antigravity Controls, and Chargeback pages.",
 ]
 
 

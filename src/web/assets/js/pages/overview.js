@@ -122,10 +122,12 @@ function renderOverview(ctx, hosts, d, board) {
   const kpis = h('div', { class: 'ov-kpis' },
     kpi({
       icon: 'users', tone: 'blue',
-      label: t('Active users'), value: fmt.int(k.activeUsers && k.activeUsers.value), delta: deltaOf(k.activeUsers),
+      label: t('Active users (Gemini Enterprise)'), value: fmt.int(k.activeUsers && k.activeUsers.value), delta: deltaOf(k.activeUsers),
       disabled: k.activeUsers && k.activeUsers.disabled,
-      meta: isNum(lic.purchased) ? h('span', null, t('{a} of {p} seats assigned', { a: fmt.int(lic.assigned), p: fmt.int(lic.purchased) })) : null,
-      tip: t('Distinct people who submitted prompts or used agents in Gemini Enterprise during the period.'),
+      meta: isNum(lic.purchased)
+        ? h('span', null, t('{a} of {p} seats assigned', { a: fmt.int(lic.assigned), p: fmt.int(lic.purchased) }))
+        : h('span', null, t('Gemini Enterprise')),
+      tip: t('Distinct people who submitted prompts or used agents in Gemini Enterprise during the period. For all AI services (including Gemini Platform and Antigravity), see Users & Access.'),
       onClick: nav('#/gemini-enterprise'),
     }),
     kpi({

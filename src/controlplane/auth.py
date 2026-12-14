@@ -59,6 +59,23 @@ MIN_CHANGED_PASSWORD_LENGTH = 8
 PASSWORD_CHANGE_REQUIRED_MESSAGE = "You must change the initial administrator password before continuing."
 
 
+def check_password_policy(password, account_id=""):
+    """The one password policy for every password the control plane stores (self-service change, accounts created or
+    reset by an administrator): 8 to 256 characters, not blank, and not the account ID (nor its e-mail local part,
+    nor 'admin' for the built-in admin). Raises ApiError(bad_request) with the reason. Admin-set passwords used to
+    accept 4 characters (QA WS4-04)."""
+    if not isinstance(password, str) or len(password) < MIN_CHANGED_PASSWORD_LENGTH or len(password) > 256:
+        raise ApiError("bad_request", "Password must be between 8 and 256 characters.")
+    if not password.strip():
+        raise ApiError("bad_request", "Password must not be blank.")
+    norm = password.strip().lower()
+    acct = str(account_id or "").strip().lower()
+    if acct and (norm == acct or ("@" in acct and norm == acct.split("@", 1)[0])):
+        raise ApiError("bad_request", "Password cannot be the same as the account ID.")
+    if acct == "admin" and norm == DEFAULT_INITIAL_ADMIN_PASSWORD:
+        raise ApiError("bad_request", "Administrator password cannot be 'admin'.")
+
+
 def hash_password(password):
     """PBKDF2-HMAC-SHA256 password hash with a 16-byte random salt."""
     if not isinstance(password, str) or len(password) < 4 or len(password) > 256:

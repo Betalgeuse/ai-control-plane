@@ -2077,12 +2077,78 @@ export function parseMemberTokens(raw) {
   return [...new Set(String(raw || '').split(/[,;\s]+/).map((s) => s.trim().toLowerCase()).filter(Boolean))];
 }
 
+/** The client-side copy of the server password policy (auth.check_password_policy): 8-256 characters, not blank,
+ *  not the account ID (or its e-mail local part). Returns the error text, or '' when the password is acceptable. */
+export function passwordPolicyError(pw, accountId) {
+  const value = String(pw || '');
+  if (value.length < 8 || value.length > 256) return t('Password must be at least 8 characters.');
+  if (!value.trim()) return t('Password must not be blank.');
+  const norm = value.trim().toLowerCase();
+  const id = String(accountId || '').trim().toLowerCase();
+  if (id && (norm === id || (id.includes('@') && norm === id.split('@')[0]))) return t('Password cannot be the same as the account ID.');
+  return '';
+}
+
+/**
+ * Self-service password change for the signed-in ID/password account (account menu > Change password; QA WS4-03).
+ * POST /api/v1/auth/change-password verifies the current password, applies the same policy as the server (8+
+ * characters, not the account ID), signs out every other session of the account and keeps this one signed in.
+ */
+export function openChangePasswordDialog(account) {
+  const accountId = String((account && account.email) || '');
+  const mk = (label, auto) => textInput({ value: '', type: 'password', attrs: { 'aria-label': label, autocomplete: auto, maxlength: 256 } });
+  const currentIn = mk(t('Current password'), 'current-password');
+  const newIn = mk(t('New password'), 'new-password');
+  const confirmIn = mk(t('Confirm password'), 'new-password');
+  newIn.setAttribute('placeholder', t('At least 8 characters'));
+  confirmIn.setAttribute('placeholder', t('Re-enter new password'));
+  const errEl = h('div', { class: 'field-error', role: 'alert' });
+  const saveBtn = button({ label: t('Change password'), variant: 'primary', icon: 'check' });
+  const m = openModal({
+    title: t('Change password'),
+    subtitle: accountId,
+    body: (el) => append(el, [
+      field({ label: t('Current password'), control: currentIn }),
+      field({ label: t('New password'), control: newIn, help: t('At least 8 characters, and not the same as the account ID.') }),
+      field({ label: t('Confirm password'), control: confirmIn }),
+      h('p', { class: 'cell-sub' }, t('Changing the password signs out every other session of this account. This browser stays signed in.')),
+      errEl,
+    ]),
+    footer: (el) => append(el, [button({ label: t('Cancel'), onClick: () => m.close() }), saveBtn]),
+  });
+  const submit = async () => {
+    errEl.textContent = '';
+    const currentPassword = currentIn.value;
+    const newPassword = newIn.value;
+    if (!currentPassword) { errEl.textContent = t('Enter your current password.'); currentIn.focus(); return; }
+    const problem = passwordPolicyError(newPassword, accountId);
+    if (problem) { errEl.textContent = problem; newIn.focus(); return; }
+    if (newPassword === currentPassword) { errEl.textContent = t('New password must be different from the current password.'); newIn.focus(); return; }
+    if (newPassword !== confirmIn.value) { errEl.textContent = t('Passwords do not match.'); confirmIn.focus(); return; }
+    setBusy(saveBtn, true, t('Saving'));
+    try {
+      await api.post('/api/v1/auth/change-password', { currentPassword, newPassword, next: '/' });
+      m.close();
+      toast({ title: t('Password changed'), text: t('Other sessions of this account were signed out.'), tone: 'success', timeout: 6000 });
+    } catch (e) {
+      setBusy(saveBtn, false);
+      errEl.textContent = errorText(e);
+      const msg = String((e && e.message) || '').toLowerCase();
+      (msg.includes('current') ? currentIn : newIn).focus();
+    }
+  };
+  saveBtn.addEventListener('click', submit);
+  [currentIn, newIn, confirmIn].forEach((el) => el.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') submit(); }));
+  setTimeout(() => currentIn.focus(), 60);
+  return m;
+}
+
 function openPasswordModal(account, onSaved) {
   const pwInput = textInput({
     value: '',
     type: 'password',
-    placeholder: t('At least 4 characters'),
-    attrs: { 'aria-label': t('New password'), autocomplete: 'new-password', maxlength: 256 },
+    placeholder: t('At least 8 characters'),
+    attrs: { 'aria-label': t('New password'), autocomplete: 'new-password', maxlength: 256, minlength: 8 },
   });
   const confirmInput = textInput({
     value: '',
@@ -2095,12 +2161,16 @@ function openPasswordModal(account, onSaved) {
   const cancelBtn = button({ label: t('Cancel'), variant: 'ghost' });
 
   const body = h('div', { class: 'stack' },
+    // State-aware (QA WS4-09): only the bootstrap password is literally "admin"; a deployment normally sets a random
+    // initial password in Secret Manager.
     account.defaultPassword ? banner({
       tone: 'warning',
       title: t('Initial password in use'),
-      text: t('This account currently uses the initial default password ("admin"). Set a custom password to secure it.'),
+      text: account.initialPasswordSource === 'default'
+        ? t('This account currently uses the initial default password ("admin"). Set a custom password to secure it.')
+        : t('This account still uses the initial password generated at deployment (stored in Secret Manager). Set a custom password to secure it.'),
     }) : null,
-    field({ label: t('New password'), control: pwInput }),
+    field({ label: t('New password'), control: pwInput, help: t('At least 8 characters, and not the same as the account ID.') }),
     field({ label: t('Confirm password'), control: confirmInput }),
     errEl,
     h('div', { class: 'row', style: 'justify-content:flex-end;gap:8px;margin-top:8px' }, cancelBtn, saveBtn));
@@ -2117,8 +2187,9 @@ function openPasswordModal(account, onSaved) {
     errEl.textContent = '';
     const pw = pwInput.value;
     const cf = confirmInput.value;
-    if (!pw || pw.length < 4) {
-      errEl.textContent = t('Password must be at least 4 characters.');
+    const pwProblem = passwordPolicyError(pw, account.email);
+    if (pwProblem) {
+      errEl.textContent = pwProblem;
       pwInput.focus();
       return;
     }
@@ -2198,7 +2269,7 @@ export function accessMembers(ctx = {}, editable = true) {
   const passwordInput = textInput({
     value: '',
     type: 'password',
-    placeholder: t('Required for ID sign-in'),
+    placeholder: t('Required for ID sign-in (8+ characters)'),
     attrs: { 'aria-label': t('Password'), autocomplete: 'new-password', maxlength: 256, disabled: !editable || null },
   });
   let newRole = 'viewer';
@@ -2514,8 +2585,9 @@ export function accessMembers(ctx = {}, editable = true) {
       emailInput.focus();
       return;
     }
-    if (hasPw && pw.length < 4) {
-      formError.textContent = t('Password must be at least 4 characters.');
+    const pwProblem = hasPw ? members.map((m) => passwordPolicyError(pw, m)).find(Boolean) : '';
+    if (pwProblem) {
+      formError.textContent = pwProblem;
       passwordInput.focus();
       return;
     }
@@ -2529,7 +2601,7 @@ export function accessMembers(ctx = {}, editable = true) {
     if (invalid) {
       const needsPw = ACCOUNT_ID_RE.test(invalid) && !MEMBER_RE.test(invalid) && !hasPw;
       formError.textContent = needsPw
-        ? t('Enter a password (at least 4 characters) when creating a non-email account ID like "{id}".', { id: invalid })
+        ? t('Enter a password (at least 8 characters) when creating a non-email account ID like "{id}".', { id: invalid })
         : t('Enter a valid account ID (with password), email address, or *@domain pattern.');
       if (needsPw) passwordInput.focus();
       else emailInput.focus();
