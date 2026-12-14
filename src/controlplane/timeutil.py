@@ -197,7 +197,10 @@ def fold(rng, pairs, cast=float):
 # ---------------------------------------------------------------------------
 
 # custom: periods of `cycle_days` days counted from `cycle_start` (for example every 14 days from a Monday).
-PERIODS = ("daily", "weekly", "monthly", "custom", "all")
+PERIODS = ("daily", "weekly", "monthly", "custom", "all", "wtu_cycle")
+# wtu_cycle (caps reset with the Gemini Enterprise WTU pool) is computed by the Caps API from the pool clock; local
+# predictions (prefetch ranges, previews without the Caps API) use a weekly calendar period as the approximation.
+WTU_CYCLE = "wtu_cycle"
 WINDOWS = ("calendar", "rolling")
 RESET_TIME_RE = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
 CYCLE_DAYS_MAX = 92
@@ -208,7 +211,7 @@ CYCLE_EPOCH = dt.date(1970, 1, 1)
 
 def _check_period(period, window):
     if period not in PERIODS:
-        raise ApiError("bad_request", "Parameter 'period' must be one of daily, weekly, monthly, custom, all.")
+        raise ApiError("bad_request", "Parameter 'period' must be one of daily, weekly, monthly, custom, all, wtu_cycle.")
     if window not in WINDOWS:
         raise ApiError("bad_request", "Parameter 'window' must be 'calendar' or 'rolling'.")
 
@@ -277,6 +280,7 @@ def _calendar_start(period, local_now, weekday=0, at="00:00", day=1, cycle_days=
     Periods begin at the reset time `at` (HH:MM, default midnight): daily every day, weekly on `weekday` (0 = Monday
     ... 6 = Sunday, default Monday), monthly on day `day` of the month (default the 1st; the last day in months without
     that day) and custom every `cycle_days` days counted from `cycle_start` (YYYY-MM-DD, also before that date)."""
+    period = "weekly" if period == WTU_CYCLE else period
     hour, minute = reset_hour_minute(at)
     boundary = local_now.replace(hour=hour, minute=minute, second=0, microsecond=0)
     if period == "daily":
@@ -301,6 +305,7 @@ def _calendar_start(period, local_now, weekday=0, at="00:00", day=1, cycle_days=
 def _next_start(period, start, day=1, cycle_days=CYCLE_DAYS_DEFAULT):
     """The period start after `start` (local wall clock). Aware-datetime arithmetic with zoneinfo is wall-clock based,
     so the next start keeps its local reset time across daylight-saving changes."""
+    period = "weekly" if period == WTU_CYCLE else period
     if period == "daily":
         return start + dt.timedelta(days=1)
     if period == "weekly":
@@ -312,6 +317,7 @@ def _next_start(period, start, day=1, cycle_days=CYCLE_DAYS_DEFAULT):
 
 
 def _span_days(period, cycle_days=CYCLE_DAYS_DEFAULT):
+    period = "weekly" if period == WTU_CYCLE else period
     if period == "all":
         return 90
     if period == "custom":

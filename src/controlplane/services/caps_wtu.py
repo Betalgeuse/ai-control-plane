@@ -1,0 +1,153 @@
+"""Gemini Enterprise WTU pools and per-person quota status, read from the Caps API (v1.6 WTU endpoints).
+
+- GET /api/v1/governance/antigravity/wtu: every managed project's weekly WTU pool (usage, limit, next refill, refill
+  schedule, burn-rate forecast) plus the cap policy's settlement window (to show whether caps follow the pool clock,
+  period = wtu_cycle). `?as_of=` forwards a point-in-time view.
+- GET /api/v1/governance/antigravity/quota-status?email=: one person's self-service quota status (personal cap, pools,
+  reset times, limiting factor, warning level, block reason and contact).
+
+Both are plain reads; Caps API failures surface as the usual caps_api_* errors (503) handled by the page.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import re
+
+from ..caps_client import CapsApiError, api_error_for
+from ..httpkit import ApiError
+from . import caps_governance
+
+POOLS_PATH = "/v1/wtu/pools"
+QUOTA_STATUS_PATH = "/v1/users/{email}/quota-status"
+ENDPOINTS = (("GET", POOLS_PATH), ("GET", QUOTA_STATUS_PATH))
+_AS_OF_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?(\.\d+)?(Z|[+-]\d{2}:\d{2})$")
+_EMAIL_RE = re.compile(r"^[^@\s]{1,128}@[A-Za-z0-9.-]{1,253}$")
+
+
+def _params(ctx) -> dict:
+    return getattr(ctx, "params", None) or {}
+
+
+def pools(ctx):
+    """GET /api/v1/governance/antigravity/wtu?as_of=&fresh="""
+    client = caps_governance._require_client(ctx)  # pylint: disable=protected-access
+    params = _params(ctx)
+    query = {"include": "users"}
+    as_of = str(params.get("as_of") or "").strip()
+    if as_of:
+        if not _AS_OF_RE.match(as_of):
+            raise ApiError("bad_request", "as_of must be an RFC 3339 time, e.g. 2026-12-04T09:00:00Z.")
+        query["as_of"] = as_of
+    fresh = str(params.get("fresh") or "").lower() in ("1", "true")
+    if fresh:
+        query["fresh"] = "true"
+    batch = {
+        "pools": lambda: client.get(POOLS_PATH, query, fresh=fresh or bool(as_of)),
+        "policy": lambda: client.get(caps_governance.POLICY_PATH),
+    }
+    res = client.run_parallel(batch)
+    ok, data = res.get("pools", (False, None))
+    if not ok:
+        if isinstance(data, CapsApiError) and data.status == 404:
+            raise ApiError("not_found", "The connected Caps API has no WTU endpoints yet. Upgrade it to v1.6 or later.")
+        raise api_error_for(data) if isinstance(data, CapsApiError) else ApiError("unavailable", "WTU pools could not be read.")
+    pools_payload = getattr(data, "data", data) or {}
+    pol_ok, pol = res.get("policy", (False, None))
+    policy = getattr(pol, "data", pol) if pol_ok else None
+    window = (policy or {}).get("current_window") or {}
+    return {
+        "asOf": as_of or None,
+        "projects": pools_payload.get("data") or [],
+        "summary": pools_payload.get("summary") or {},
+        "truncated": bool(pools_payload.get("truncated")),
+        "policy": {
+            "period": (policy or {}).get("period"),
+            "costCap": (policy or {}).get("cost_cap"),
+            "currency": (policy or {}).get("currency"),
+            "enforcementMode": (policy or {}).get("enforcement_mode"),
+            "windowStart": window.get("start"),
+            "nextReset": window.get("next_reset"),
+            "windowSource": window.get("source"),
+            "anchorProject": window.get("anchor_project"),
+            "anchorEdition": window.get("anchor_edition"),
+        } if policy else None,
+    }
+
+
+def quota_status(ctx):
+    """GET /api/v1/governance/antigravity/quota-status?email="""
+    client = caps_governance._require_client(ctx)  # pylint: disable=protected-access
+    email = str(_params(ctx).get("email") or "").strip().lower()
+    if not _EMAIL_RE.match(email):
+        raise ApiError("bad_request", "Enter a valid email address.")
+    try:
+        reply = client.get(QUOTA_STATUS_PATH.replace("{email}", client.quote(email)), {"fresh": "true"}, fresh=True)
+    except CapsApiError as err:
+        if err.status == 404:
+            raise ApiError("not_found", "The connected Caps API has no quota status endpoint yet. Upgrade it to v1.6 "
+                                        "or later.") from err
+        raise api_error_for(err) from err
+    return getattr(reply, "data", reply)
+
+
+WEEK = dt.timedelta(days=7)
+
+
+def _parse(ts):
+    if not ts:
+        return None
+    try:
+        return dt.datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _iso(t):
+    return t.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if t else None
+
+
+def cycle_preview(ctx, settings):
+    """GET .../period-preview?period=wtu_cycle: the current and next cap periods aligned to the Gemini Enterprise WTU
+    pool of the anchor project ({"periods", "source", "anchorProject", "edition", ...}). Falls back to a weekly calendar
+    preview (source=fallback_weekly) while no pool clock is known or the Caps API has no WTU endpoints."""
+    params = _params(ctx)
+    ag = ((settings or {}).get("governance") or {}).get("antigravity") or {}
+    edition = str(params.get("wtuEdition") or ag.get("wtu_edition") or "auto").lower()
+    anchor = str(params.get("wtuAnchorProject") if params.get("wtuAnchorProject") is not None
+                 else ag.get("wtu_anchor_project") or "").strip().lower()
+    now = dt.datetime.now(dt.timezone.utc)
+    pool, project = None, anchor or None
+    client = caps_governance._require_client(ctx)  # pylint: disable=protected-access
+    try:
+        reply = client.get(POOLS_PATH, {"project": anchor} if anchor else {})
+        data = getattr(reply, "data", reply) or {}
+        items = data.get("data") or []
+        if not anchor and items:
+            items = [next((it for it in items if it.get("pools")), items[0])]
+        for item in items:
+            cands = [p for p in item.get("pools") or [] if p.get("window_start")]
+            if edition in ("plus", "standard"):
+                cands = [p for p in cands if p.get("edition") == edition] or cands
+            cands.sort(key=lambda p: (not p.get("active"), p.get("edition") != "plus",
+                                      -(p.get("utilization_pct") or 0.0)))
+            if cands:
+                pool, project = cands[0], item.get("project_id")
+                break
+    except CapsApiError:
+        pool = None
+    start = _parse((pool or {}).get("window_start"))
+    if start is not None:
+        while start + WEEK <= now:
+            start += WEEK
+        periods = [{"start": _iso(start + i * WEEK), "end": _iso(start + (i + 1) * WEEK)} for i in range(3)]
+        return {"period": "wtu_cycle", "window": "calendar", "timezone": "UTC", "now": _iso(now), "rolling": False,
+                "source": "wtu_" + str(pool.get("clock_source") or "live"), "anchorProject": project,
+                "edition": pool.get("edition"), "location": pool.get("location"),
+                "utilizationPct": pool.get("utilization_pct"), "periods": periods}
+    from . import governance
+    import types
+    view = types.SimpleNamespace(params=dict(params, period="weekly", window="calendar"), settings=settings)
+    out = governance.period_preview(view)
+    out.update(period="wtu_cycle", source="fallback_weekly", anchorProject=project, edition=None)
+    return out

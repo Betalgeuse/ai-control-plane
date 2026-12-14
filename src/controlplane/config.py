@@ -194,6 +194,10 @@ DEFAULTS = {
             # empty = 1970-01-01), for example every 14 days from a Monday.
             "cycle_days": 30,
             "cycle_start": "",
+            # period "wtu_cycle": caps reset together with the Gemini Enterprise weekly WTU pool of wtu_anchor_project
+            # (empty = the Caps API hub project); wtu_edition picks the pool (auto | plus | standard). Needs Caps API v1.6+.
+            "wtu_anchor_project": "",
+            "wtu_edition": "auto",
             # Antigravity credit included per licensed user and month in USD (Gemini Enterprise Standard
             # 10, Plus 15; enforced weekly as a shared pool of credit / 4 x seats). Used by the
             # credit-based cap preset and the monthly billing report.
@@ -924,7 +928,10 @@ VALIDATORS = {
     "governance.antigravity.legacy_marker_roles": _list(_regex(ROLE_ID_RE, "custom role id"), 10),
     "governance.antigravity.privileged_roles": _list(_regex(ROLE_RE, "role name"), 50),
     "governance.antigravity.extra_access_roles": _list(_regex(ROLE_RE, "role name"), 50),
-    "governance.antigravity.period": _enum("daily", "weekly", "monthly", "custom", "all"),
+    "governance.antigravity.period": _enum("daily", "weekly", "monthly", "custom", "all", "wtu_cycle"),
+    "governance.antigravity.wtu_edition": _enum("auto", "plus", "standard"),
+    "governance.antigravity.wtu_anchor_project": _pred(lambda v: v == "" or valid_project(v), "project id (or empty)",
+                                                       lower=True),
     "governance.antigravity.window": _enum("calendar", "rolling"),
     "governance.antigravity.token_cap": _int(0, 10 ** 12),
     "governance.antigravity.request_cap": _int(0, 10 ** 9),

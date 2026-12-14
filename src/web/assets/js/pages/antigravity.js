@@ -34,7 +34,7 @@ const GATE_TEXT = {
   G1_DENY_POLICY_READABLE: ['Deny policies readable', 'The deny policy can be read at every attachment point. Failure aborts the run.'],
 };
 
-const PERIODS = [['daily', 'Daily'], ['weekly', 'Weekly'], ['monthly', 'Monthly'], ['custom', 'Custom cycle'], ['all', 'Last 90 days']];
+const PERIODS = [['daily', 'Daily'], ['weekly', 'Weekly'], ['monthly', 'Monthly'], ['custom', 'Custom cycle'], ['wtu_cycle', 'With GE weekly quota reset'], ['all', 'Last 90 days']];
 const REASON_LABELS = {
   tokens: 'Tokens', requests: 'Requests', cost: 'Estimated cost',
   budget: 'Paid budget spent', credit: 'Weekly free credit used up', paid: 'Paid usage this week',
@@ -155,6 +155,12 @@ function periodLabel(policy) {
 const WEEKDAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
 
 function resetText(policy) {
+  if (policy.period === 'wtu_cycle') {
+    const next = policy.nextReset ? fmt.dateTime(policy.nextReset) : '';
+    return next
+      ? t('Resets together with the Gemini Enterprise weekly quota (next: {time})', { time: next })
+      : t('Resets together with the Gemini Enterprise weekly quota');
+  }
   if (policy.period === 'all' || policy.window === 'rolling') return t('Rolling window: usage leaves the window continuously');
   const tz = policy.resetTimezone || 'UTC';
   const time = policy.resetTime || '00:00';
@@ -3434,6 +3440,139 @@ async function editCreditPolicy(ctx, policy) {
 }
 
 /** Default fixed caps per configurable period (daily, weekly, monthly from any day 1-31, or custom N-day cycle). */
+/* ------------------------------------------------------------------ policy editor: per-scope tabs */
+
+/**
+ * The policy editor edits every cap scope in one place: the default per-person policy (saved with the editor's
+ * button), and per-person, per-group and per-project caps (each saved from its own row editor, the same editors the
+ * Users, Groups and Project caps tabs use). The reset schedule set on the default tab applies to all of them.
+ */
+function scopeIntro(text) {
+  return h('div', { class: 'cell-sub' }, text);
+}
+
+function scopeToolbar(...children) {
+  return h('div', { class: 'row wrap' }, ...children);
+}
+
+function policyUsersPanel(ctx, policy) {
+  const ccy = ccyOf(policy);
+  const list = h('div');
+  let status = null;
+  const subCtx = { ...ctx, rerender: () => { ctx.rerender(); reload(); } };
+  const emailIn = textInput({ type: 'email', placeholder: 'name@company.com', attrs: { 'aria-label': t('Email') } });
+  const openFor = (email) => {
+    const users = (status && status.users) || [];
+    const existing = users.find((u) => u.email === email);
+    editPersonCap(subCtx, { ...(status || {}), policy: (status && status.policy) || policy },
+      existing || { email, exception: null, estimatedCost: null });
+  };
+  const addBtn = button({
+    label: t('Set a cap for a person'), icon: 'plus', variant: 'primary',
+    onClick: () => {
+      const email = String(emailIn.value || '').trim().toLowerCase();
+      if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) { toast({ title: t('Enter a valid email address.'), tone: 'warning' }); return; }
+      openFor(email);
+    },
+  });
+  function reload() {
+    load(list, () => api.get('/api/v1/governance/antigravity/status', null, { signal: ctx.signal }), (res) => {
+      status = res.data || {};
+      const users = (status.users || []).filter((u) => u && u.email);
+      const capText = (u) => {
+        const r = u.exception;
+        if (!r) return t('Default policy');
+        if (r.type === 'limit' && isNum(r.costCap)) return r.costCap ? fmt.currency(r.costCap, ccy) : t('No limit');
+        return capRuleText(r);
+      };
+      mount(list, dataTable({
+        columns: [
+          { key: 'email', label: t('Person'), render: (u) => userCell(u.email) },
+          { key: 'cap', label: t('Applied cap'), render: (u) => (u.exception ? badge(capText(u), 'info', { size: 'sm' }) : h('span', { class: 'muted' }, capText(u))), value: (u) => capText(u) },
+          { key: 'estimatedCost', label: t('Cost this period'), align: 'num', render: (u) => (isNum(u.estimatedCost) ? money(u.estimatedCost, ccy) : DASH), value: (u) => u.estimatedCost },
+          { key: 'edit', label: '', render: (u) => button({ label: t('Edit'), size: 'sm', onClick: () => openFor(u.email) }) },
+        ],
+        rows: users, pageSize: 8, searchKeys: ['email'], initialSort: { key: 'estimatedCost', dir: 'desc' },
+        emptyText: t('No usage this period yet. Add a person above to set an individual cap.'),
+      }));
+    });
+  }
+  reload();
+  return h('div', { class: 'stack' },
+    scopeIntro(t('Individual caps override the group and default caps for that person.')),
+    scopeToolbar(emailIn, addBtn),
+    list);
+}
+
+function policyGroupsPanel(ctx, policy) {
+  const ccy = ccyOf(policy);
+  const list = h('div');
+  let data = null;
+  let status = null;
+  const ctxForGroup = () => ({ ...(status || {}), policy: (data && data.policy) || policy });
+  const open = (existing) => openGroupModal(ctx, ctxForGroup(), {
+    existing, policy: (data && data.policy) || policy, iamGroups: (data && data.iamGroups) || [], onSaved: () => reload(),
+  });
+  const addBtn = button({ label: t('Add group cap'), icon: 'plus', variant: 'primary', onClick: () => open(null) });
+  function reload() {
+    load(list, async () => {
+      const [g, st] = await Promise.all([
+        api.get('/api/v1/governance/antigravity/groups', null, { signal: ctx.signal }),
+        status ? Promise.resolve(null) : api.get('/api/v1/governance/antigravity/status', null, { signal: ctx.signal }).catch(() => null),
+      ]);
+      if (st) status = st.data || {};
+      return g;
+    }, (res) => {
+      data = res.data || {};
+      const groups = (Array.isArray(data.groups) ? data.groups : []).filter((g) => g && (g.id || g.name));
+      mount(list, dataTable({
+        columns: [
+          { key: 'name', label: t('Group'), render: (g) => h('div', { class: 'cell-stack' }, h('span', { class: 'cell-main' }, g.name || g.id), h('span', { class: 'cell-sub' }, g.id || '')) },
+          { key: 'cap', label: t('Group cap'), render: (g) => groupRuleCell(g, ccy), value: (g) => (g.capRule ? g.capRule.costCap : null) },
+          { key: 'members', label: t('Members'), align: 'num', value: (g) => (isNum(g.memberCount) ? g.memberCount : (g.members || []).length), format: fmt.int },
+          { key: 'edit', label: '', render: (g) => button({ label: t('Edit'), size: 'sm', onClick: () => open(g) }) },
+        ],
+        rows: groups, pageSize: 8, searchKeys: ['name', 'id'],
+        emptyText: t('No group caps yet. Add a group to give a team a shared cap or a cap per member.'),
+      }));
+    });
+  }
+  reload();
+  return h('div', { class: 'stack' },
+    scopeIntro(t('A group cap is either one shared cap for the whole team or the same cap for each member. It applies to members without an individual cap.')),
+    scopeToolbar(addBtn),
+    list);
+}
+
+function policyProjectsPanel(ctx, policy) {
+  const ccy = ccyOf(policy);
+  const list = h('div');
+  const addBtn = button({ label: t('Add project hard cap'), icon: 'plus', variant: 'primary', onClick: () => openProjectCapModal(ctx, null, ccy, () => reload()) });
+  function reload() {
+    load(list, () => api.get('/api/v1/governance/antigravity/project-caps', null, { signal: ctx.signal }), (res) => {
+      const d = res.data || {};
+      const pccy = d.currency || ccy;
+      const items = (Array.isArray(d.projects) ? d.projects : []).map((x) => normalizeProjectCapItem(x, pccy)).filter((x) => x.projectId);
+      mount(list, dataTable({
+        columns: [
+          { key: 'projectId', label: t('Project'), render: (p) => h('span', { class: 'cell-mono' }, p.projectId) },
+          { key: 'amount', label: t('Hard cap'), align: 'num', render: (p) => (p.hasCap ? fmt.currency(p.amount, p.currency) : h('span', { class: 'muted' }, t('No cap'))), value: (p) => p.amount },
+          { key: 'spent', label: t('Spent this month'), align: 'num', render: (p) => fmt.currency(p.spent, p.currency), value: (p) => p.spent },
+          { key: 'state', label: t('Status'), render: (p) => projectCapStatusPill(p), value: (p) => p.state },
+          { key: 'edit', label: '', render: (p) => button({ label: p.hasCap ? t('Edit') : t('Set cap'), size: 'sm', onClick: () => openProjectCapModal(ctx, p, pccy, () => reload()) }) },
+        ],
+        rows: items, pageSize: 8, searchKeys: ['projectId'],
+        emptyText: t('No managed projects found.'),
+      }));
+    });
+  }
+  reload();
+  return h('div', { class: 'stack' },
+    scopeIntro(t('A project hard cap limits the total AI spend of one project for everyone in it.')),
+    scopeToolbar(addBtn),
+    list);
+}
+
 async function editPolicy(ctx, policy) {
   if (isCredit(policy)) { editCreditPolicy(ctx, policy); return; }
   const pricing = policy.pricing || {};
@@ -3455,6 +3594,8 @@ async function editPolicy(ctx, policy) {
     model: 'period',
     capScope: policy.capScope === 'per_project' ? 'per_project' : 'total',
     excludeIncludedQuota: Boolean(policy.excludeIncludedQuota),
+    wtuEdition: ['plus', 'standard'].includes(policy.wtuEdition) ? policy.wtuEdition : 'auto',
+    wtuAnchor: policy.wtuAnchorProject || '',
   };
   const uid = `agy-pol-${Date.now()}`;
   const shownCcy = () => state.currency || (saved ? 'USD' : ccyOf(policy));
@@ -3482,6 +3623,7 @@ async function editPolicy(ctx, policy) {
     { value: 'weekly', label: t('Weekly'), desc: t('Choose reset weekday') },
     { value: 'monthly', label: t('Monthly'), desc: t('Choose start day (e.g., 1st–month end)') },
     { value: 'custom', label: t('Custom cycle'), desc: t('Every N days from a start date') },
+    { value: 'wtu_cycle', label: t('With GE weekly quota reset'), desc: t('Same time the Gemini Enterprise weekly quota refills') },
   ];
   const periodRadios = new Map();
   let syncPeriodUI = () => {};
@@ -3582,6 +3724,29 @@ async function editPolicy(ctx, policy) {
   const scheduleControls = h('div', { class: 'period-controls' },
     weekdayField, monthDayField, cycleDaysField, cycleStartField, timeField, tzField);
 
+  /* ---- GE weekly quota alignment (period = wtu_cycle) ---- */
+  const wtuEditionSel = selectInput([
+    { value: 'auto', label: t('Automatic (the pool developers use)') },
+    { value: 'plus', label: 'Enterprise Plus' },
+    { value: 'standard', label: 'Enterprise Standard' },
+  ], state.wtuEdition, (v) => { state.wtuEdition = v; schedulePreview(); }, { 'aria-label': t('License edition') });
+  const wtuAnchorIn = textInput({
+    value: state.wtuAnchor,
+    mono: true,
+    placeholder: t('Empty = Caps API hub project'),
+    attrs: { autocomplete: 'off', spellcheck: 'false', 'aria-label': t('Project of the GE quota') },
+    onInput: (v) => { state.wtuAnchor = String(v || '').trim().toLowerCase(); schedulePreview(); },
+  });
+  const wtuControls = h('div', { class: 'stack' },
+    banner({
+      tone: 'info', iconName: 'info',
+      title: t('Caps follow the Gemini Enterprise weekly quota'),
+      text: t('Google refills the weekly Antigravity quota of a Gemini Enterprise project on its own schedule, and that schedule cannot be changed. With this option every person\u2019s cap and every group cap reset at that same moment, so a person\u2019s cap never resets on a different day than the shared quota.'),
+    }),
+    h('div', { class: 'field-row' },
+      field({ label: t('License edition'), help: t('Which weekly quota to follow when the project has both editions.'), control: wtuEditionSel }),
+      field({ label: t('Project of the GE quota'), help: t('The Gemini Enterprise project whose weekly quota sets the reset time.'), control: wtuAnchorIn })));
+
   /* ---- Advanced window disclosure (Rolling / Legacy 90-day) ---- */
   const windowChoices = [
     { value: 'calendar', label: t('Calendar (fixed reset)'), desc: t('Usage resets cleanly on schedule; over-cap users stay blocked until reset and resume automatically.') },
@@ -3657,7 +3822,16 @@ async function editPolicy(ctx, policy) {
   function renderPreview(data) {
     const draft = previewDraftPolicy();
     const rows = [];
-    rows.push(h('div', { class: 'period-preview-head' }, resetText(draft)));
+    if (draft.period === 'wtu_cycle') {
+      const live = data && String(data.source || '').startsWith('wtu_');
+      draft.nextReset = live && data.periods && data.periods[0] ? data.periods[0].end : null;
+      rows.push(h('div', { class: 'period-preview-head' }, resetText(draft)));
+      rows.push(h('div', { class: 'period-preview-note' }, live
+        ? t('Following the {edition} weekly quota of {project}.', { edition: data.edition === 'standard' ? 'Enterprise Standard' : 'Enterprise Plus', project: data.anchorProject || DASH })
+        : t('No weekly quota activity found yet, so caps reset weekly on the calendar until the quota clock is known.')));
+    } else {
+      rows.push(h('div', { class: 'period-preview-head' }, resetText(draft)));
+    }
     const list = (data && Array.isArray(data.periods)) ? data.periods : [];
     const zone = (data && data.timezone) || state.tz;
     if (data && data.rolling) {
@@ -3699,6 +3873,10 @@ async function editPolicy(ctx, policy) {
       cycleDays: String(state.cycleDays),
       cycleStart: state.cycleStart || '',
     };
+    if (state.period === 'wtu_cycle') {
+      params.wtuEdition = state.wtuEdition;
+      params.wtuAnchorProject = state.wtuAnchor;
+    }
     try {
       const res = await api.get('/api/v1/governance/antigravity/period-preview', params, { signal: previewAbort.signal });
       if (res && res.data) renderPreview(res.data);
@@ -3718,9 +3896,11 @@ async function editPolicy(ctx, policy) {
     monthDayField.hidden = !(cal && state.period === 'monthly');
     cycleDaysField.hidden = state.period !== 'custom';
     cycleStartField.hidden = !(cal && state.period === 'custom');
-    timeField.hidden = !cal;
-    tzField.hidden = !cal;
-    scheduleControls.hidden = !cal && state.period !== 'custom';
+    const wtu = state.period === 'wtu_cycle';
+    timeField.hidden = !cal || wtu;
+    tzField.hidden = !cal || wtu;
+    scheduleControls.hidden = wtu || (!cal && state.period !== 'custom');
+    wtuControls.hidden = !wtu;
   };
   syncPeriodUI();
 
@@ -3742,11 +3922,44 @@ async function editPolicy(ctx, policy) {
       tag),
     h('div', { class: 'ag-pol-sec-body' }, ...children));
 
+  /* ---- Scope tabs: default policy | per person | per group | per project ---- */
+  const scopePanels = { default: null, users: null, groups: null, projects: null };
+  const scopeHost = h('div', { class: 'stack' });
+  const basicPanel = h('div', { class: 'stack' });
+  const scopeNote = h('div', { class: 'cell-sub' });
+  const showScope = (key) => {
+    if (key === 'default') {
+      mount(scopeHost, basicPanel);
+      scopeNote.textContent = t('Default caps apply to everyone without a group or individual cap. The reset schedule set here applies to every cap.');
+    } else {
+      if (!scopePanels[key]) {
+        scopePanels[key] = key === 'users' ? policyUsersPanel(ctx, policy)
+          : key === 'groups' ? policyGroupsPanel(ctx, policy) : policyProjectsPanel(ctx, policy);
+      }
+      mount(scopeHost, scopePanels[key]);
+      scopeNote.textContent = t('Changes in this tab are saved from each row. They reset on the schedule of the default policy: {reset}', { reset: resetText(policy) });
+    }
+    save.hidden = key !== 'default';
+  };
+  const scopeTabs = segmented([
+    { value: 'default', label: t('Default policy') },
+    { value: 'users', label: t('Per person') },
+    { value: 'groups', label: t('Per group') },
+    { value: 'projects', label: t('Per project') },
+  ], 'default', (v) => showScope(v), { label: t('Cap scope') });
+
   const m = openModal({
     title: t('Edit cap policy'),
-    subtitle: t('Default: No limit (applied only when set)'),
+    subtitle: t('Set the default, per-person, per-group and per-project caps in one place.'),
     wide: true,
-    body: (el) => append(el, [
+    body: (el) => append(el, [scopeTabs, scopeNote, scopeHost]),
+    footer: (el) => append(el, [button({ label: t('Close'), onClick: () => m.close() }), save]),
+    onClose: () => {
+      clearTimeout(previewTimer);
+      if (previewAbort) previewAbort.abort();
+    },
+  });
+  append(basicPanel, [
       polSection({
         iconName: 'gauge',
         title: t('Default per-user limits'),
@@ -3778,18 +3991,14 @@ async function editPolicy(ctx, policy) {
         children: [
           periodFieldset,
           scheduleControls,
+          wtuControls,
           previewBox,
           advancedDetails,
           priceInfo,
         ],
       }),
-      err]),
-    footer: (el) => append(el, [button({ label: t('Cancel'), onClick: () => m.close() }), save]),
-    onClose: () => {
-      clearTimeout(previewTimer);
-      if (previewAbort) previewAbort.abort();
-    },
-  });
+      err]);
+  showScope('default');
   save.addEventListener('click', async () => {
     err.textContent = '';
     const tc = Number(tokenIn.value);
@@ -3816,6 +4025,15 @@ async function editPolicy(ctx, policy) {
       cycle_start: state.period === 'custom' ? cStart : (savedCycleStart || ''),
       reset_time: at, cap_model: state.model,
     };
+    if (state.period === 'wtu_cycle') {
+      if (state.wtuAnchor && !/^[a-z][a-z0-9-]{4,61}[a-z0-9]$/.test(state.wtuAnchor)) {
+        err.textContent = t('Enter a valid project ID, or leave it empty.');
+        return;
+      }
+      values.window = 'calendar';
+      values.wtu_edition = state.wtuEdition;
+      values.wtu_anchor_project = state.wtuAnchor;
+    }
     if (toggleSupported) values.exclude_included_quota = state.excludeIncludedQuota;
     setBusy(save, true, t('Saving'));
     try {
@@ -5161,6 +5379,7 @@ async function openGroupModal(ctx, s, { existing = null, prefill = null, policy 
 
   const limitFields = h('div', { class: 'stack' },
     cmpPreviewHost,
+    h('div', { class: 'cell-sub' }, t('Group caps reset on the cap policy schedule: {reset}', { reset: resetText(pol) })),
     h('div', { class: 'field-row' },
       field({ label: t('Pool mode'), control: poolSel }),
       field({ label: t('Multi-project scope'), control: scopeSel })),

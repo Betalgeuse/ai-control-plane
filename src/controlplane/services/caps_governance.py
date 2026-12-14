@@ -638,6 +638,12 @@ def _policy_view(ctx, p, ag, credit, cw, budget_n, pricing_public, mode, anchors
            "includedQuotaMode": "overage_only" if exclude_inc else "bill_all",
            "includedQuotaValues": inc_values or ["REGULAR_QUOTA"],
            "pricing": pricing_public, "enforcementBackend": p.get("enforcement_backend") or "iam_deny",
+           "wtuAnchorProject": str(p.get("wtu_anchor_project") or ag.get("wtu_anchor_project") or ""),
+           "wtuEdition": str(p.get("wtu_edition") or ag.get("wtu_edition") or "auto"),
+           "windowSource": (p.get("current_window") or {}).get("source") if isinstance(p.get("current_window"), dict)
+           else None,
+           "wtuAnchorResolved": (p.get("current_window") or {}).get("anchor_project")
+           if isinstance(p.get("current_window"), dict) else None,
            "source": SOURCE}
     return out
 
@@ -3760,6 +3766,11 @@ def policy_body(ag, workspace_tz="UTC"):
         body.update(period="weekly", window="calendar")
     else:
         body.update(period=ag.get("period") or "monthly", window=ag.get("window") or "calendar")
+        if body["period"] == "wtu_cycle":
+            # Caps reset together with the Gemini Enterprise WTU pool (Caps API v1.6+).
+            body.update(window="calendar", wtu_anchor_project=str(ag.get("wtu_anchor_project") or ""),
+                        wtu_edition=ag.get("wtu_edition") if ag.get("wtu_edition") in ("auto", "plus", "standard")
+                        else "auto")
         if body["period"] == "custom":
             # Custom periods need their length and first day. The Caps API accepts both on PUT /v1/caps/policy
             # (services/caps.py update_policy), although the CapPolicyUpdate schema of its OpenAPI document omits them.
@@ -3794,7 +3805,7 @@ def overlay_settings(ctx, effective):
     for name in ("token_cap", "request_cap", "reset_timezone", "reset_time", "reset_weekday", "reset_day",
                  "cycle_days", "cycle_start", "enforcement_mode", "enforcement_backend", "change_budget_min",
                  "change_budget_ratio", "surge_guard_min", "surge_guard_ratio", "currency", "cap_scope",
-                 "exclude_included_quota"):
+                 "exclude_included_quota", "wtu_anchor_project", "wtu_edition"):
         if p.get(name) is not None:
             ag[name] = p[name]
     if not credit:
@@ -3821,7 +3832,13 @@ def period_preview(ctx):
     """GET .../period-preview: governance.period_preview with its defaults (period, window, reset time zone, ...) taken
     from the Caps policy when the Caps API is configured, so the preview matches the windows the Caps API enforces.
     Parameters sent by the page (settings being edited) still win. Pure computation otherwise."""
-    view = types.SimpleNamespace(params=ctx.params, settings=policy_settings(ctx))
+    settings = policy_settings(ctx)
+    period = (ctx.params or {}).get("period") or ((settings.get("governance") or {}).get("antigravity") or {}).get(
+        "period")
+    if period == timeutil.WTU_CYCLE:
+        from . import caps_wtu
+        return caps_wtu.cycle_preview(ctx, settings)
+    view = types.SimpleNamespace(params=ctx.params, settings=settings)
     return governance.period_preview(view)
 
 
@@ -3840,6 +3857,7 @@ _POLICY_FIELDS = {
     "enforcement_mode": ("enforcement_mode",), "enforcement_backend": ("enforcement_backend",),
     "cap_scope": ("cap_scope",),
     "exclude_included_quota": ("exclude_included_quota",),
+    "wtu_anchor_project": ("wtu_anchor_project",), "wtu_edition": ("wtu_edition",),
     "deny_ge_app": ("default_block_services", "metered_surfaces"),
     "deny_agent_platform": ("default_block_services", "metered_surfaces"),
     "cap_model": ("period", "window", "cost_cap"),
@@ -3858,6 +3876,8 @@ def policy_update(ag, keys, workspace_tz="UTC"):
         fields.update({"period", "window", "cost_cap"})
     elif full.get("period") == "custom" and fields & {"period", "cycle_days", "cycle_start"}:
         fields.update({"period", "cycle_days", "cycle_start"})
+    elif full.get("period") == "wtu_cycle" and fields & {"period", "wtu_anchor_project", "wtu_edition"}:
+        fields.update({"period", "window", "wtu_anchor_project", "wtu_edition"})
     return {name: full[name] for name in sorted(fields) if name in full}
 
 

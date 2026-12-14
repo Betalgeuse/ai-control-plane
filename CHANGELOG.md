@@ -2,6 +2,23 @@
 
 All notable changes to AI Control Plane are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## 2.7.0 — 2026-12-14
+
+Gemini Enterprise weekly quota (WTU) visibility and full-scope policy editing. Requires Caps API v1.6.0.
+
+### Added
+
+- **GE weekly quota page** (`#/wtu`): per-project Antigravity weekly quota usage, limit, next recovery time and step-by-step recovery schedule, read from the Caps API `/v1/wtu/pools`. All active usage windows are summed, so short helper calls no longer hide real usage or show the wrong reset time.
+- **"Align to GE weekly quota" reset period** (`wtu_cycle`) in the cap policy editor, with edition and anchor-project selection and a live preview of the current and next window.
+- **Scope tabs inside the policy editor**: Default policy / Per user / Per group / Per project, so every cap level is edited in one place. Existing tabs are unchanged.
+- **Per-user quota status** BFF route (`/api/v1/governance/antigravity/quota-status`) backed by Caps API `/v1/users/{email}/quota-status`.
+
+### Changed
+
+- Groups tab also lists groups inherited from IAM bindings.
+- Group editor explains that group caps reset with the global policy period.
+- Plainer Korean wording for quota terms.
+
 ## 2.6.1 — 2026-12-08
 
 Commercial-grade console polish benchmarked against Linear, Vercel, Stripe, Datadog, Grafana, Wiz, Snowsight and Supabase. Frontend only; no installer, IAM or API changes.

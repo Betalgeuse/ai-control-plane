@@ -31,7 +31,7 @@ from .services import (agents, analyst, finops, gateway, gemini_enterprise, gove
                        model_armor, models, notebooklm, overview, pricing_sync, system, telemetry, telemetry_routing,
                        users)
 from .services import chargeback, org_model, scope
-from .services import caps_budgets, caps_chargeback, caps_control, caps_governance, caps_groups
+from .services import caps_budgets, caps_chargeback, caps_control, caps_governance, caps_groups, caps_wtu
 from .services import ge_features
 
 LOG = logging.getLogger("controlplane.app")
@@ -248,6 +248,10 @@ _route("POST", caps_governance.USAGE_EVENT_ROUTE, caps_governance.usage_event, m
        scheduler=True, general="usage_event", mask=False)
 # Caps policy (backend, services, surge guard), project caps and leftovers of the retired local engine. Viewers and
 # guests get only whether spend caps are on (viewer_view, after the cache): caps are keyed by project id.
+# Gemini Enterprise WTU pools (refill clock, forecast) and per-person quota status (Caps API v1.6+).
+_route("GET", "/api/v1/governance/antigravity/wtu", _CAPS(caps_wtu.pools), module="antigravity", cache=True, ttl=30)
+_route("GET", "/api/v1/governance/antigravity/quota-status", _CAPS(caps_wtu.quota_status), module="antigravity",
+       admin_read=True)
 _route("GET", "/api/v1/governance/antigravity/enforcement", _CAPS(caps_governance.enforcement_status),
        module="antigravity", mask={"nulls": ("budget", "etag")}, cache=True, ttl=60,
        viewer_view=caps_governance.enforcement_viewer_view)
