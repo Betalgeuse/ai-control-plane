@@ -335,8 +335,11 @@ def authenticate(headers, peer, settings, verifier, environ=None, sessions=None,
 # guest_ai: AI calls (analyst, spike analysis) of all guests together, on top of each guest's own "ai" bucket.
 # usage_event: the Pub/Sub push of Antigravity inference log entries (one call per request of every user), used instead
 # of "general" on that route only.
-RATE_LIMITS = {"general": 240, "ai": 20, "governance": 10, "refresh": 6, "login": 120, "guest_ai": 30,
-               "usage_event": 6000}
+# general: per signed-in session (a session cookie; per identity where there is none). One dashboard page load is 12-15
+# API calls, so 240/minute per account tripped 429s for an operations account open in several tabs or browsers at once
+# (QA WS4-10). general_account is the ceiling of all sessions of one account together; login stays per client.
+RATE_LIMITS = {"general": 600, "general_account": 1800, "ai": 20, "governance": 10, "refresh": 6, "login": 120,
+               "guest_ai": 30, "usage_event": 6000}
 
 
 class RateLimiter:
@@ -373,6 +376,17 @@ class RateLimiter:
         if not allowed:
             raise ApiError("rate_limited", "Too many requests. Please retry shortly.",
                            headers=[("Retry-After", str(retry))])
+
+    def check_general(self, identity_key, session_token=None, bucket="general"):
+        """The general limit of one request: per session when the request carries a session token (each browser
+        session of a shared account gets its own bucket, all of them together the general_account ceiling), else
+        per identity as before. Raises ApiError(rate_limited)."""
+        if session_token and bucket == "general" and "general_account" in self.limits:
+            sid = hashlib.sha256(str(session_token).encode("utf-8", "replace")).hexdigest()[:24]
+            self.check("%s|s:%s" % (identity_key, sid), "general")
+            self.check(identity_key, "general_account")
+            return
+        self.check(identity_key, bucket)
 
 
 # ---------------------------------------------------------------------------

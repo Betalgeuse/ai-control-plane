@@ -68,7 +68,7 @@ function renderPage(body, d, ctx) {
     mount(tableHost, dataTable({
       columns: [
         { key: 'name', label: t('Agent'), render: (a) => h('div', { class: 'cell-stack' }, h('span', { class: 'cell-main truncate', title: a.name }, a.name || a.id), h('span', { class: 'cell-sub truncate', title: a.description || '' }, a.description || a.id)) },
-        { key: 'platform', label: t('Platform'), render: (a) => h('div', { class: 'cell-stack' }, h('span', null, t(PLATFORM_LABELS[a.platform] || a.platform)), h('span', { class: 'cell-sub' }, a.type || '')) },
+        { key: 'platform', label: t('Platform'), render: (a) => h('div', { class: 'cell-stack' }, h('span', null, t(PLATFORM_LABELS[a.platform] || a.platform)), h('span', { class: 'cell-sub' }, a.type ? t(a.type) : '')) },
         { key: 'project', label: t('Project'), render: (a) => h('span', { class: 'cell-mono' }, a.project || DASH) },
         { key: 'region', label: t('Region'), render: (a) => h('span', { class: 'cell-mono' }, a.region || DASH) },
         { key: 'owner', label: t('Owner'), render: (a) => h('span', { class: 'truncate', title: a.owner || '' }, a.owner || DASH) },
@@ -127,7 +127,7 @@ function openAgent(a, th, ctx) {
     content: (body) => {
       // append() skips the entries that do not apply; the native body.append(null) writes the text "null".
       append(body, [
-        h('div', { class: 'row wrap' }, statusBadge(a.status), a.project ? badge(a.project, 'neutral') : null, a.type ? badge(a.type, 'neutral') : null, a.region ? badge(a.region, 'neutral') : null),
+        h('div', { class: 'row wrap' }, statusBadge(a.status), a.project ? badge(a.project, 'neutral') : null, a.type ? badge(t(a.type), 'neutral') : null, a.region ? badge(a.region, 'neutral') : null),
         a.description ? h('p', { class: 'muted' }, a.description) : null,
         card({
           title: t('Lifecycle'),

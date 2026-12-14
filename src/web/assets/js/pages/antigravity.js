@@ -67,6 +67,12 @@ const PRICE_SOURCE_TONES = {
 const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
 const SUSPENDED = 'CAPPED_BY_TOOL';
 let activeTab = 'usage';
+let nextStatusFresh = false;
+
+function rerenderFresh(ctx) {
+  nextStatusFresh = true;
+  ctx.rerender();
+}
 
 export default async function render(ctx) {
   const qTab = ctx.query && typeof ctx.query.get === 'function' ? ctx.query.get('tab') : null;
@@ -116,7 +122,9 @@ export default async function render(ctx) {
   mount(body, pageSkeleton(4, 2));
 
   try {
-    const res = await api.get('/api/v1/governance/antigravity/status', null, { signal: ctx.signal });
+    const freshParams = nextStatusFresh ? { refresh: '1', fresh: '1' } : null;
+    nextStatusFresh = false;
+    const res = await api.get('/api/v1/governance/antigravity/status', freshParams, { signal: ctx.signal });
     status = res.data;
     if (ctx.signal.aborted) return null;
     mount(body);
@@ -350,9 +358,29 @@ function capsText(policy) {
 
 function windowText(policy) {
   if (!policy.windowStart) return DASH;
-  const tz = policy.resetTimezone || null;
-  const range = `${fmt.dateTime(policy.windowStart, false, tz)} \u2013 ${fmt.dateTime(policy.windowEnd, false, tz)}`;
-  return tz && tz !== getTimezone() ? `${range} (${tz})` : range;
+  // Unify timestamp display to the workspace time zone across Antigravity, Users, and dialogs (QA WS1-14).
+  return `${fmt.dateTime(policy.windowStart)} \u2013 ${fmt.dateTime(policy.windowEnd)}`;
+}
+
+const BLOCK_SERVICE_LABELS = {
+  antigravity: 'Antigravity',
+  gemini_platform: 'Gemini Platform',
+  gemini_enterprise: 'Gemini Enterprise',
+};
+
+/** Human-readable label for the services affected by a suspend/restore action (QA WS1-12). */
+function blockedAccessLabel(policy) {
+  const list = Array.isArray(policy && policy.defaultBlockServices)
+    ? policy.defaultBlockServices.filter(Boolean)
+    : [];
+  if (list.length > 1) {
+    const names = list.map((s) => BLOCK_SERVICE_LABELS[s] || s).join(', ');
+    return t('AI service access ({services})', { services: names });
+  }
+  if (list.length === 1 && list[0] !== 'antigravity') {
+    return t('AI service access ({services})', { services: BLOCK_SERVICE_LABELS[list[0]] || list[0] });
+  }
+  return t('Antigravity access');
 }
 
 function money(v, ccy) {
@@ -424,7 +452,11 @@ function apiMethodLabel(method) {
   const raw = String(method || '').trim();
   if (!raw) return DASH;
   const last = raw.split(/[./]/).filter(Boolean).pop() || raw;
-  return last.replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/[_-]+/g, ' ');
+  return last
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/[_-]+/g, ' ')
+    .replace(/\bIam\b/g, 'IAM');
 }
 
 function capUsageCell(ratio) {
@@ -677,8 +709,17 @@ function compactControlBar(ctx, s) {
     h('div', { class: ['ag-mode-switch', mode === 'auto' ? 'is-auto' : 'is-manual'] }, control));
 }
 
+/** "Restoring access (up to ~5 min)" with the expected time from Caps restore_propagation as its tooltip. */
+function restoringBadge(rp, tz) {
+  const when = rp && (rp.expectedEffectiveBy || rp.maxEffectiveBy);
+  return badge(t('Restoring access (up to ~5 min)'), 'info', {
+    size: 'sm', dot: true,
+    title: when ? t('Access is expected back by {time}', { time: fmt.dateTimeDay(when, tz) }) : t('IAM is removing the deny entry; access returns within about 5 minutes.'),
+  });
+}
+
 function userStatusCell(u, ctx, s) {
-  const tz = s && s.policy ? s.policy.resetTimezone : null;
+  const tz = getTimezone();
   const b = statusBadge(u.state, { size: 'sm' });
   if (u.reason) b.title = reasonLabel(u.reason);
   else if (u.restoreAt) b.title = t('Restored at {time}', { time: fmt.dateTimeDay(u.restoreAt, tz) });
@@ -687,8 +728,11 @@ function userStatusCell(u, ctx, s) {
   const groupBlock = u.blockSource && String(u.blockSource).startsWith('group:')
     ? badge(t('Group block'), 'danger', { size: 'sm', title: u.blockSource })
     : null;
+  // The block was lifted but IAM is still removing the deny entry (Caps "restoring"): say access returns within
+  // minutes instead of showing a plain "allowed" while the person still gets 403 (QA WS3-13 / WS1-13).
+  const restoring = u.enforcementStatus === 'restoring' ? restoringBadge(u.restorePropagation, tz) : null;
   return h('div', { class: 'status-cell' },
-    h('div', { class: 'status-cell-row' }, b, planned, groupBlock),
+    h('div', { class: 'status-cell-row' }, b, planned, groupBlock, restoring),
     u.exception ? ruleTag(u.exception, {
       email: u.email,
       onRevoke: canRevoke ? () => removeException(ctx, s, { ...u.exception, email: u.email }) : null,
@@ -921,7 +965,7 @@ function renderStatus(ctx, body, s, hooks) {
       tip: t('Claude usage and Gemini usage beyond each person\'s weekly free share, priced per token. Google bills the project and applies the credit as a shared pool, so the invoice can be lower than this sum.'),
     })
     : kpi({
-      label: t('Estimated cost'),
+      label: t('Antigravity estimated cost'),
       value: isNum(totals.estimatedCost) ? fmt.currency(totals.estimatedCost, ccy) : DASH,
       meta: hasIncSplit
         ? h('div', { class: 'cell-stack', style: 'width:100%' }, h('span', null, costMetaText), quotaMiniBar(totQb, ccy, { kpi: true }))
@@ -965,7 +1009,7 @@ function renderStatus(ctx, body, s, hooks) {
     kpi({
       label: t('Suspended now'),
       value: fmt.int(suspendedCount),
-      meta: h('span', null, policy.nextReset ? t('Restored at {time}', { time: fmt.dateTimeDay(policy.nextReset, policy.resetTimezone) }) : t('Restored when usage falls below the cap')),
+      meta: h('span', null, policy.nextReset ? t('Restored at {time}', { time: fmt.dateTimeDay(policy.nextReset) }) : t('Restored when usage falls below the cap')),
       onClick: () => goTab('review'),
     })));
 
@@ -1230,7 +1274,7 @@ function renderStatus(ctx, body, s, hooks) {
 
   const currentSubtitle = () => (credit
     ? t('This week {range} \u00b7 paid this month from the 1st', { range: capPeriodText(policy) || windowText(policy) })
-    : t('Cap period {range} \u00b7 usage as of {time}', { range: capPeriodText(policy) || DASH, time: fmt.dateTime(policy.windowEnd, false, policy.resetTimezone) }));
+    : t('Cap period {range} \u00b7 usage as of {time}', { range: capPeriodText(policy) || DASH, time: fmt.dateTime(policy.windowEnd) }));
 
   let periodSel = null;
   const peopleDateBar = createDateRangeControls({
@@ -1301,7 +1345,7 @@ function renderStatus(ctx, body, s, hooks) {
       key: 'lastActive', label: t('Last active'), align: 'num',
       render: (u) => (u.lastActive
         ? h('div', { class: 'cell-stack' },
-          h('span', null, fmt.dateTime(u.lastActive, false, policy.resetTimezone)),
+          h('span', null, fmt.dateTime(u.lastActive)),
           h('span', { class: 'cell-sub' }, fmt.relative(u.lastActive)))
         : h('span', { class: 'text-muted' }, DASH)),
       value: (u) => u.lastActive || '',
@@ -2661,7 +2705,7 @@ function jobStarted(ctx, r, hooks) {
 
 function queueCard(ctx, s) {
   const policy = s.policy || {};
-  const tz = policy.resetTimezone;
+  const tz = getTimezone();
   const rt = (s.enforcement && s.enforcement.realtime) || {};
   const manual = (policy.enforcementMode || 'manual') === 'manual';
   const ccy = ccyOf(policy);
@@ -2723,10 +2767,12 @@ function queueCard(ctx, s) {
 }
 
 async function decide(ctx, rows, decision, backend, policy = {}) {
-  const tz = policy.resetTimezone;
+  const tz = getTimezone();
+  const ccy = ccyOf(policy);
   const emails = rows.map((r) => r.email);
   const many = rows.length > 1;
   const suspend = decision === 'suspend';
+  const accessLabel = blockedAccessLabel(policy);
   const allowEnd = allowEndOf(policy);
   const until = allowEnd ? fmt.dateTimeDay(allowEnd, tz) : null;
   const reset = policy.nextReset ? fmt.dateTimeDay(policy.nextReset, tz) : null;
@@ -2735,19 +2781,32 @@ async function decide(ctx, rows, decision, backend, policy = {}) {
   else if (until) title = many ? t('Allow {n} users until {time}', { n: rows.length, time: until }) : t('Allow {email} until {time}', { email: emails[0], time: until });
   else title = many ? t('Allow {n} users for this period', { n: rows.length }) : t('Allow {email} for this period', { email: emails[0] });
   let message = until
-    ? t('Antigravity access stays on until {time} ({relative}), even above the cap, and a suspended user is restored now. The allow rule then ends by itself and the default cap applies again. To end it earlier, select Revoke next to the user.', { time: until, relative: fmt.relative(allowEnd) })
-    : t('The user keeps Antigravity access until the settlement period ends, even above the cap. A suspended user is restored now.');
+    ? t('{access} stays on until {time} ({relative}), even above the cap, and a suspended user is restored now. The allow rule then ends by itself and the default cap applies again. To end it earlier, select Revoke next to the user.', { access: accessLabel, time: until, relative: fmt.relative(allowEnd) })
+    : t('The user keeps {access} until the settlement period ends, even above the cap. A suspended user is restored now.', { access: accessLabel });
   if (suspend) {
     if (reset) {
-      message = t('Antigravity access is removed now (deny policy) and restored automatically at {time}.', { time: reset });
+      message = t('{access} is removed now (deny policy) and restored automatically at {time}.', { access: accessLabel, time: reset });
     } else {
-      message = t('Antigravity access is removed now (deny policy) and restored automatically when the settlement period resets.');
+      message = t('{access} is removed now (deny policy) and restored automatically when the settlement period resets.', { access: accessLabel });
     }
   }
+  // QA WS1-11: warn explicitly when 'Allow' / 'Restore now' replaces an existing individual cap rule.
+  const cappedRows = !suspend ? rows.filter((r) => r && r.exception && r.exception.type === 'limit') : [];
+  const detailParts = [];
+  if (cappedRows.length) {
+    const capWarn = cappedRows.length === 1
+      ? t('Existing individual cap ({cap}) will be replaced with "Allow until end of period". After the period ends, the default cap applies unless you re-add the individual cap.', { cap: ruleDetail(cappedRows[0].exception, ccy) })
+      : t('Existing individual caps for {n} users will be replaced with "Allow until end of period": {list}', {
+        n: cappedRows.length,
+        list: cappedRows.map((r) => `${r.email} (${ruleDetail(r.exception, ccy)})`).join(', '),
+      });
+    detailParts.push(banner({ tone: 'warning', title: t('Individual cap will be replaced'), text: capWarn }));
+  }
+  if (many) detailParts.push(h('p', { class: 'cell-sub' }, emails.join(', ')));
   const ok = await confirmDialog({
     title,
     message,
-    details: many ? h('p', { class: 'cell-sub' }, emails.join(', ')) : null,
+    details: detailParts.length ? h('div', { class: 'stack-sm' }, detailParts) : null,
     confirmLabel: suspend ? t('Suspend') : t('Allow'),
     tone: suspend ? 'danger' : 'primary',
   });
@@ -2772,11 +2831,11 @@ async function decide(ctx, rows, decision, backend, policy = {}) {
     if (queued.length) {
       [30000, 90000, 150000].forEach((ms) => {
         setTimeout(() => {
-          if (window.location.hash.startsWith('#/antigravity') && !document.querySelector('dialog[open]')) ctx.rerender();
+          if (window.location.hash.startsWith('#/antigravity') && !document.querySelector('dialog[open]')) rerenderFresh(ctx);
         }, ms);
       });
     }
-    ctx.rerender();
+    rerenderFresh(ctx);
   } catch (err) {
     toast({ title: t('Action refused'), text: errorText(err), tone: 'danger', timeout: 9000 });
   }
@@ -2786,7 +2845,7 @@ async function decide(ctx, rows, decision, backend, policy = {}) {
 
 function suspendedCard(ctx, s) {
   const policy = s.policy || {};
-  const tz = policy.resetTimezone;
+  const tz = getTimezone();
   const ccy = ccyOf(policy);
   const rows = Array.isArray(s.users) ? s.users.filter((u) => u.state === SUSPENDED) : null;
   let content;
@@ -2821,7 +2880,7 @@ function suspendedCard(ctx, s) {
 
 function exceptionsCard(ctx, s) {
   const policy = s.policy || {};
-  const tz = policy.resetTimezone;
+  const tz = getTimezone();
   const ccy = ccyOf(policy);
   const rows = s.exceptions || [];
   const add = button({ label: t('Add rule'), icon: 'plus', size: 'sm', onClick: () => { if (requireAdmin(t('Add rule'), 'resourcemanager.projects.setIamPolicy')) editException(ctx, s, null); } });
@@ -2856,7 +2915,15 @@ function exceptionsCard(ctx, s) {
           added(r) ? h('span', { class: 'cell-sub' }, added(r)) : null),
         csv: (r) => [r.note || '', added(r)].filter(Boolean).join(' \u00b7 '),
       },
-      { key: 'state', label: t('Access state'), render: (r) => statusBadge(r.state, { size: 'sm' }) },
+      {
+        key: 'state', label: t('Access state'),
+        render: (r) => (r.enforcementError && r.enforcementError.code === 'principal_not_found'
+          ? h('div', { class: 'cell-stack' },
+            badge(t('Not enforced: account not found'), 'danger', { size: 'sm', dot: true, title: t('IAM could not resolve this account, so the Enforcer wrote no deny entry. Check the spelling or remove the rule.') }),
+            r.enforcementError.at ? h('span', { class: 'cell-sub' }, t('Reported {time}', { time: fmt.dateTime(r.enforcementError.at) })) : null)
+          : statusBadge(r.state, { size: 'sm' })),
+        value: (r) => (r.enforcementError ? 'principal_not_found' : r.state || ''),
+      },
       {
         key: 'actions', label: '', actions: true,
         render: (r) => h('div', { class: 'row nowrap' },
@@ -2952,7 +3019,7 @@ async function editException(ctx, s, existing) {
     label: t('Duration'),
     control: selectInput([
       { value: 'permanent', label: t('No expiry') },
-      { value: 'period', label: periodEnd ? t('Until the cap period ends ({time})', { time: fmt.dateTimeDay(periodEnd, policy.resetTimezone) }) : t('This settlement period only') },
+      { value: 'period', label: periodEnd ? t('Until the cap period ends ({time})', { time: fmt.dateTimeDay(periodEnd) }) : t('This settlement period only') },
     ], state.scope, (v) => { state.scope = v; }),
   });
   const hint = h('p', { class: 'muted' });
@@ -3000,33 +3067,51 @@ async function editException(ctx, s, existing) {
       if (pCapsRes.error) { err.textContent = pCapsRes.error; return; }
       if (Object.values(caps).every((v) => v === null) && !pCapsRes.value) { err.textContent = t('Set at least one individual cap.'); return; }
       Object.assign(payload, caps);
-      if (state.capScope) payload.capScope = state.capScope;
-      if (pCapsRes.value) payload.projectCaps = pCapsRes.value;
+      // Sent even when empty: the server keeps fields a request does not mention (merge), so clearing needs null.
+      payload.capScope = state.capScope || null;
+      payload.projectCaps = pCapsRes.value || null;
     }
     if (state.type === 'block') {
-      const projList = parseProjectList(blockProjectsIn.value);
-      if (projList.length) payload.projects = projList;
+      payload.projects = parseProjectList(blockProjectsIn.value);
       const ok = await confirmDialog({ title: t('Always block {email}', { email }), message: t(RULE_HINTS.block), confirmLabel: t('Block'), tone: 'danger' });
       if (!ok) return;
     }
     setBusy(save, true, t('Saving'));
     try {
-      const res = await api.post('/api/v1/governance/antigravity/exceptions', payload);
+      let res;
+      try {
+        res = await api.post('/api/v1/governance/antigravity/exceptions', payload);
+      } catch (e1) {
+        // QA WS4-06: the workspace has never seen this account (no usage, license, IAM access or org membership).
+        // IAM cannot deny an account that does not exist, so ask before saving the rule anyway.
+        if (!(e1 && e1.code === 'unknown_principal')) throw e1;
+        const sure = await confirmDialog({
+          title: t('Account not found'),
+          message: errorText(e1),
+          confirmLabel: t('Save anyway'),
+          tone: 'danger',
+        });
+        if (!sure) { setBusy(save, false); return; }
+        res = await api.post('/api/v1/governance/antigravity/exceptions', { ...payload, confirmUnknown: true });
+      }
       const ch = res.data.change;
       const run = res.data.run;
       const runNote = reconciliationNote(res.data && res.data.reconciliation, run);
-      const text = ch
-        ? `${email}: ${t(IAM_STATE_LABELS[ch.previousState] || ch.previousState)} \u2192 ${t(IAM_STATE_LABELS[ch.newState] || ch.newState)}`
-        : runNote;
+      const enfErr = res.data && res.data.enforcementError;
+      const text = enfErr && enfErr.code === 'principal_not_found'
+        ? t('IAM could not resolve this account, so the Enforcer wrote no deny entry. Check the spelling or remove the rule.')
+        : (ch
+          ? `${email}: ${t(IAM_STATE_LABELS[ch.previousState] || ch.previousState)} \u2192 ${t(IAM_STATE_LABELS[ch.newState] || ch.newState)}`
+          : runNote);
       toast({
         title: t('Exception rule saved'),
         text,
-        tone: run && run.error ? 'warning' : 'success',
+        tone: (run && run.error) || enfErr ? 'warning' : 'success',
         timeout: text ? 9000 : 4800,
       });
       scheduleJobRefresh(ctx, run);
       m.close();
-      ctx.rerender();
+      rerenderFresh(ctx);
     } catch (e) {
       setBusy(save, false);
       err.textContent = errorText(e);
@@ -3038,7 +3123,7 @@ async function editException(ctx, s, existing) {
 async function removeException(ctx, s, r) {
   const user = (s.users || []).find((u) => u.email === r.email) || null;
   const removed = await removeExceptionRule({ email: r.email, rule: r, user, period: s.policy || {} });
-  if (removed) ctx.rerender();
+  if (removed) rerenderFresh(ctx);
 }
 
 /* ------------------------------------------------------------------ prerequisites and policy */
@@ -3459,7 +3544,7 @@ function policyUsersPanel(ctx, policy) {
   const ccy = ccyOf(policy);
   const list = h('div');
   let status = null;
-  const subCtx = { ...ctx, rerender: () => { ctx.rerender(); reload(); } };
+  const subCtx = { ...ctx, rerender: () => { rerenderFresh(ctx); reload(true); } };
   const emailIn = textInput({ type: 'email', placeholder: 'name@example.com', attrs: { 'aria-label': t('Email') } });
   const openFor = (email) => {
     const users = (status && status.users) || [];
@@ -3475,14 +3560,20 @@ function policyUsersPanel(ctx, policy) {
       openFor(email);
     },
   });
-  function reload() {
-    load(list, () => api.get('/api/v1/governance/antigravity/status', null, { signal: ctx.signal }), (res) => {
+  function reload(fresh = false) {
+    load(list, () => api.get('/api/v1/governance/antigravity/status', fresh ? { refresh: '1', fresh: '1' } : null, { signal: ctx.signal }), (res) => {
       status = res.data || {};
       const users = (status.users || []).filter((u) => u && u.email);
       const capText = (u) => {
         const r = u.exception;
         if (!r) return t('Default policy');
-        if (r.type === 'limit' && isNum(r.costCap)) return r.costCap ? fmt.currency(r.costCap, ccy) : t('No limit');
+        if (r.type === 'limit') {
+          const base = isNum(r.costCap) ? (r.costCap ? fmt.currency(r.costCap, ccy) : t('No limit')) : null;
+          const pcCount = r.projectCaps && typeof r.projectCaps === 'object' ? Object.keys(r.projectCaps).length : 0;
+          if (base && pcCount) return `${base} \u00b7 ${t('{n} project caps', { n: pcCount })}`;
+          if (pcCount) return t('{n} project caps', { n: pcCount });
+          if (base) return base;
+        }
         return capRuleText(r);
       };
       mount(list, dataTable({
@@ -3833,7 +3924,9 @@ async function editPolicy(ctx, policy) {
       rows.push(h('div', { class: 'period-preview-head' }, resetText(draft)));
     }
     const list = (data && Array.isArray(data.periods)) ? data.periods : [];
-    const zone = (data && data.timezone) || state.tz;
+    // WTU cycle boundaries are absolute instants from the pool clock: render them in the zone being edited (the
+    // header's zone), never the UTC an older BFF reported (QA WS4-02).
+    const zone = draft.period === 'wtu_cycle' ? (state.tz || (data && data.timezone)) : ((data && data.timezone) || state.tz);
     if (data && data.rolling) {
       if (list[0] && list[0].start) {
         rows.push(h('div', { class: 'period-preview-row' },
@@ -4138,6 +4231,20 @@ async function editPersonCap(ctx, s, user) {
   const isLimit = rule && rule.type === 'limit';
   const ownCost = isLimit && isNum(rule.costCap) ? rule.costCap : null;
   const picker = amountPicker({ value: ownCost || 0, currency: ccy, pricing: policy.pricing, allowDefault: true, isDefault: ownCost === null, defaultLabel: defaultCostLabel(policy, ccy) });
+  // QA WS1-16: expose multi-project scope and per-project cap overrides directly in the Per-user cap modal.
+  let capScopeVal = isLimit && (rule.capScope === 'total' || rule.capScope === 'per_project') ? rule.capScope : '';
+  const capScopeSel = selectInput([
+    { value: '', label: t('Inherit default policy ({scope})', { scope: capScopeLabel(policy.capScope) }) },
+    { value: 'total', label: t('Total across all managed projects') },
+    { value: 'per_project', label: t('Per project separately') },
+  ], capScopeVal, (v) => { capScopeVal = v; }, { 'aria-label': t('Multi-project scope') });
+  const initProjectCaps = isLimit && rule.projectCaps && typeof rule.projectCaps === 'object' ? rule.projectCaps : {};
+  const projCapsEd = projectCapsEditor(initProjectCaps, ccy);
+  const projCapsDetails = h('details', { class: 'ag-details', open: Object.keys(initProjectCaps).length > 0 || Boolean(capScopeVal) },
+    h('summary', null, t('Per-project caps & scope (optional)')),
+    h('div', { class: 'stack' },
+      field({ label: t('Multi-project scope'), control: capScopeSel }),
+      field({ label: t('Per-project cap overrides'), help: t('Limit this person\'s spend or tokens within specific projects.'), control: projCapsEd })));
   const err = h('div', { class: 'field-error' });
   const save = button({ label: t('Save'), variant: 'primary' });
   const range = capPeriodText(policy);
@@ -4153,28 +4260,36 @@ async function editPersonCap(ctx, s, user) {
     body: (el) => append(el, [
       rule && !isLimit ? banner({ tone: 'info', text: t('This person has an exception rule ({rule}). Saving an individual cost cap replaces it.', { rule: capRuleText(rule) }) }) : null,
       field({ label: t('Cost cap for this person'), help: usage, control: picker }),
+      projCapsDetails,
       autoRunNote(policy), err]),
     footer: (el) => append(el, [button({ label: t('Cancel'), onClick: () => m.close() }), save]),
   });
   save.addEventListener('click', async () => {
     err.textContent = '';
     if (!picker.valid()) { err.textContent = t('The cost cap must be a number of zero or more.'); return; }
+    const pCapsRes = projCapsEd.read();
+    if (pCapsRes.error) { err.textContent = pCapsRes.error; return; }
     const amount = picker.read();
     setBusy(save, true, t('Saving'));
     try {
       const keepOther = isLimit && (isNum(rule.tokenCap) || isNum(rule.requestCap));
       let res = null;
-      if (amount === null && !keepOther) {
+      if (amount === null && !keepOther && !pCapsRes.value) {
         if (isLimit) res = await api.post('/api/v1/governance/antigravity/exceptions/delete', { email: user.email });
       } else {
         res = await api.post('/api/v1/governance/antigravity/exceptions', {
           email: user.email, type: 'limit', scope: isLimit && rule.scope === 'period' ? 'period' : 'permanent',
           tokenCap: isLimit ? rule.tokenCap : null, requestCap: isLimit ? rule.requestCap : null, costCap: amount,
+          capScope: capScopeVal || null, projectCaps: pCapsRes.value || null,
           note: isLimit && rule.note ? rule.note : t('Individual cost cap'),
         });
       }
       const run = res && res.data && res.data.run;
-      const baseText = amount === null ? t('{email} uses the default cap.', { email: user.email }) : t('{email}: {v}', { email: user.email, v: amount ? fmt.currency(amount, ccy) : t('no cost cap') });
+      const baseText = amount === null && !pCapsRes.value
+        ? t('{email} uses the default cap.', { email: user.email })
+        : (amount === null
+          ? t('{email}: {n} project caps', { email: user.email, n: Object.keys(pCapsRes.value || {}).length })
+          : t('{email}: {v}', { email: user.email, v: amount ? fmt.currency(amount, ccy) : t('no cost cap') }));
       const runNote = enforcementRunNote(run);
       toast({
         title: t('Cost cap saved'),
@@ -4184,7 +4299,7 @@ async function editPersonCap(ctx, s, user) {
       });
       scheduleJobRefresh(ctx, run);
       m.close();
-      ctx.rerender();
+      rerenderFresh(ctx);
     } catch (e) {
       setBusy(save, false);
       err.textContent = errorText(e);
@@ -5403,6 +5518,13 @@ async function openGroupModal(ctx, s, { existing = null, prefill = null, policy 
     control: blockProjectsIn,
   });
   const ruleNoteOnly = field({ label: t('Note'), control: textInput({ value: (initRule && initRule.note) || '', placeholder: t('Reason (optional)'), attrs: { maxlength: 200 } }) });
+  // The stored service scope of the rule (set through the Caps API). The dialog has no editor for it, so it is shown
+  // and kept as is on save (the BFF merges fields the dialog does not send; QA WS4-01).
+  const initServices = (initRule && Array.isArray(initRule.services)) ? initRule.services.filter(Boolean) : [];
+  const servicesNote = h('div', { class: 'cell-sub', 'data-testid': 'group-rule-services' },
+    initServices.length
+      ? t('Service scope: {services} (kept on save)', { services: initServices.map((sv) => (PROJECT_CAP_SERVICE_META[sv] && PROJECT_CAP_SERVICE_META[sv].label) || sv).join(', ') })
+      : '');
   const ruleModeSel = selectInput([
     { value: 'none', label: t('No cap rule (grouping only — inherits default)') },
     { value: 'limit', label: t('Custom cap (raise or lower vs. default policy)') },
@@ -5414,6 +5536,7 @@ async function openGroupModal(ctx, s, { existing = null, prefill = null, policy 
     limitFields.hidden = state.ruleMode !== 'limit';
     ruleNoteOnly.hidden = !(state.ruleMode === 'allow' || state.ruleMode === 'block');
     blockProjectsField.hidden = state.ruleMode !== 'block';
+    servicesNote.hidden = state.ruleMode === 'none' || !initServices.length;
     if (state.ruleMode === 'limit') syncComparison();
   };
 
@@ -5450,6 +5573,7 @@ async function openGroupModal(ctx, s, { existing = null, prefill = null, policy 
       h('legend', { class: 'field-label' }, t('Group cap policy')),
       h('div', { class: 'stack' },
         field({ label: t('Policy action'), control: ruleModeSel }),
+        servicesNote,
         limitFields,
         blockProjectsField,
         ruleNoteOnly)),
@@ -5473,6 +5597,7 @@ async function openGroupModal(ctx, s, { existing = null, prefill = null, policy 
       h('legend', { class: 'field-label' }, t('Group cap policy')),
       h('div', { class: 'stack' },
         field({ label: t('Policy action'), control: ruleModeSel }),
+        servicesNote,
         limitFields,
         blockProjectsField,
         ruleNoteOnly)),
@@ -5539,8 +5664,8 @@ async function openGroupModal(ctx, s, { existing = null, prefill = null, policy 
       const altNote = ruleNoteOnly.querySelector('input');
       capRule = { type: state.ruleMode, note: altNote ? altNote.value.trim() : '' };
       if (state.ruleMode === 'block') {
-        const projList = parseProjectList(blockProjectsIn.value);
-        if (projList.length) capRule.projects = projList;
+        // Always sent (an empty list clears the project scope); absent fields are kept as stored by the server.
+        capRule.projects = parseProjectList(blockProjectsIn.value);
       }
     }
 
@@ -5675,7 +5800,7 @@ async function openBulkCapModal(ctx, s, emails, onDone) {
           label: t('Duration'),
           control: selectInput([
             { value: 'permanent', label: t('No expiry') },
-            { value: 'period', label: periodEnd ? t('Until the cap period ends ({time})', { time: fmt.dateTimeDay(periodEnd, policy.resetTimezone) }) : t('This settlement period only') },
+            { value: 'period', label: periodEnd ? t('Until the cap period ends ({time})', { time: fmt.dateTimeDay(periodEnd) }) : t('This settlement period only') },
           ], scope, (v) => { scope = v; }),
         })),
       h('div', { class: 'field-row' },

@@ -11,11 +11,11 @@ import urllib.parse
 
 from . import __version__, caps_client, config, timeutil
 from .ai import AiEngine
-from .auth import GoogleSignIn, PASSWORD_CHANGE_REQUIRED_MESSAGE, SignInBridge, safe_next
+from .auth import GoogleSignIn, PASSWORD_CHANGE_REQUIRED_MESSAGE, SESSION_COOKIE, SignInBridge, safe_next
 from .cache import TTLCache
 from .gcp import Gcp, GcpError
 from .httpkit import MAX_DRAIN_BYTES, ApiError, BaseHandler, Router, Server, StaticSite, csrf_valid, envelope, \
-    now_iso, parse_json_object, parse_query
+    now_iso, parse_json_object, parse_query, read_cookie
 from .schema import SchemaRegistry
 from .security import GUEST_MODE, GUEST_READ_ONLY_MESSAGE, Identity, IapVerifier, RateLimiter, authenticate, \
     guest_scrub, is_loopback_host, mask_for_viewer, resolve_auth_mode, scheduler_identity
@@ -428,7 +428,13 @@ class ControlPlaneHandler(BaseHandler):
             identity = authenticate(self.headers, self.client_ip(), settings, app.verifier, app.environ,
                                     sessions=app.auth, settings_mgr=app.settings)
         guest = identity.auth_mode == GUEST_MODE
-        app.limiter.check(identity.rate_key, (opts.get("general") if bearer else None) or "general")
+        # Signed-in sessions (verified cp_session cookie) get their own general bucket (QA WS4-10).
+        session_token = None
+        if identity.auth_mode == "google" and not bearer and not opts.get("public"):
+            session_token = (read_cookie(self.headers, "__Host-" + SESSION_COOKIE)
+                             or read_cookie(self.headers, SESSION_COOKIE))
+        app.limiter.check_general(identity.rate_key, session_token,
+                                  (opts.get("general") if bearer else None) or "general")
         if (not opts.get("public") and not bearer and app.auth is not None
                 and (method, path) not in PASSWORD_CHANGE_ALLOWED_API
                 and app.auth.must_change_password(identity.email)):

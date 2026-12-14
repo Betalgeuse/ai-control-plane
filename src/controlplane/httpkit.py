@@ -40,6 +40,8 @@ ERROR_STATUS = {
     "csrf_failed": 403,
     "not_found": 404,
     "conflict": 409,
+    # A block of an account the workspace has never seen (QA WS4-06): the page asks to confirm and resends.
+    "unknown_principal": 409,
     "module_disabled": 409,
     "not_configured": 409,
     "gone": 410,

@@ -684,7 +684,7 @@ def detail(ctx):
         priced_models = [r["cost"] for r in models_all if r.get("cost") is not None]
         total_ccy = caps_ccy
         model_totals = {
-            "models": len(models_all),
+            "models": len({r["model"] for r in models_all if r.get("model")}),
             "cost": round(sum(priced_models), 6) if priced_models else None,
             "costPartial": any(bool(r.get("costPartial")) for r in models_all),
             "currency": total_ccy if priced_models else None,
@@ -822,7 +822,7 @@ def _build_detail_iam(ctx, email, iam_state, readable, policy, blocked_map):
                "remediation": None}
     if service_account:
         iam_out.update(serviceAccount=True, note=SERVICE_ACCOUNT_NOTE)
-    for key in ("capsStatus", "blockedServices", "enforcementStatus"):
+    for key in ("capsStatus", "blockedServices", "enforcementStatus", "restorePropagation"):
         if key in iam_state:
             iam_out[key] = iam_state[key]
     iam_out.update({k: iam_state.get(k) for k in CAP_FIELDS})

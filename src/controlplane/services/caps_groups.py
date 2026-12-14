@@ -284,6 +284,52 @@ def _clean_cap_rule(raw):
     return body
 
 
+# A PUT /v1/caps/groups/{id} replaces the whole stored rule, so a field the edit dialog does not send (for example
+# `services`, which the group dialog never showed) was silently dropped and the rule widened to every default blocked
+# service (QA WS4-01). Edits are merges instead: a key that is absent from the request keeps the stored value; a key
+# that is present (even null or []) is the new value. `services` and `note` carry over whatever the rule type is; the
+# type-specific fields only when the type does not change (a limit's caps mean nothing on a block rule).
+_RULE_KEEP_ANY_TYPE = ("services", "note")
+_RULE_KEEP_SAME_TYPE = ("pool", "scope", "until", "projects", "costCap", "tokenCap", "requestCap", "projectCaps")
+_RULE_ALIASES = {"costCap": ("cost_cap",), "tokenCap": ("token_cap",), "requestCap": ("request_cap",),
+                 "projectCaps": ("project_caps",)}
+
+
+def merge_rule_input(raw, existing_raw):
+    """The UI capRule `raw` with every field it does not mention filled from the stored Caps rule `existing_raw`
+    (snake_case GroupCapRule, or None). Returns `raw` unchanged when there is nothing stored."""
+    if not isinstance(raw, dict) or not isinstance(existing_raw, dict) or not existing_raw:
+        return raw
+    prev = _public_cap_rule(existing_raw)
+    new_type = str(raw.get("type") or "limit").strip().lower()
+    keys = _RULE_KEEP_ANY_TYPE + (_RULE_KEEP_SAME_TYPE if prev.get("type") == new_type else ())
+    merged = dict(raw)
+    for key in keys:
+        if key in raw or any(alias in raw for alias in _RULE_ALIASES.get(key, ())):
+            continue
+        val = prev.get(key)
+        if val is None or val == [] or val == "":
+            continue
+        merged[key] = val
+    return merged
+
+
+def _stored_group_rule(client, gid):
+    """The stored cap rule of group `gid` from GET /v1/groups/{id} (fresh), or None (no rule, no group, or Caps API
+    without the groups endpoint)."""
+    try:
+        data = client.get(GROUP_PATH.replace("{group_id}", CapsClient.quote(gid)), fresh=True).data
+    except CapsApiError as err:
+        if err.status in (404, 405):
+            return None
+        raise
+    if not isinstance(data, dict):
+        return None
+    rule = data.get("cap_rule") if isinstance(data.get("cap_rule"), dict) else (
+        data.get("rule") if isinstance(data.get("rule"), dict) else None)
+    return rule
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # Comparison against global default policy & view formatting
 # ---------------------------------------------------------------------------------------------------------------
@@ -1420,8 +1466,12 @@ def save_group(ctx):
     has_gg = "googleGroup" in body
     google_group = _clean_google_group(body.get("googleGroup")) if has_gg else None
     has_rule = "capRule" in body
-    cap_rule = _clean_cap_rule(body["capRule"]) if (has_rule and body.get("capRule") is not None) else None
-    remove_rule = has_rule and body.get("capRule") is None
+    rule_raw = body.get("capRule") if has_rule else None
+    # Validated up front (a 400 before any Caps call); an update is re-validated after the merge with the stored rule.
+    cap_rule = _clean_cap_rule(rule_raw) if (rule_raw is not None and not is_update) else None
+    if rule_raw is not None and is_update and not isinstance(rule_raw, dict):
+        raise ApiError("bad_request", "Field 'capRule' must be an object.")
+    remove_rule = has_rule and rule_raw is None
 
     client = caps_governance._require_client(ctx)
     native = _is_caps_groups_supported(ctx, client)
@@ -1456,8 +1506,8 @@ def save_group(ctx):
                 rec["excluded"] = excluded
             if has_gg:
                 rec["google_group"] = google_group
-            if cap_rule is not None:
-                rec["cap_rule"] = cap_rule
+            if rule_raw is not None:
+                rec["cap_rule"] = _clean_cap_rule(merge_rule_input(rule_raw, (existing or {}).get("cap_rule")))
             elif remove_rule:
                 rec["cap_rule"] = None
             rec["updated_at"] = now_s
@@ -1505,6 +1555,12 @@ def save_group(ctx):
 
     reconciliation = None
     saved = {}
+    if rule_raw is not None and is_update:
+        try:
+            stored_rule = _stored_group_rule(client, gid)
+        except CapsApiError as err:
+            raise fw.fail(action, gid, err)
+        cap_rule = _clean_cap_rule(merge_rule_input(rule_raw, stored_rule))
     try:
         if is_update:
             if group_payload:
@@ -1672,22 +1728,26 @@ def save_group_cap(ctx):
     body = ctx.body
     gid = _clean_group_id(body.get("id"))
     remove = bool(body.get("remove"))
-    rule = None if remove else _clean_cap_rule(body.get("capRule") if isinstance(body.get("capRule"), dict) else body)
+    rule_raw = None if remove else (body.get("capRule") if isinstance(body.get("capRule"), dict) else
+                                    {k: v for k, v in body.items() if k not in ("id", "remove", "capRule")})
     client = caps_governance._require_client(ctx)
     native = _is_caps_groups_supported(ctx, client)
     fw = caps_governance.Forwarder(ctx)
     action = "group_cap_delete" if remove else "group_cap_save"
+    rule = None
 
     if not native:
         affected = set()
         saved_doc = {}
 
         def apply(doc):
+            nonlocal rule
             groups_map = doc.setdefault("groups", {})
             rec = groups_map.get(gid)
             if rec is None:
                 raise ApiError("not_found", "Group '%s' not found." % gid)
-            rec["cap_rule"] = None if remove else rule
+            rule = None if remove else _clean_cap_rule(merge_rule_input(rule_raw, rec.get("cap_rule")))
+            rec["cap_rule"] = rule
             rec["updated_at"] = iso(governance.utcnow())
             rec["updated_by"] = ctx.identity.email
             affected.update(_local_effective_members(rec))
@@ -1710,6 +1770,7 @@ def save_group_cap(ctx):
         if remove:
             cap_res = _fw_call(fw, "DELETE", CAPS_GROUP_PATH, gid, ok_statuses=(404,))
         else:
+            rule = _clean_cap_rule(merge_rule_input(rule_raw, _stored_group_rule(client, gid)))
             cap_res = _put_group_cap_compat(fw, gid, rule)
     except CapsApiError as err:
         raise fw.fail(action, gid, err)

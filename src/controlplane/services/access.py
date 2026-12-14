@@ -17,7 +17,7 @@ import re
 import time
 
 from .. import config
-from ..auth import hash_password
+from ..auth import check_password_policy, hash_password
 from ..httpkit import ApiError, now_iso
 from ..security import admin_guard, is_admin_email, uid_for
 from ..settings_store import ACCOUNT_ID_RE
@@ -76,6 +76,17 @@ def _approved(email, sec):
     return is_admin_email(email, sec.get("admins")) or is_admin_email(email, sec.get("allowed_users"))
 
 
+def _initial_password_source(ctx):
+    """'default' while the built-in admin still uses the bootstrap password 'admin', 'secret' while it uses a
+    deployment-provided initial password (Secret Manager), None once a custom password is stored (or no auth)."""
+    auth = getattr(ctx.app, "auth", None)
+    if auth is None or not auth.default_admin_password_active():
+        return None
+    initial = str(auth.initial_admin_password() or "")
+    from ..auth import DEFAULT_INITIAL_ADMIN_PASSWORD
+    return "default" if initial.strip().lower() == DEFAULT_INITIAL_ADMIN_PASSWORD else "secret"
+
+
 def summary(ctx):
     mgr = ctx.app.settings
     effective, _ = mgr.snapshot()
@@ -101,6 +112,9 @@ def summary(ctx):
         "hasPassword": True,
         "defaultPassword": bool(getattr(ctx.app, "auth", None) is not None and
                                 ctx.app.auth.default_admin_password_active()),
+        # Where the initial password in use comes from (QA WS4-09): "default" = the bootstrap password 'admin',
+        # "secret" = a deployment secret (Secret Manager, ADMIN_INITIAL_PASSWORD); None once a custom password is set.
+        "initialPasswordSource": _initial_password_source(ctx),
         "lastLogin": last.get("admin"),
         "self": actor == "admin",
         "canRemove": False,
@@ -210,6 +224,8 @@ def save_user(ctx, handler=None):
         raise ApiError("bad_request", "Field 'role' must be 'admin' or 'viewer'.")
     raw_password = ctx.body.get("password")
     has_password = isinstance(raw_password, str) and bool(raw_password.strip())
+    if has_password:
+        check_password_policy(raw_password)
     pw_hash = hash_password(raw_password) if has_password else None
     existing_accounts = (ctx.app.settings.auth_state() or {}).get("accounts") or {}
     members = _norm_members(ctx.body, allow_wildcard=(role == "viewer" and not has_password),
@@ -229,6 +245,9 @@ def save_user(ctx, handler=None):
                                        "changed here.")
         if has_password and (member == "*" or member.startswith("*@")):
             raise ApiError("bad_request", "Passwords can only be set on individual accounts, not domain wildcards.")
+        if has_password:
+            # Same policy as the self-service change (8+ characters, not the account ID).
+            check_password_policy(raw_password, member)
 
     email_members = [m for m in members if m == "*" or "@" in m]
     if email_members:

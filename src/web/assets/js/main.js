@@ -17,7 +17,7 @@ import { errorText, serverText } from './core/messages.js';
 import { applyAccent, brandMark as brandMarkFor, accountAvatar } from './core/brand.js';
 import { widgetBoard } from './core/widgets.js';
 import './core/motion.js';
-import { openAccessDrawer } from './pages/settings.js';
+import { openAccessDrawer, openChangePasswordDialog } from './pages/settings.js';
 
 export const ROUTES = [
   { path: 'overview', label: 'Overview', icon: 'grid', module: 'overview', group: null, range: true, load: () => import('./pages/overview.js') },
@@ -620,6 +620,9 @@ function openUserMenu(anchor) {
     menuItem({ label: t('Access control'), iconName: 'lock', onClick: () => { close(); window.location.hash = '#/settings/access'; } }),
     menuItem({ label: t('Settings'), iconName: 'settings', onClick: () => { close(); window.location.hash = '#/settings'; } }),
     menuItem({ label: t('Keyboard shortcuts'), iconName: 'command', onClick: () => { close(); openShortcuts(); } }),
+    !guest && s.authMode === 'google' && s.hasPassword
+      ? menuItem({ label: t('Change password'), iconName: 'lock', onClick: () => { close(); openChangePasswordDialog(s); } })
+      : null,
     guest
       ? menuItem({ label: t('Sign in'), iconName: 'arrow-right', onClick: () => { close(); goToSignIn(null); } })
       : (s.authMode === 'iap' || s.authMode === 'google'
@@ -712,6 +715,7 @@ const SETTINGS_KEYWORDS = {
   ai: ['ai', 'gemini', 'analyst', 'engine', '엔진'],
   'data-collection': ['data collection', 'cost', 'billing export', 'sampling', 'retention', '데이터 수집', '비용', '청구 내보내기', '보존'],
   governance: ['governance', 'policy', 'cap', 'caps', 'limit', 'enforcement', 'iam deny', 'spend cap', '거버넌스', '정책', '한도', '집행', '차단'],
+  chargeback: ['chargeback', 'month close', 'showback', 'allocation', 'invoice', '정산', '비용 정산', '월 마감', '배분', '청구'],
   about: ['about', 'version', 'build', '정보', '버전'],
 };
 
@@ -741,7 +745,7 @@ function paletteItems() {
     const parent = ROUTES.find((r) => r.path === sp.route);
     items.push({ label: `${t(parent.label)}: ${t(sp.label)}`, group: parent.group ? t(parent.group) : t('Navigation'), iconName: parent.icon, keywords: sp.keywords, run: () => { window.location.hash = sp.hash; } });
   });
-  const settingsTabs = [['general', 'General'], ['access', 'Access control'], ['workspace', 'Workspace and data sources'], ['modules', 'Modules'], ['models', 'Model catalog'], ['ai', 'AI engine'], ['data-collection', 'Data collection and cost'], ['governance', 'Governance policy'], ['about', 'About']];
+  const settingsTabs = [['general', 'General'], ['access', 'Access control'], ['workspace', 'Workspace and data sources'], ['modules', 'Modules'], ['models', 'Model catalog'], ['ai', 'AI engine'], ['data-collection', 'Data collection and cost'], ['governance', 'Governance policy'], ['chargeback', 'Chargeback'], ['about', 'About']];
   settingsTabs.forEach(([id, label]) => items.push({ label: `${t('Settings')}: ${t(label)}`, group: t('Settings'), iconName: 'settings', keywords: SETTINGS_KEYWORDS[id] || [], run: () => { window.location.hash = `#/settings/${id}`; } }));
   if (isAdmin()) {
     items.push({ label: `${t('Add account')} (${t('Approved accounts')})`, group: t('Actions'), iconName: 'plus', run: () => openAccessDrawer() });
@@ -805,7 +809,7 @@ function openPalette() {
 
 /* Keyboard shortcuts (Linear / GitHub style): Ctrl/Cmd+K or / opens search, ? lists shortcuts, G then a letter
    jumps to a page. Ignored while typing in a field or when a dialog is open. */
-const GO_KEYS = { o: 'overview', e: 'gemini-enterprise', n: 'notebooklm', w: 'gateway', r: 'registry', d: 'deployments', a: 'model-armor', m: 'models', f: 'finops', c: 'chargeback', u: 'users', g: 'antigravity', x: 'extensions', i: 'analyst', s: 'settings' };
+const GO_KEYS = { o: 'overview', e: 'gemini-enterprise', n: 'notebooklm', w: 'gateway', r: 'registry', d: 'deployments', a: 'model-armor', m: 'models', f: 'finops', c: 'chargeback', u: 'users', g: 'antigravity', q: 'wtu', x: 'extensions', i: 'analyst', s: 'settings' };
 let goPending = 0;
 
 function isTypingTarget(el) {

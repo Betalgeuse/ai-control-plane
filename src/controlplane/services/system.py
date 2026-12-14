@@ -27,9 +27,15 @@ def session_object(ctx, handler):
     sign_in = getattr(ctx.app, "auth", None)
     must_change = bool(identity.auth_mode == "google" and sign_in is not None
                        and sign_in.must_change_password(identity.email))
+    # True for an ID/password account (the built-in admin or one with a stored password hash): the account menu then
+    # offers "Change password" (QA WS4-03). Google accounts without a password have nothing to change here.
+    has_password = False
+    if identity.auth_mode == "google" and sign_in is not None and identity.email:
+        has_password = identity.email == "admin" or bool(
+            (sign_in._accounts().get(identity.email) or {}).get("passwordHash"))  # pylint: disable=protected-access
     return {"email": identity.email, "role": identity.role, "authMode": identity.auth_mode, "csrfToken": token,
             "canWrite": identity.can_write, "piiMasked": masked, "name": identity.name,
-            "picture": identity.picture, "mustChangePassword": must_change}, cookie
+            "picture": identity.picture, "mustChangePassword": must_change, "hasPassword": has_password}, cookie
 
 
 def bootstrap(ctx, handler):
@@ -174,6 +180,28 @@ def password_login(ctx, handler):
             "redirect": redirect_to}, [("Set-Cookie", c) for c in cookies]
 
 
+def _retire_initial_admin_secret(ctx):
+    """Best-effort: once the built-in admin moves off the initial password, disable the latest version of Secret
+    Manager `ai-control-plane-admin-password` so the initial plaintext password is no longer left active (QA WS1-19).
+    Never raises: local environments or deployments without secretmanager.versions.disable permission just log."""
+    app = getattr(ctx, "app", None)
+    gcp = getattr(app, "gcp", None)
+    if gcp is None:
+        return
+    env = getattr(app, "environ", None) or {}
+    project = str(getattr(ctx, "project", "") or env.get("GOOGLE_CLOUD_PROJECT") or env.get("PROJECT_ID") or "").strip()
+    secret = str(env.get("ADMIN_PASSWORD_SECRET_NAME") or "ai-control-plane-admin-password").strip()
+    if not project or not secret:
+        return
+    url = "https://secretmanager.googleapis.com/v1/projects/%s/secrets/%s/versions/latest:disable" % (project, secret)
+    try:
+        gcp.request("POST", url, quota_project=getattr(ctx, "quota_project", project) or project,
+                    json_body={}, timeout=10, quiet_statuses=(403, 404, 412))
+        LOG.info("disabled initial admin password secret version secret=%s", secret)
+    except Exception as err:  # pylint: disable=broad-except  (best-effort cleanup must never break password change)
+        LOG.warning("could not disable initial admin password secret=%s reason=%s", secret, type(err).__name__)
+
+
 def change_password(ctx, handler):
     """POST /api/v1/auth/change-password: change the signed-in account's password."""
     s = ctx.settings
@@ -182,6 +210,8 @@ def change_password(ctx, handler):
     sign_in = getattr(app, "auth", None)
     if mode != "google" or sign_in is None:
         raise ApiError("bad_request", "Password sign-in is not enabled on this deployment.")
+    was_initial_admin = (str(getattr(ctx.identity, "email", "") or "").strip().lower() == "admin"
+                         and bool(sign_in.default_admin_password_active()))
     body = ctx.body or {}
     payload, cookies = sign_in.change_password(
         ctx.identity,
@@ -191,6 +221,8 @@ def change_password(ctx, handler):
         handler.headers,
         s,
     )
+    if was_initial_admin:
+        _retire_initial_admin_secret(ctx)
     return payload, [("Set-Cookie", c) for c in cookies]
 
 

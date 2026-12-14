@@ -29,6 +29,18 @@ def _params(ctx) -> dict:
     return getattr(ctx, "params", None) or {}
 
 
+def _display_tz(params, settings) -> str:
+    """The IANA zone a WTU cycle preview is shown in: the page's `tz` parameter (the setting being edited), else the
+    Caps current_window.timezone / saved cap reset zone, else the workspace zone, else UTC. Invalid values fall through."""
+    from .. import timeutil
+    ag = ((settings or {}).get("governance") or {}).get("antigravity") or {}
+    workspace = (settings or {}).get("workspace") or {}
+    for cand in (params.get("tz"), ag.get("_caps_window_timezone"), ag.get("reset_timezone"), workspace.get("timezone")):
+        if isinstance(cand, str) and cand and timeutil.valid_timezone(cand):
+            return cand
+    return "UTC"
+
+
 def pools(ctx):
     """GET /api/v1/governance/antigravity/wtu?as_of=&fresh="""
     client = caps_governance._require_client(ctx)  # pylint: disable=protected-access
@@ -141,7 +153,10 @@ def cycle_preview(ctx, settings):
         while start + WEEK <= now:
             start += WEEK
         periods = [{"start": _iso(start + i * WEEK), "end": _iso(start + (i + 1) * WEEK)} for i in range(3)]
-        return {"period": "wtu_cycle", "window": "calendar", "timezone": "UTC", "now": _iso(now), "rolling": False,
+        # The pool clock is an absolute instant (UTC); `timezone` is the zone the page renders it in. It used to be
+        # fixed to UTC, so the preview read 15:05 while the header (workspace zone) read 00:05 the next day (QA WS4-02).
+        return {"period": "wtu_cycle", "window": "calendar", "timezone": _display_tz(params, settings),
+                "now": _iso(now), "rolling": False,
                 "source": "wtu_" + str(pool.get("clock_source") or "live"), "anchorProject": project,
                 "edition": pool.get("edition"), "location": pool.get("location"),
                 "utilizationPct": pool.get("utilization_pct"), "periods": periods}
