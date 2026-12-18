@@ -128,15 +128,30 @@ function googleButton(label) {
     h('span', { class: 'gsi-label' }, label || t('Sign in with Google')));
 }
 
+function validSwitchAccountUrl() {
+  const url = state && state.switchAccountUrl;
+  return typeof url === 'string' && /^https:\/\/[A-Za-z0-9.-]+\/_gcp_iap\/clear_login_cookie$/.test(url) ? url : null;
+}
+
 /** "Use another account": the bridge's IAP sign-out when configured, otherwise Google's account chooser. */
 function switchAccountButton(label) {
-  const url = state && state.switchAccountUrl;
-  if (typeof url === 'string' && /^https:\/\/[A-Za-z0-9.-]+\/_gcp_iap\/clear_login_cookie$/.test(url)) {
+  const url = validSwitchAccountUrl();
+  if (url) {
     return h('a', { class: 'gsi-button', href: url },
       h('span', { class: 'gsi-logo' }, googleLogo()),
       h('span', { class: 'gsi-label' }, label));
   }
   return googleButton(label);
+}
+
+/** Subtle link directly beneath the Google button so multi-account browsers can clear IAP's cached account. */
+function switchAccountLink() {
+  const hint = state && state.googleHint;
+  const url = validSwitchAccountUrl();
+  if (!hint || !hint.iap || !url) return null;
+  return h('a', { class: 'login-switch-link', href: url },
+    icon('user', { size: 13 }),
+    h('span', null, t('Switch Google account')));
 }
 
 function linkButton(label, href, variant = 'secondary', iconName = null) {
@@ -342,25 +357,62 @@ function googleHintNote() {
   } else {
     text = t('If Google shows "You don\'t have access", choose another account or ask an administrator to allow yours.');
   }
-  const url = state && state.switchAccountUrl;
-  const link = typeof url === 'string' && /^https:\/\/[A-Za-z0-9.-]+\/_gcp_iap\/clear_login_cookie$/.test(url)
-    ? h('a', { href: url }, t('Use another Google account')) : null;
+  const url = validSwitchAccountUrl();
+  const link = url ? h('a', { href: url }, t('Use another Google account')) : null;
   return h('p', { class: 'login-note' }, icon('info', { size: 14 }), h('span', null, text, link ? ' ' : null, link));
+}
+
+/** Collapsible Cloud Run initial administrator password lookup guidance (never exposes any secret value). */
+function adminPasswordHelp() {
+  return h('details', { class: 'login-help login-help-compact' },
+    h('summary', { class: 'login-help-summary' },
+      icon('key', { size: 14 }),
+      h('span', null, t('Cloud Run initial admin password'))),
+    h('div', { class: 'login-help-body' },
+      h('p', { class: 'login-help-intro' },
+        t('On Cloud Run, the default initial password is disabled. Sign in as admin with the one-time password stored in Secret Manager (ai-control-plane-admin-password):')),
+      h('code', { class: 'login-help-code' },
+        'gcloud secrets versions access latest --secret=ai-control-plane-admin-password --project=<PROJECT_ID>')));
+}
+
+/** Collapsible troubleshooting hint for Google-managed Cloud Run IAP ServiceNotAllowed errors. */
+function iapTroubleshootingHelp() {
+  const hint = state && state.googleHint;
+  if (!hint || !hint.iap || !hint.internalOnly) return null;
+  const orgStep = hint.orgDomain
+    ? t('Sign in with an {domain} organization account, or select "Switch Google account" above.', { domain: `@${hint.orgDomain}` })
+    : t('Sign in with an organization Google account for this project, or select "Switch Google account" above.');
+  return h('details', { class: 'login-help' },
+    h('summary', { class: 'login-help-summary' },
+      icon('help', { size: 14 }),
+      h('span', null, t('Google sign-in blocked (ServiceNotAllowed)?'))),
+    h('div', { class: 'login-help-body' },
+      h('p', { class: 'login-help-intro' },
+        t('Cloud Run Google-managed IAP (application=995920231026) blocks sign-in for external accounts or when additional Google services are restricted.')),
+      h('ol', { class: 'login-help-list' },
+        h('li', null, orgStep),
+        h('li', null, t('Workspace admin: enable Apps > Additional Google services > Access to additional services without individual control.')),
+        h('li', null, t('Or sign in above as admin using the one-time password from Secret Manager (ai-control-plane-admin-password), then connect a Google OAuth client under Settings > Access control.')))));
 }
 
 function signInView() {
   const guest = Boolean(state && state.guestAccess);
   const google = Boolean(state && state.googleEnabled !== false);
+  const switchLink = google ? switchAccountLink() : null;
   const hasAltActions = google || guest;
   return [
     heading(t('Sign in'), null),
     noticeAlert(),
     passwordFormView(),
+    adminPasswordHelp(),
     hasAltActions ? h('div', { class: 'login-divider' }, h('span', null, t('or'))) : null,
     hasAltActions ? h('div', { class: 'login-actions' },
       google ? googleButton() : null,
+      switchLink,
       guest ? linkButton(t('Continue as guest'), nextTarget(), 'ghost', 'arrow-right') : null,
-      google && (notice.error === 'not_approved' || notice.error === 'blocked') && state && state.switchAccountUrl ? switchAccountButton(t('Use another account')) : null) : null,
+      google && !switchLink && (notice.error === 'not_approved' || notice.error === 'blocked') && validSwitchAccountUrl()
+        ? switchAccountButton(t('Use another account')) : null) : null,
+    google ? iapTroubleshootingHelp() : null,
     google && (notice.error === 'not_approved' || notice.error === 'blocked') ? googleHintNote() : null,
   ];
 }

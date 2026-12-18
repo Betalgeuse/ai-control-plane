@@ -46,6 +46,10 @@ Antigravity 사용자별 사용량, 한도, 차단, 집행은 **Caps API**(`gcp-
 >   ```bash
 >   ./scripts/install.sh --projects my-project-1,my-project-2
 >   ```
+> - **외부 조직 계정 또는 Cloud Run 관리형 IAP 차단(`ServiceNotAllowed`) 우회 (원클릭 OAuth 연결)**:
+>   ```bash
+>   ./scripts/install.sh --project {{project-id}} --caps-api-url https://CAPS_API_URL --caps-api-project {{project-id}} --oauth-client-json ./client_secret.json
+>   ```
 > - **무엇이 바뀌는지만 미리 보기** (아무것도 만들지 않음): 명령 끝에 `--dry-run`
 > - **조회 전용 설치** (IAM 쓰기 권한 없이 대시보드만): `--read-only`
 > - 전체 옵션: `./scripts/install.sh --help`, `./scripts/deploy.sh --help`
@@ -56,8 +60,9 @@ Antigravity 사용자별 사용량, 한도, 차단, 집행은 **Caps API**(`gcp-
 
 배포가 끝나면 터미널 하단의 요약을 확인합니다.
 
-- `Dashboard URL :` 줄의 `https://ai-control-plane-...run.app/login` 주소를 열어 Google 계정으로 로그인합니다.
-- 조직 정책 때문에 Google 로그인(IAP)을 쓸 수 없는 프로젝트에서는 ID/비밀번호 로그인으로 자동 전환됩니다. `Initial login :` 줄의 명령으로 기본 계정 `admin`의 무작위 일회용 초기 비밀번호를 확인해 로그인하세요. 로그인하면 바로 비밀번호 변경 화면이 나오고, 바꾸기 전에는 대시보드를 쓸 수 없습니다.
+- `Dashboard URL :` 줄의 `https://ai-control-plane-...run.app/login` 주소를 열어 Google 계정으로 로그인합니다. 브라우저에 여러 Google 계정이 로그인되어 있으면 Google 버튼 바로 아래의 **다른 Google 계정으로 로그인**을 선택하세요.
+- Google 관리형 IAP(`application=995920231026`)에서 `ServiceNotAllowed`가 나오면 (1) 조직 계정 확인/전환, (2) Workspace 관리 콘솔의 **앱 > 추가 Google 서비스 > 개별 제어가 없는 추가 서비스 액세스** 활성화, 또는 (3) `--oauth-client-json <FILE>`로 재실행하거나 아래 `admin` 일회용 비밀번호로 로그인한 뒤 **설정 > 접근 제어**에서 Google OAuth 클라이언트를 연결합니다.
+- Cloud Run에서는 기본 초기 비밀번호가 비활성화되어 있습니다. ID/비밀번호로 로그인할 때는 `Initial login :` 줄의 Secret Manager 조회 명령(`ai-control-plane-admin-password`)으로 기본 계정 `admin`의 무작위 일회용 초기 비밀번호를 확인해 로그인하세요. 로그인하면 바로 비밀번호 변경 화면이 나오고, 바꾸기 전에는 대시보드를 쓸 수 없습니다.
 - Antigravity 사용량을 사용자별로 집계하려면 Google Cloud 콘솔 > Gemini Enterprise > 설정 > AI developer tools > Compliance > **Metadata logging**을 켜야 합니다 (기본값은 꺼짐). 요약에 경고가 나오면 이 설정을 확인하세요.
 
 ---

@@ -9,7 +9,7 @@ Google Cloud의 생성형 AI 사용 현황, 비용, 보안, 접근 통제를 하
 Gemini Enterprise · Gemini Platform · Gemini Notebook · Antigravity · Model Armor · FinOps
 
 [![CI Tests](https://github.com/ldu1225/ai-control-plane/actions/workflows/tests.yml/badge.svg)](https://github.com/ldu1225/ai-control-plane/actions/workflows/tests.yml)
-[![Release](https://img.shields.io/badge/release-v2.8.0-18181B?style=flat-square)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v2.8.1-18181B?style=flat-square)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-Apache%202.0-18181B?style=flat-square)](LICENSE)
 [![Cloud Run](https://img.shields.io/badge/Google%20Cloud-Cloud%20Run-18181B?style=flat-square&logo=googlecloud&logoColor=white)](#3-빠른-시작-명령-한-번으로-배포)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-18181B?style=flat-square&logo=python&logoColor=white)](#2-아키텍처)
@@ -497,7 +497,8 @@ bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/i
 | `ACCESS_MODE` | `google` | `google`, `google_oauth`, `iap`, `password` 중 하나([5장](#5-로그인과-권한), `--access-mode`) |
 | `ALLOWED_USERS` | 비어 있음 | Google 로그인 방식에서 미리 승인할 viewer(`--viewers`, `none`이면 목록을 비움). 예: `*@example.com,partner@example.org` |
 | `IAP_MEMBERS` | 비어 있음(`iap` 방식이면 배포 계정) | `iap` 방식에서 접속을 허용할 주체. 예: `group:ai-governance@example.com,user:a@example.com` |
-| `OAUTH_CLIENT_JSON` | 비어 있음 | `google_oauth` 방식에서 내려받은 OAuth 클라이언트 JSON 경로(커밋 금지) |
+| `OAUTH_CLIENT_JSON` | 비어 있음 | 웹 애플리케이션 OAuth 클라이언트 JSON 경로(`--oauth-client-json FILE`, 커밋 금지). `--access-mode iap`를 명시하지 않으면 `ACCESS_MODE=google_oauth`로 자동 전환해 Cloud Run 관리형 IAP를 우회합니다. |
+| `IAP_OAUTH_CLIENT_JSON` | 비어 있음 | 선택(`--iap-oauth-client-json FILE` 또는 `--access-mode iap --oauth-client-json FILE`). Cloud Run IAP에 맞춤 OAuth 클라이언트를 `gcloud iap settings set`으로 자동 연결합니다. |
 | `BRIDGE_MEMBERS` | `allAuthenticatedUsers` | `google` 방식에서 로그인 브리지를 통과할 수 있는 주체. 도메인 제한 공유 조직 정책이 있으면 배포가 `allUsers`·`allAuthenticatedUsers`를 빼고 조직·관리자 도메인을 대신 허용합니다([5.4](#54-google-로그인이-iap-화면에서-막힐-때)). 예: `domain:example.com` |
 | `PUBLIC_BASE_URL` | 비어 있음 | 사용자 지정 도메인. 예: `https://ai-governance.example.com`. 유지관리 스케줄러 토큰의 대상(audience)도 이 주소로 정해집니다. |
 | `GUEST_ACCESS` | `false` | 데모 전용. `true`면 링크만 있으면 로그인 없이 읽기 전용 게스트로 볼 수 있습니다([5.3](#53-게스트-접속-데모-전용)). `google`, `google_oauth`, `password` 방식에서만 |
@@ -602,7 +603,7 @@ sequenceDiagram
 1. Google Cloud 콘솔 > Google Auth Platform > 브랜딩: 앱 이름과 지원 이메일을 입력합니다.
 2. 대상: 조직 계정만 쓰면 `내부`, 외부 Google 계정도 쓰면 `외부`(게시하거나 테스트 사용자 추가).
 3. 클라이언트 > 클라이언트 만들기 > 웹 애플리케이션. 승인된 리디렉션 URI에 `https://대시보드주소/auth/google/callback`을 넣습니다.
-4. 만든 직후 JSON을 내려받아 `OAUTH_CLIENT_JSON`에 경로를 적습니다(보안 비밀은 이때만 보입니다). 스크립트가 보안 비밀을 Secret Manager에 저장하며 화면에 출력하지 않습니다.
+4. 만든 직후 JSON을 내려받아 `./scripts/install.sh --project PROJECT_ID --caps-api-url ... --oauth-client-json ./client_secret.json`으로 실행하거나 `OAUTH_CLIENT_JSON`에 경로를 적습니다(보안 비밀은 이때만 보입니다). `--access-mode iap`를 지정하지 않으면 자동으로 `ACCESS_MODE=google_oauth`가 적용되며, 보안 비밀은 Secret Manager에만 저장되고 설정 파일·로그·리포트에는 남지 않습니다(`****` 마스킹).
 
 ### 5.2 역할
 
@@ -632,10 +633,11 @@ sequenceDiagram
 `google` 방식의 Google 로그인은 로그인 브리지 앞의 IAP(Identity-Aware Proxy)를 먼저 통과해야 합니다. IAP가 막으면 대시보드가 아니라 Google의 "You don't have access" 화면이 나오고, 대시보드에는 접근 요청도 남지 않습니다. IAP가 계정을 통과시키는 조건은 두 가지입니다.
 
 1. **IAP 허용 목록**: 브리지 서비스의 `roles/iap.httpsResourceAccessor`가 그 계정을 포함해야 합니다(`allAuthenticatedUsers`, `domain:회사도메인`, `user:이메일`, 그룹). 도메인 제한 공유(`iam.allowedPolicyMemberDomains`) 조직 정책이 있으면 IAM이 `allAuthenticatedUsers`와 허용되지 않은 고객(Workspace/Cloud Identity)의 계정을 거부합니다.
-2. **OAuth 클라이언트**: Cloud Run IAP는 기본으로 Google 관리형 OAuth 클라이언트를 쓰고, 이 클라이언트는 **이 프로젝트가 속한 조직의 계정만** 로그인시킵니다. 다른 조직의 계열사 계정, 협력사 계정, 개인 Gmail은 IAP 허용 목록에 있어도 막힙니다.
+2. **OAuth 클라이언트 및 Workspace 추가 서비스 정책**: Cloud Run IAP는 기본으로 Google 관리형 OAuth 클라이언트(`application=995920231026&source=scrip`)를 씁니다. 이 클라이언트는 **이 프로젝트가 속한 조직의 계정만** 로그인시키므로 다른 조직의 계열사·협력사·개인 Gmail 계정은 IAP 허용 목록에 있어도 `ServiceNotAllowed` 화면에서 막힙니다. 같은 조직 계정이라도 Google Workspace 관리 콘솔의 **앱 > 추가 Google 서비스 > 개별 제어가 없는 추가 서비스 액세스(Access to additional services without individual control)** 가 꺼져 있으면 `ServiceNotAllowed` 오류가 발생합니다.
 
 배포 스크립트가 하는 일:
 
+- 사전 점검(`--preflight-only`)과 설치 단계 모두에서 배포자/관리자 도메인 불일치, `iam.managed.allowedPolicyMembers` 다중 조직 허용, 또는 DRS 환경에서 조직 도메인 미확인 상태를 감지하면 `[주의]` 경고와 함께 **정확한 리디렉션 URI(`https://<SERVICE>-<PROJECT_NUMBER>.<REGION>.run.app/auth/google/callback`), 콘솔 OAuth 클라이언트 생성 링크, 원클릭 `--oauth-client-json` 실행 명령**을 미리 출력합니다.
 - 도메인 제한 공유가 없으면 브리지에 `allAuthenticatedUsers`를 허용합니다(관리형 OAuth이므로 실제로는 조직 계정만 통과).
 - 도메인 제한 공유가 있으면 조직 기본 도메인, `ADMIN_EMAILS`·`ALLOWED_USERS`의 도메인, 프로젝트 IAM 구성원의 도메인, Gemini Enterprise 라이선스 사용자의 도메인을 `domain:`으로 허용합니다(공용 메일 도메인과 google.com 제외).
 - `ADMIN_EMAILS`·`ALLOWED_USERS`는 `user:`로도 허용합니다.
@@ -648,11 +650,13 @@ sequenceDiagram
 - **Google 로그인 허용**에 회사 도메인(예: `cymbal.example.com`)이나 계정을 넣으면 IAP에 허용합니다. 도메인을 허용하면 그 도메인 사람은 Google로 로그인할 수 있고, 아직 승인되지 않은 사람은 접근 요청으로 들어옵니다.
 - 계정을 승인하면 IAP에도 추가되고, 계정마다 결과가 표시됩니다: `Google 로그인 가능`, `IAP 미허용`, `조직 정책으로 차단`. **승인 계정 동기화**는 승인된 계정 전체를 다시 반영합니다.
 - 반영까지 몇 분 걸릴 수 있습니다.
-- 로그인 화면은 Google 버튼 아래에 어떤 계정이 되는지와, "You don't have access"가 나올 때 할 일(다른 계정 선택, ID/비밀번호 요청)을 안내합니다.
+- 로그인 화면은 IAP 방식에서 Google 로그인 버튼 바로 아래에 **다른 Google 계정으로 로그인**(`/_gcp_iap/clear_login_cookie`) 링크를 표시하고, Google 관리형 IAP일 때 `ServiceNotAllowed (application=995920231026)` 해결 안내와 Cloud Run 초기 `admin` 비밀번호 조회 명령(`ai-control-plane-admin-password`)을 접이식 도움말로 제공합니다.
 
-조직 밖 계정이 들어와야 할 때:
+조직 밖 계정이 들어와야 하거나 Workspace 추가 서비스가 제한되어 `ServiceNotAllowed`가 발생할 때:
 
-1. **Google OAuth 클라이언트 연결** (권장, 재배포 없음): 이 프로젝트에 OAuth 클라이언트를 한 번 만들고 대시보드에 연결합니다. 그 뒤로 Google 로그인은 IAP를 거치지 않고 이 클라이언트로 처리되므로, 승인 목록(계정 또는 `*@도메인`)에 있는 Google 계정이면 어느 조직이든(협력사, 다른 조직 계열사, Gmail, google.com) 로그인할 수 있습니다. Google은 이런 클라이언트를 만드는 API를 제공하지 않아 만드는 단계만 콘솔에서 합니다.
+0. **Workspace 설정 허용** (같은 조직 계정만 쓸 때): Google Workspace 관리 콘솔 > **앱 > 추가 Google 서비스 > 개별 제어가 없는 추가 서비스 액세스**를 사용 설정합니다.
+1. **원클릭 `--oauth-client-json` 배포** (설치·업데이트 시 1회): 콘솔에서 웹 애플리케이션 OAuth 클라이언트 JSON을 내려받아 `--oauth-client-json <FILE>`로 실행하면 리디렉션 URI를 검증하고 자동으로 `ACCESS_MODE=google_oauth`로 전환해 Cloud Run 관리형 IAP를 우회합니다(`--access-mode iap --oauth-client-json <FILE>` 또는 `--iap-oauth-client-json <FILE>`은 Cloud Run IAP 자체에 맞춤 OAuth를 연결합니다).
+2. **화면에서 Google OAuth 클라이언트 연결** (재배포 없음): `admin` 계정(Secret Manager `ai-control-plane-admin-password` 일회용 비밀번호)으로 로그인한 뒤 이 프로젝트의 OAuth 클라이언트를 대시보드에 연결합니다. 그 뒤로 Google 로그인은 IAP를 거치지 않고 이 클라이언트로 처리되므로, 승인 목록(계정 또는 `*@도메인`)에 있는 Google 계정이면 어느 조직이든(협력사, 다른 조직 계열사, Gmail, google.com) 로그인할 수 있습니다. Google은 이런 클라이언트를 만드는 API를 제공하지 않아 만드는 단계만 콘솔에서 합니다.
    1. Google Cloud 콘솔 > Google 인증 플랫폼 > **브랜딩**: 앱 이름(예: 대시보드 이름)과 지원 이메일을 넣고 저장합니다.
    2. **대상**: `외부`를 고르고 **앱 게시**를 눌러 상태를 `프로덕션 단계`로 만듭니다. `내부`는 조직 계정만, `테스트`는 등록한 테스트 사용자만 받습니다. 기본 로그인 범위(openid, email, profile)만 쓰므로 Google 인증 심사는 필요 없습니다.
    3. **클라이언트** > 클라이언트 만들기 > 웹 애플리케이션 > 승인된 리디렉션 URI에 `https://대시보드주소/auth/google/callback`(화면과 배포 마지막 안내에 정확한 주소가 나옵니다) > 만들기. 클라이언트 ID와 클라이언트 보안 비밀을 복사합니다(보안 비밀은 이때 한 번만 보입니다).
@@ -661,8 +665,8 @@ sequenceDiagram
    - 보안 비밀은 Secret Manager(`<서비스이름>-oauth-connected-secret`)에만 저장되고 화면, API, 로그, 설정 저장소에는 남지 않습니다. 대시보드 서비스 계정은 이 보안 비밀 하나의 버전만 추가, 읽기, 파기할 수 있습니다. 클라이언트를 교체하거나 연결을 해제하면 이전 버전은 파기됩니다.
    - **연결 해제**하면 IAP 브리지 로그인으로 돌아갑니다. 보안 비밀을 읽지 못하면(권한 제거 등) 자동으로 IAP 브리지 로그인으로 돌아가고 화면에 경고가 나옵니다.
    - `ACCESS_MODE`가 `google`, `password`인 배포에서 쓸 수 있습니다(`password`에서는 연결하면 Google 로그인이 켜집니다). 배포 스크립트가 보안 비밀 자리와 권한을 만듭니다. 이 기능이 없던 버전으로 배포한 환경은 `scripts/deploy.sh`를 한 번 다시 실행합니다.
-2. **ID/비밀번호 계정** (바로 됨): 설정 > 접근 제어 > 계정 추가에서 ID와 비밀번호를 만들어 전달합니다. 도메인 제한 공유와 OAuth 클라이언트 제약을 받지 않습니다.
-3. **배포 때 OAuth 클라이언트 지정**: `ACCESS_MODE=google_oauth`와 `OAUTH_CLIENT_JSON`으로 배포합니다([5.1](#51-로그인-방식-선택)의 준비 단계). 이 경우 화면의 Google OAuth 클라이언트는 읽기 전용입니다. IAP에 맞춤 OAuth 클라이언트를 다는 방법도 있지만, 도메인 제한 공유가 있으면 조직 밖 계정을 IAP 허용 목록에 넣을 수 없어 효과가 없습니다.
+3. **ID/비밀번호 계정** (바로 됨): 설정 > 접근 제어 > 계정 추가에서 ID와 비밀번호를 만들어 전달합니다. 도메인 제한 공유와 OAuth 클라이언트 제약을 받지 않습니다.
+4. **배포 환경 변수(`deploy.env`)로 지정**: `ACCESS_MODE=google_oauth`와 `OAUTH_CLIENT_JSON`으로 배포합니다([5.1](#51-로그인-방식-선택)의 준비 단계). 이 경우 화면의 Google OAuth 클라이언트는 읽기 전용입니다. IAP에 맞춤 OAuth 클라이언트를 다는 방법(`--iap-oauth-client-json`)도 있지만, 도메인 제한 공유가 있으면 조직 밖 계정을 IAP 허용 목록에 넣을 수 없어 효과가 없습니다.
 
 대시보드 자체가 IAP 뒤에 배포된 경우(도메인 제한 공유와 `run.managed.requireInvokerIam`이 함께 있을 때, 배포 마지막에 안내): IAP 허용 목록이 곧 접근 목록입니다. ID/비밀번호 로그인은 쓸 수 없으므로 사람을 화면이나 `gcloud iap web add-iam-policy-binding`으로 추가합니다.
 
@@ -1161,7 +1165,7 @@ Caps API 프로젝트 하드 캡은 그 프로젝트의 모든 주체(서비스 
 # 1. 이미지 빌드
 gcloud artifacts repositories create ai-control-plane --repository-format=docker --location=REGION --project=PROJECT_ID
 gcloud builds submit --project=PROJECT_ID --region=REGION \
-  --tag REGION-docker.pkg.dev/PROJECT_ID/ai-control-plane/ai-control-plane:2.8.0 .
+  --tag REGION-docker.pkg.dev/PROJECT_ID/ai-control-plane/ai-control-plane:2.8.1 .
 
 # 2. 변수 파일 작성 후 적용 (terraform.tfvars는 Git 제외)
 cd terraform
@@ -1275,7 +1279,7 @@ bq update --time_partitioning_expiration 10368000 PROJECT_ID:ge_analytics.modela
 |---|---|
 | `deploy.sh`가 Cloud Build 단계에서 제한됨 | 스크립트는 전용 빌더 SA(`SERVICE_NAME-build`)로 리전 Cloud Build -> 글로벌 Cloud Build -> Cloud Shell/로컬 Docker 순서로 자동 전환합니다. 세 경로가 모두 막힌 환경이면 미리 빌드한 이미지를 `IMAGE`에 지정합니다. |
 | 로그인 브리지 IAP 권한 부여 실패 | 배포 마지막 **Google 로그인(IAP) 점검**에 거부된 항목과 이유가 나옵니다. 도메인 제한 공유가 `allAuthenticatedUsers`를 막으면 조직·관리자·프로젝트 구성원·Gemini Enterprise 사용자 도메인을 대신 허용합니다. 더 필요하면 설정 > 접근 제어 > Google 로그인에서 도메인을 추가하거나 `BRIDGE_MEMBERS="domain:example.com"`으로 지정합니다([5.4](#54-google-로그인이-iap-화면에서-막힐-때)). |
-| Google 로그인하면 Google의 "You don't have access" 화면 | IAP가 막은 것입니다. 그 계정(도메인)이 설정 > 접근 제어 > Google 로그인 목록에 있는지, 조직 밖 계정(다른 조직의 계열사, 협력사, 개인 Gmail)인지 확인합니다. 조직 밖 계정은 설정 > 접근 제어에서 Google OAuth 클라이언트를 연결하거나(재배포 없음) ID/비밀번호 계정을 줍니다([5.4](#54-google-로그인이-iap-화면에서-막힐-때)). 브라우저에 다른 Google 계정으로 로그인되어 있으면 로그인 화면의 **다른 Google 계정으로 로그인**을 누릅니다. |
+| Google 로그인하면 Google의 "You don't have access" 또는 `ServiceNotAllowed (application=995920231026)` 화면 | Cloud Run Google 관리형 IAP가 차단한 것입니다. (1) 브라우저에 다른 Google 계정이 기본 선택된 경우 로그인 화면의 **다른 Google 계정으로 로그인**을 누르고, (2) 같은 조직 계정이면 Workspace 관리 콘솔의 **앱 > 추가 Google 서비스 > 개별 제어가 없는 추가 서비스 액세스**가 켜져 있는지 확인합니다. (3) 외부 조직 계정이나 추가 서비스 차단을 우회하려면 `--oauth-client-json <FILE>`로 재배포하거나 `admin`(Secret Manager `ai-control-plane-admin-password`) 로그인 후 설정 > 접근 제어에서 Google OAuth 클라이언트를 연결합니다([5.4](#54-google-로그인이-iap-화면에서-막힐-때)). |
 | `--no-invoker-iam-check` 배포 실패 | 조직 정책이 비인증 진입을 막으면 스크립트가 자동으로 Direct Cloud Run IAP 모드로 전환해 배포합니다. |
 | IAP 배포 실패(조직 없는 프로젝트) | Cloud Run 콘솔의 보안 탭에서 IAP를 한 번 켠 뒤 다시 실행하거나 `ACCESS_MODE=password`를 씁니다. |
 | 로그인 후 "승인되지 않은 계정" | 관리자가 설정 > 액세스 제어에서 요청을 승인하거나 `ALLOWED_USERS`에 추가합니다. |

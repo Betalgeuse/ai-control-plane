@@ -28,6 +28,12 @@
 #                           --allowed-users)
 #   --org-name NAME         Organization display name (default: auto-detected from GCP Org / Project)
 #   --access-mode MODE      google | iap | password | google_oauth (default: google)
+#   --oauth-client-json FILE  Web application OAuth client JSON downloaded from Google Cloud Console. Sets
+#                           ACCESS_MODE=google_oauth automatically unless --access-mode iap is passed (stores
+#                           client_secret in Secret Manager only, never in deploy.*.env or logs; bypasses Cloud Run
+#                           managed IAP ServiceNotAllowed)
+#   --iap-oauth-client-json FILE  Web application OAuth client JSON wired directly into Cloud Run IAP via
+#                           `gcloud iap settings set` (secret never written to env files or logs)
 #   --service-name NAME     Cloud Run service name (default: ai-control-plane)
 #   --billing-account ID    Cloud Billing account ID to link if the project is unbilled
 #   --read-only             Skip IAM governance write roles (ENABLE_GOVERNANCE_ACTIONS=false)
@@ -115,6 +121,8 @@ CLI_ADMINS=""
 CLI_VIEWERS=""
 CLI_ORG_NAME=""
 CLI_ACCESS_MODE=""
+CLI_OAUTH_CLIENT_JSON=""
+CLI_IAP_OAUTH_CLIENT_JSON=""
 CLI_SERVICE_NAME=""
 CLI_BILLING_ACCOUNT=""
 CLI_READ_ONLY=""
@@ -147,6 +155,15 @@ PREFLIGHT_ONLY=0
 # Prints the comment block at the top of this file (every line after the shebang up to `set -euo pipefail`).
 usage() { awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"; exit "${1:-0}"; }
 need_arg() { [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || die "$1 needs a value"; }
+resolve_deploy_file() {
+  local p="$1" base="$INSTALL_GUIDE_REPORT_DIR"
+  [[ "$p" == ~/* ]] && p="${HOME}/${p#~/}"
+  if [[ "$p" != /* && -f "${base}/${p}" ]]; then
+    printf '%s' "${base}/${p}"
+  else
+    printf '%s' "$p"
+  fi
+}
 
 normalize_cli_args "$@"
 set -- ${NORMALIZED_ARGS[@]+"${NORMALIZED_ARGS[@]}"}
@@ -164,6 +181,8 @@ while [[ $# -gt 0 ]]; do
     --viewers|--viewer|--allowed-users) need_arg "$@"; CLI_VIEWERS="$2"; shift 2 ;;
     --org-name) need_arg "$@"; CLI_ORG_NAME="$2"; shift 2 ;;
     --access-mode) need_arg "$@"; CLI_ACCESS_MODE="$2"; shift 2 ;;
+    --oauth-client-json) need_arg "$@"; CLI_OAUTH_CLIENT_JSON="$(resolve_deploy_file "$2")"; shift 2 ;;
+    --iap-oauth-client-json) need_arg "$@"; CLI_IAP_OAUTH_CLIENT_JSON="$(resolve_deploy_file "$2")"; shift 2 ;;
     --service-name) need_arg "$@"; CLI_SERVICE_NAME="$2"; shift 2 ;;
     --billing-account) need_arg "$@"; CLI_BILLING_ACCOUNT="$2"; shift 2 ;;
     --read-only) CLI_READ_ONLY="1"; shift ;;
@@ -297,6 +316,15 @@ SCAN_ALL_PROJECTS="${SCAN_ALL_PROJECTS:-${AUTO_DISCOVER_PROJECTS:-}}"
 [[ -n "$CLI_VIEWERS" ]] && ALLOWED_USERS="$CLI_VIEWERS"
 [[ -n "$CLI_ORG_NAME" ]] && ORGANIZATION_NAME="$CLI_ORG_NAME"
 [[ -n "$CLI_ACCESS_MODE" ]] && ACCESS_MODE="$CLI_ACCESS_MODE"
+if [[ -n "$CLI_OAUTH_CLIENT_JSON" ]]; then
+  if [[ "$CLI_ACCESS_MODE" == "iap" ]]; then
+    IAP_OAUTH_CLIENT_JSON="$CLI_OAUTH_CLIENT_JSON"
+  else
+    OAUTH_CLIENT_JSON="$CLI_OAUTH_CLIENT_JSON"
+    ACCESS_MODE="google_oauth"
+  fi
+fi
+[[ -n "$CLI_IAP_OAUTH_CLIENT_JSON" ]] && IAP_OAUTH_CLIENT_JSON="$CLI_IAP_OAUTH_CLIENT_JSON"
 [[ -n "$CLI_SERVICE_NAME" ]] && SERVICE_NAME="$CLI_SERVICE_NAME"
 [[ -n "$CLI_BILLING_ACCOUNT" ]] && BILLING_ACCOUNT_ID="$CLI_BILLING_ACCOUNT"
 [[ "$CLI_READ_ONLY" == "1" ]] && ENABLE_GOVERNANCE_ACTIONS="false"
@@ -454,6 +482,7 @@ BRIDGE_MEMBERS="${BRIDGE_MEMBERS:-allAuthenticatedUsers}"
 GUEST_ACCESS="${GUEST_ACCESS:-false}"
 GUEST_REDACT_TERMS="${GUEST_REDACT_TERMS:-}"
 OAUTH_CLIENT_JSON="${OAUTH_CLIENT_JSON:-}"
+IAP_OAUTH_CLIENT_JSON="${IAP_OAUTH_CLIENT_JSON:-}"
 GOOGLE_OAUTH_CLIENT_ID="${GOOGLE_OAUTH_CLIENT_ID:-}"
 GOOGLE_OAUTH_REDIRECT_URI="${GOOGLE_OAUTH_REDIRECT_URI:-}"
 GOOGLE_OAUTH_START_URL="${GOOGLE_OAUTH_START_URL:-}"
@@ -500,8 +529,8 @@ CAPS_API_SERVICE="$(trim_ws "${CAPS_API_SERVICE:-gcp-ai-usage-caps-api}")"
 AUTO_UPGRADE_CAPS_API="$(trim_ws "${AUTO_UPGRADE_CAPS_API:-true}" | tr '[:upper:]' '[:lower:]')"
 # The Caps API release the hub auto-upgrade (maybe_upgrade_hub_caps_api) builds: a release tag AND the commit that tag
 # must be. Both are fixed in this file on purpose (no environment override): updating them is a reviewed change.
-readonly CAPS_UPGRADE_TAG="v1.7.0"
-readonly CAPS_UPGRADE_COMMIT="1d54f57ea866a8234aefbabe217ae4eb89bbebb5"
+readonly CAPS_UPGRADE_TAG="v1.7.1"
+readonly CAPS_UPGRADE_COMMIT="b885bee16905f46fc11eb75f013006d61960c8d9"
 case "$(trim_ws "${ROTATE_CAPS_API_KEY:-0}" | tr '[:upper:]' '[:lower:]')" in
   1|true|yes) ROTATE_CAPS_API_KEY=1 ;;
   *) ROTATE_CAPS_API_KEY=0 ;;
@@ -553,6 +582,7 @@ MAX_INSTANCES="${MAX_INSTANCES:-3}"
 # ---------------------------------------------------------------------------------- validation
 WHERE_LABEL="$( [[ -f "$CONFIG" ]] && basename "$CONFIG" || echo "--project" )"
 validate_project_id "$PROJECT_ID" "$WHERE_LABEL"
+export CLOUDSDK_CORE_PROJECT="$PROJECT_ID"
 [[ -z "$AUDIT_PROJECT" ]] || validate_project_id "$AUDIT_PROJECT" "${WHERE_LABEL} (AUDIT_PROJECT)"
 [[ -z "$BILLING_PROJECT_ID" ]] || validate_project_id "$BILLING_PROJECT_ID" "${WHERE_LABEL} (BILLING_PROJECT_ID)"
 [[ "$REGION" =~ ^[a-z]+-[a-z]+[0-9]+$ ]] || die "invalid REGION '${REGION}' (for example 'asia-northeast3'). A region, not a zone (asia-northeast3-a) or a multi-region (US, asia); list them: gcloud run regions list
@@ -654,10 +684,19 @@ if [[ ${#INHERITED_KEYS[@]} -gt 0 && "$DRY_RUN" != "1" && "$CONFIG_EXPLICIT" != 
 fi
 case "$ACCESS_MODE" in
   google|password) ;;
-  google_oauth) [[ -f "$OAUTH_CLIENT_JSON" ]] || die "ACCESS_MODE=google_oauth needs OAUTH_CLIENT_JSON (downloaded OAuth client JSON)" ;;
+  google_oauth)
+    if [[ -n "$OAUTH_CLIENT_JSON" && -f "$OAUTH_CLIENT_JSON" ]]; then
+      :
+    elif [[ -n "$GOOGLE_OAUTH_CLIENT_ID" ]]; then
+      [[ -z "$OAUTH_CLIENT_JSON" ]] || warn "OAUTH_CLIENT_JSON (${OAUTH_CLIENT_JSON}) not found locally; reusing existing GOOGLE_OAUTH_CLIENT_ID (${GOOGLE_OAUTH_CLIENT_ID}) and Secret Manager secret ${OAUTH_SECRET_NAME}"
+    else
+      die "ACCESS_MODE=google_oauth needs --oauth-client-json FILE (or OAUTH_CLIENT_JSON: downloaded Web application OAuth client JSON)"
+    fi ;;
   iap) [[ -n "$IAP_MEMBERS" ]] || die "ACCESS_MODE=iap needs IAP_MEMBERS (for example group:ai-governance@example.com)" ;;
   *) die "ACCESS_MODE must be google, google_oauth, iap or password" ;;
 esac
+[[ -z "$IAP_OAUTH_CLIENT_JSON" || -f "$IAP_OAUTH_CLIENT_JSON" ]] \
+  || die "IAP OAuth client JSON file not found: ${IAP_OAUTH_CLIENT_JSON}"
 case "$GUEST_ACCESS" in
   true)
     [[ "$ACCESS_MODE" != "iap" ]] || die "GUEST_ACCESS=true needs ACCESS_MODE google, google_oauth or password"
@@ -800,6 +839,48 @@ BRIDGE_SA_ID="${SERVICE_NAME:0:23}-signin"
 BRIDGE_SA="${BRIDGE_SA_ID}@${PROJECT_ID}.iam.gserviceaccount.com"
 guide_ctx project_number "$PROJECT_NUMBER"
 
+# Validate OAuth client JSON upfront (including in --preflight-only and --dry-run) without ever printing client_secret.
+OAUTH_CLIENT_ID=""
+if [[ "$ACCESS_MODE" == "google_oauth" && -n "$OAUTH_CLIENT_JSON" && -f "$OAUTH_CLIENT_JSON" ]]; then
+  _oauth_val_err="$(mktemp)"
+  _oauth_rc=0
+  OAUTH_CLIENT_ID="$(validate_oauth_client_json "$OAUTH_CLIENT_JSON" "${BASE_URL}/auth/google/callback" google_oauth 2>"$_oauth_val_err")" || _oauth_rc=$?
+  _oauth_err_msg=""
+  while IFS= read -r _oline; do
+    if [[ "$_oline" == WARN_URI\|* ]]; then
+      warn "OAuth client JSON is missing authorized redirect URI ${_oline#WARN_URI|} (add it in https://console.cloud.google.com/auth/clients?project=${PROJECT_ID}). [한국어 안내] OAuth 클라이언트의 승인된 리디렉션 URI에 ${_oline#WARN_URI|} 를 추가하세요."
+    elif [[ -n "$_oline" ]]; then
+      _oauth_err_msg="$_oline"
+    fi
+  done <"$_oauth_val_err"
+  rm -f "$_oauth_val_err"
+  [[ "$_oauth_rc" == "0" && -n "$OAUTH_CLIENT_ID" ]] || die "${_oauth_err_msg:-invalid OAuth client JSON: ${OAUTH_CLIENT_JSON}}"
+  info "validated Web OAuth client JSON: ${OAUTH_CLIENT_ID} (redirect URI: ${BASE_URL}/auth/google/callback; secret masked)"
+elif [[ "$ACCESS_MODE" == "google_oauth" && -n "$GOOGLE_OAUTH_CLIENT_ID" ]]; then
+  [[ "$GOOGLE_OAUTH_CLIENT_ID" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*\.apps\.googleusercontent\.com$ ]] \
+    || die "invalid GOOGLE_OAUTH_CLIENT_ID: must end with .apps.googleusercontent.com and contain only [A-Za-z0-9._-]"
+  OAUTH_CLIENT_ID="$GOOGLE_OAUTH_CLIENT_ID"
+fi
+if [[ -n "$GOOGLE_OAUTH_CLIENT_ID" && ! "$GOOGLE_OAUTH_CLIENT_ID" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*\.apps\.googleusercontent\.com$ ]]; then
+  die "invalid GOOGLE_OAUTH_CLIENT_ID: must end with .apps.googleusercontent.com and contain only [A-Za-z0-9._-]"
+fi
+if [[ -n "$IAP_OAUTH_CLIENT_JSON" ]]; then
+  _iap_val_err="$(mktemp)"
+  _iap_rc=0
+  _iap_cid="$(validate_oauth_client_json "$IAP_OAUTH_CLIENT_JSON" "" iap 2>"$_iap_val_err")" || _iap_rc=$?
+  _iap_err_msg=""
+  while IFS= read -r _iline; do
+    if [[ "$_iline" == WARN_URI\|* ]]; then
+      warn "IAP OAuth client JSON is missing Cloud Run IAP redirect URI ${_iline#WARN_URI|} (add it in Google Cloud Console > Auth > Clients). [한국어 안내] IAP OAuth 클라이언트의 승인된 리디렉션 URI에 ${_iline#WARN_URI|} 를 추가하세요."
+    elif [[ -n "$_iline" ]]; then
+      _iap_err_msg="$_iline"
+    fi
+  done <"$_iap_val_err"
+  rm -f "$_iap_val_err"
+  [[ "$_iap_rc" == "0" && -n "$_iap_cid" ]] || die "${_iap_err_msg:-invalid IAP OAuth client JSON: ${IAP_OAUTH_CLIENT_JSON}}"
+  info "validated custom IAP OAuth client JSON: ${_iap_cid} (secret masked)"
+fi
+
 NEED_BUILD=0; [[ -z "$IMAGE" ]] && NEED_BUILD=1
 NEED_SINK=0; [[ "$CREATE_LOG_SINK" == "true" ]] && NEED_SINK=1
 NEED_IAP=0; [[ "$ACCESS_MODE" == "google" || "$ACCESS_MODE" == "iap" ]] && NEED_IAP=1
@@ -936,6 +1017,11 @@ PREFLIGHT_NEEDED_SAS="$SA_EMAIL"
 [[ "$ACCESS_MODE" == "google" ]] && PREFLIGHT_NEEDED_SAS="${PREFLIGHT_NEEDED_SAS},${BRIDGE_SA}"
 [[ -z "$IMAGE" ]] && PREFLIGHT_NEEDED_SAS="${PREFLIGHT_NEEDED_SAS},${BUILD_SA}"
 preflight_org_policies "$PROJECT_ID" "$REGION" "$DATASET_LOCATION"
+# Cloud Run managed IAP ServiceNotAllowed (application=995920231026) preflight check (read-only; runs in both
+# --preflight-only and install so operators see the Redirect URI, Console link, and --oauth-client-json command early).
+IAP_ORG_DOMAIN="$(iap_org_domain "$PROJECT_ID")"
+preflight_iap_signin_risk "$PROJECT_ID" "$PROJECT_NUMBER" "$REGION" "$SERVICE_NAME" "$ACCESS_MODE" "$BASE_URL" \
+  "$ACCOUNT" "$ADMIN_EMAILS" "$ALLOWED_USERS"
 # Linked projects (--link-projects): access, organization and perimeter of each one (warnings, never a stop).
 preflight_linked_projects "$PROJECT_ID" "$ACCOUNT" "$SA_EMAIL" "${SCAN_PROJECTS:-}"
 preflight_finish
@@ -1950,33 +2036,28 @@ if [[ "$ACCESS_MODE" == "google" ]]; then
 fi
 SECRETS="SESSION_SECRET=${SESSION_SECRET_NAME}:latest"
 
-OAUTH_CLIENT_ID=""
 if [[ "$ACCESS_MODE" == "google_oauth" ]]; then
-  OAUTH_CLIENT_ID="$(python3 - "$OAUTH_CLIENT_JSON" "$BASE_URL" <<'PY'
-import json, sys
-body = json.load(open(sys.argv[1])).get("web")
-if not body:
-    sys.exit("the client JSON is not a 'Web application' OAuth client")
-if not body.get("client_secret"):
-    sys.exit("the client JSON has no client_secret (download it right after creating the client)")
-expected = sys.argv[2] + "/auth/google/callback"
-if expected not in (body.get("redirect_uris") or []):
-    print("warning: add %s as an authorized redirect URI of the OAuth client" % expected, file=sys.stderr)
-print(body["client_id"])
-PY
-)"
-  info "OAuth client ${OAUTH_CLIENT_ID}"
-  ensure_secret_created "$OAUTH_SECRET_NAME" "$PROJECT_ID" "$REGION"
-  if [[ "$DRY_RUN" == "1" ]]; then
-    info "[dry-run] add the client secret from ${OAUTH_CLIENT_JSON} as a new version of ${OAUTH_SECRET_NAME}"
+  if [[ -n "$OAUTH_CLIENT_JSON" && -f "$OAUTH_CLIENT_JSON" ]]; then
+    info "OAuth client ${OAUTH_CLIENT_ID} (direct Google OAuth; bypassing Cloud Run managed IAP)"
+    ensure_secret_created "$OAUTH_SECRET_NAME" "$PROJECT_ID" "$REGION"
+    if [[ "$DRY_RUN" == "1" ]]; then
+      info "[dry-run] add the client secret from ${OAUTH_CLIENT_JSON} as a new version of ${OAUTH_SECRET_NAME} (secret masked)"
+    else
+      _OAUTH_VAL="$(python3 -c 'import json,sys; sys.stdout.write(json.load(open(sys.argv[1], encoding="utf-8"))["web"]["client_secret"])' "$OAUTH_CLIENT_JSON")"
+      add_secret_version "$OAUTH_SECRET_NAME" "$_OAUTH_VAL"
+      unset _OAUTH_VAL
+    fi
+    run retry gcloud secrets add-iam-policy-binding "$OAUTH_SECRET_NAME" --project "$PROJECT_ID" \
+      --member "serviceAccount:${SA_EMAIL}" --role roles/secretmanager.secretAccessor --condition=None >/dev/null
+    SECRETS="${SECRETS},GOOGLE_OAUTH_CLIENT_SECRET=${OAUTH_SECRET_NAME}:latest"
+  elif [[ -n "$OAUTH_CLIENT_ID" ]] && { [[ "$DRY_RUN" == "1" ]] || gcloud secrets describe "$OAUTH_SECRET_NAME" --project "$PROJECT_ID" >/dev/null 2>&1; }; then
+    info "OAuth client ${OAUTH_CLIENT_ID} (reusing Secret Manager secret ${OAUTH_SECRET_NAME})"
+    run retry gcloud secrets add-iam-policy-binding "$OAUTH_SECRET_NAME" --project "$PROJECT_ID" \
+      --member "serviceAccount:${SA_EMAIL}" --role roles/secretmanager.secretAccessor --condition=None >/dev/null
+    SECRETS="${SECRETS},GOOGLE_OAUTH_CLIENT_SECRET=${OAUTH_SECRET_NAME}:latest"
   else
-    _OAUTH_VAL="$(python3 -c 'import json,sys; sys.stdout.write(json.load(open(sys.argv[1]))["web"]["client_secret"])' "$OAUTH_CLIENT_JSON")"
-    add_secret_version "$OAUTH_SECRET_NAME" "$_OAUTH_VAL"
-    unset _OAUTH_VAL
+    die "ACCESS_MODE=google_oauth requires --oauth-client-json FILE or an existing Secret Manager secret ${OAUTH_SECRET_NAME}"
   fi
-  run retry gcloud secrets add-iam-policy-binding "$OAUTH_SECRET_NAME" --project "$PROJECT_ID" \
-    --member "serviceAccount:${SA_EMAIL}" --role roles/secretmanager.secretAccessor --condition=None >/dev/null
-  SECRETS="${SECRETS},GOOGLE_OAUTH_CLIENT_SECRET=${OAUTH_SECRET_NAME}:latest"
 elif [[ -n "$GOOGLE_OAUTH_CLIENT_ID" ]] && gcloud secrets describe "$OAUTH_SECRET_NAME" --project "$PROJECT_ID" >/dev/null 2>&1; then
   info "OAuth client ${GOOGLE_OAUTH_CLIENT_ID} (using Secret Manager secret ${OAUTH_SECRET_NAME})"
   run retry gcloud secrets add-iam-policy-binding "$OAUTH_SECRET_NAME" --project "$PROJECT_ID" \
@@ -2127,7 +2208,7 @@ add_env BILLING_ACCOUNT_ID "$BILLING_ACCOUNT_ID"
 add_env AI_DEFAULT_MODEL "$AI_DEFAULT_MODEL"
 add_env AI_LOCATION "$AI_LOCATION"
 add_env ALLOWED_USERS "$ALLOWED_USERS"
-add_env GOOGLE_OAUTH_CLIENT_ID "$GOOGLE_OAUTH_CLIENT_ID"
+[[ "$ACCESS_MODE" == "google_oauth" ]] || add_env GOOGLE_OAUTH_CLIENT_ID "$GOOGLE_OAUTH_CLIENT_ID"
 add_env GOOGLE_OAUTH_REDIRECT_URI "$GOOGLE_OAUTH_REDIRECT_URI"
 add_env GOOGLE_OAUTH_START_URL "$GOOGLE_OAUTH_START_URL"
 add_env OAUTH_CONNECT_SECRET "$OAUTH_CONNECT_SECRET"   # secret for an OAuth client connected in Settings > Access control
@@ -2149,7 +2230,7 @@ add_env TELEMETRY_DATASET "$TELEMETRY_DATASET"
 add_env TELEMETRY_DATASET_LOCATION "$DATASET_LOCATION"   # routed telemetry stays in the allowed region
 # Primary domain of the project's organization: IAP's Google-managed OAuth client admits only its accounts, so the
 # sign-in bridge allows it and the sign-in page names it. Empty when the organization cannot be read.
-IAP_ORG_DOMAIN="$(iap_org_domain "$PROJECT_ID")"
+[[ -n "$IAP_ORG_DOMAIN" ]] || IAP_ORG_DOMAIN="$(iap_org_domain "$PROJECT_ID")"
 [[ -n "$IAP_ORG_DOMAIN" ]] && info "organization domain: ${IAP_ORG_DOMAIN}"
 add_env IAP_ORG_DOMAIN "$IAP_ORG_DOMAIN"
 # --set-env-vars / --set-secrets replace every variable of the service (that is how settings of earlier releases go
@@ -2262,16 +2343,27 @@ ${err_tail}
     - Direct VPC / Shared VPC를 계속 사용한다면 서브넷 IP 여유(/26 이상) 및 Cloud Run 서비스 에이전트(${RUN_SERVICE_AGENT})의 roles/compute.networkUser 권한을 확인하세요."
 }
 
-# Runs `gcloud run deploy` capturing output to LOG_FILE. If Cloud Run fails with a transient
-# 'Failed to prepare network interface' error, prints a clear English+Korean hint, waits 15s,
-# and retries once. If the retry still fails with the same error, stops immediately instead of
-# triggering misleading access-mode fallbacks.
+# Runs `gcloud run deploy` capturing output to LOG_FILE.
+# 1) Retries transient SERVICE_DISABLED API activation propagation errors (10s -> 20s -> 30s) on brand-new projects.
+# 2) If Cloud Run fails with a transient 'Failed to prepare network interface' error, prints a clear English+Korean
+#    hint, waits 15s, and retries once (stopping immediately if the retry still fails with the same error).
 run_gcloud_deploy_with_nic_retry() {
-  local log_file="$1"
+  local log_file="$1" sd_attempt wait_s
+  local -a sd_waits=(10 20 30)
   shift
-  if gcloud run deploy "$@" 2>&1 | tee "$log_file"; then
-    return 0
-  fi
+  for sd_attempt in 1 2 3 4; do
+    if gcloud run deploy "$@" 2>&1 | tee "$log_file"; then
+      [[ $sd_attempt -eq 1 ]] || guide_auto "Cloud Run API 활성화 전파 지연(SERVICE_DISABLED): $((sd_attempt - 1))회 자동 재시도 후 배포 성공"
+      return 0
+    fi
+    if [[ $sd_attempt -lt 4 ]] && is_service_disabled_error "$log_file"; then
+      wait_s="${sd_waits[$((sd_attempt - 1))]}"
+      warn "Cloud Run API activation still propagating (SERVICE_DISABLED, attempt ${sd_attempt}/4); retrying in ${wait_s}s..."
+      _retry_sleep "$wait_s"
+      continue
+    fi
+    break
+  done
   if is_transient_network_interface_error "$log_file"; then
     warn "Cloud Run hit a transient 'Failed to prepare network interface' error; retrying once in 15s..."
     warn "  Hint: If your project uses VPC-SC Ingress exceptions instead of Direct VPC, re-run with --vpc-network none."
@@ -2393,6 +2485,9 @@ case "$ACCESS_MODE" in
     if [[ "$BRIDGE_READY" == "1" ]]; then
       run retry gcloud run services add-iam-policy-binding "$BRIDGE_NAME" --project "$PROJECT_ID" --region "$REGION" \
         --member "serviceAccount:${IAP_AGENT}" --role roles/run.invoker --condition=None >/dev/null
+      if [[ -n "$IAP_OAUTH_CLIENT_JSON" ]]; then
+        configure_iap_custom_oauth "$PROJECT_ID" "$REGION" "$BRIDGE_NAME" "$IAP_OAUTH_CLIENT_JSON" || true
+      fi
       # Who may pass IAP to sign in (organization-wide; the dashboard approves people). Refusals are reported, and the
       # dashboard's service account may update the policy when administrators approve accounts later. Accounts outside
       # the organization need an OAuth client made in the console and connected in Settings > Access control (no
@@ -2438,6 +2533,9 @@ case "$ACCESS_MODE" in
     fi
     run retry gcloud run services add-iam-policy-binding "$SERVICE_NAME" --project "$PROJECT_ID" --region "$REGION" \
       --member "serviceAccount:${IAP_AGENT}" --role roles/run.invoker --condition=None >/dev/null
+    if [[ -n "$IAP_OAUTH_CLIENT_JSON" ]]; then
+      configure_iap_custom_oauth "$PROJECT_ID" "$REGION" "$SERVICE_NAME" "$IAP_OAUTH_CLIENT_JSON" || true
+    fi
     configure_iap_access "$PROJECT_ID" "$PROJECT_NUMBER" "$REGION" "$SERVICE_NAME" gate "$IAP_MEMBERS"
     grant_iap_admin_on_service "$SERVICE_NAME"
     if [[ "$DRY_RUN" != "1" ]] && ! probe_iap_bridge_ready "$BASE_URL"; then
@@ -2566,6 +2664,7 @@ case "$EFFECTIVE_ACCESS_MODE" in
       EFFECTIVE_ACCESS_MODE="password"
       info "Dashboard URL : ${BASE_URL}/login (ID/Password sign-in: account 'admin'; Google sign-in bridge unavailable)"
     fi ;;
+  google_oauth) info "Dashboard URL : ${BASE_URL}/login (Direct Google OAuth: ${OAUTH_CLIENT_ID}; admins: ${ADMIN_EMAILS:-built-in 'admin'}${ALLOWED_USERS:+, viewers: $ALLOWED_USERS})" ;;
   *) info "Dashboard URL : ${BASE_URL}/login (${ADMIN_EMAILS})" ;;
 esac
 if [[ "$EFFECTIVE_ACCESS_MODE" != "iap" ]]; then

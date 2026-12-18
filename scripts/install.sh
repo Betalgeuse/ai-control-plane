@@ -97,6 +97,11 @@ Options
 
   Passed to scripts/deploy.sh (see scripts/deploy.sh --help) and saved for later runs:
   --access-mode MODE  --org-name NAME  --service-name NAME  --billing-account ID
+  --oauth-client-json FILE            Web application OAuth client JSON downloaded from Google Cloud Console.
+                                      Automatically sets --access-mode google_oauth (bypassing Cloud Run managed IAP
+                                      ServiceNotAllowed) unless --access-mode iap is explicitly passed (secret goes to
+                                      Secret Manager only, never into deploy.*.env or logs)
+  --iap-oauth-client-json FILE        Web application OAuth client JSON wired into Cloud Run IAP (gcloud iap settings set)
   --dataset NAME  --dataset-location LOC  --ge-locations LIST
   --vpc-network NAME  --vpc-subnet NAME  --vpc-egress MODE  ("none" clears --vpc-network/--vpc-subnet)
   --read-only | --no-read-only  --[no-]data-access-logs  --[no-]log-prompts
@@ -223,6 +228,9 @@ CLI_LINK_PROJECTS=""
 CLI_REGION=""
 CLI_ADMINS=""
 CLI_VIEWERS=""
+CLI_ACCESS_MODE=""
+CLI_OAUTH_CLIENT_JSON=""
+CLI_IAP_OAUTH_CLIENT_JSON=""
 CLI_VPC_NETWORK_NONE=0
 CLI_VPC_SUBNET_EXPLICIT=0
 NEW_DEPLOYMENT=0
@@ -234,6 +242,15 @@ SAVE_VALS=()
 
 need_val() { [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || die "$1 needs a value"; }
 lower_trim() { trim_ws "${1:-}" | tr '[:upper:]' '[:lower:]'; }
+resolve_cli_file() {
+  local p="$1" base="${INSTALL_GUIDE_REPORT_DIR:-$PWD}"
+  [[ "$p" == ~/* ]] && p="${HOME}/${p#~/}"
+  if [[ "$p" != /* && -f "${base}/${p}" ]]; then
+    printf '%s' "${base}/${p}"
+  else
+    printf '%s' "$p"
+  fi
+}
 # one_of FLAG VALUE CHOICE...: values of these flags are saved to deploy.<project>.env, which deploy.sh sources.
 one_of() {
   local flag="$1" value="$2" choice
@@ -290,7 +307,16 @@ while [[ $# -gt 0 ]]; do
     # Deploy settings with a value.
     --access-mode)
       need_val "$@"; one_of "$1" "$2" google google_oauth iap password
+      CLI_ACCESS_MODE="$2"
       save_setting ACCESS_MODE "$2"; EXTRA_ARGS+=("$1" "$2"); shift 2 ;;
+    --oauth-client-json)
+      need_val "$@"
+      CLI_OAUTH_CLIENT_JSON="$(resolve_cli_file "$2")"
+      EXTRA_ARGS+=("--oauth-client-json" "$CLI_OAUTH_CLIENT_JSON"); shift 2 ;;
+    --iap-oauth-client-json)
+      need_val "$@"
+      CLI_IAP_OAUTH_CLIENT_JSON="$(resolve_cli_file "$2")"
+      EXTRA_ARGS+=("--iap-oauth-client-json" "$CLI_IAP_OAUTH_CLIENT_JSON"); shift 2 ;;
     --org-name) need_val "$@"; save_setting ORGANIZATION_NAME "$2"; EXTRA_ARGS+=("$1" "$2"); shift 2 ;;
     --billing-account) need_val "$@"; save_setting BILLING_ACCOUNT_ID "$2"; EXTRA_ARGS+=("$1" "$2"); shift 2 ;;
     --vpc-network)
@@ -374,6 +400,13 @@ while [[ $# -gt 0 ]]; do
     *) echo "unknown argument: $1" >&2; show_install_help 2 ;;
   esac
 done
+
+# When --oauth-client-json is passed without --access-mode iap, automatically use direct Google OAuth (google_oauth)
+# and save only the file path / mode in deploy.<project>.env (never raw client_secret contents).
+if [[ -n "$CLI_OAUTH_CLIENT_JSON" && "$CLI_ACCESS_MODE" != "iap" ]]; then
+  save_setting ACCESS_MODE google_oauth
+  save_setting OAUTH_CLIENT_JSON "$CLI_OAUTH_CLIENT_JSON"
+fi
 
 if [[ "$PREFLIGHT_ONLY" == "1" ]]; then
   guide_mode preflight

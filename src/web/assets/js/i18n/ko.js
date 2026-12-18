@@ -5566,6 +5566,15 @@ const KO = {
   "{access} is removed now (deny policy) and restored automatically when the settlement period resets.": "{access}를 지금 제거(거부 정책)하고 정산 기간이 초기화되면 자동으로 복원합니다.",
   "{access} stays on until {time} ({relative}), even above the cap, and a suspended user is restored now. The allow rule then ends by itself and the default cap applies again. To end it earlier, select Revoke next to the user.": "한도를 초과해도 {time}({relative})까지 {access}가 유지되며, 정지된 사용자는 지금 복원됩니다. 이후 허용 규칙은 자동 종료되고 기본 한도가 다시 적용됩니다. 더 일찍 종료하려면 사용자 옆의 취소를 선택하세요.",
   "{email}: {n} project caps": "{email}: 프로젝트 한도 {n}개",
+  "Switch Google account": "다른 Google 계정으로 로그인",
+  "Cloud Run initial admin password": "Cloud Run 초기 admin 비밀번호 확인",
+  "On Cloud Run, the default initial password is disabled. Sign in as admin with the one-time password stored in Secret Manager (ai-control-plane-admin-password):": "Cloud Run에서는 기본 초기 비밀번호가 비활성화되어 있습니다. Secret Manager(ai-control-plane-admin-password)에 저장된 1회용 비밀번호로 admin 로그인하세요:",
+  "Google sign-in blocked (ServiceNotAllowed)?": "Google 로그인이 차단되나요? (ServiceNotAllowed)",
+  "Cloud Run Google-managed IAP (application=995920231026) blocks sign-in for external accounts or when additional Google services are restricted.": "Cloud Run Google 관리형 IAP(application=995920231026)는 외부 조직 계정이거나 추가 Google 서비스가 제한된 경우 로그인을 차단합니다.",
+  "Sign in with an {domain} organization account, or select \"Switch Google account\" above.": "{domain} 조직 계정으로 로그인하거나 위의 '다른 Google 계정으로 로그인'을 선택하세요.",
+  "Sign in with an organization Google account for this project, or select \"Switch Google account\" above.": "이 프로젝트의 조직 Google 계정으로 로그인하거나 위의 '다른 Google 계정으로 로그인'을 선택하세요.",
+  "Workspace admin: enable Apps > Additional Google services > Access to additional services without individual control.": "Workspace 관리자: 앱 > 추가 Google 서비스 > 개별 제어가 없는 추가 서비스 액세스를 사용 설정하세요.",
+  "Or sign in above as admin using the one-time password from Secret Manager (ai-control-plane-admin-password), then connect a Google OAuth client under Settings > Access control.": "또는 위에서 Secret Manager(ai-control-plane-admin-password)의 1회용 비밀번호로 admin 로그인한 뒤 설정 > 접근 제어에서 Google OAuth 클라이언트를 연결하세요.",
 };
 
 export default KO;

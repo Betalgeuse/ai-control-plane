@@ -101,6 +101,37 @@ def _routing_dataset(ctx):
     return routing.policy(ctx.settings)["dataset"]
 
 
+def _routing_dataset_location(ctx):
+    """Configured BigQuery location for telemetry_routed (settings or TELEMETRY_DATASET_LOCATION env), or None."""
+    loc = str(routing.policy(ctx.settings).get("datasetLocation") or "").strip()
+    if loc:
+        return loc
+    env = getattr(getattr(ctx, "app", None), "environ", None) or {}
+    return str(env.get("TELEMETRY_DATASET_LOCATION") or "").strip() or None
+
+
+def _routing_dataset_exists(ctx, project, dataset, max_datasets_per_project):
+    """Checks whether the lazily-created routing dataset exists on live GCP without emitting 404 WARNINGs.
+    Returns True if present, False if confirmed absent, or None if indeterminate."""
+    cache = getattr(getattr(ctx, "app", None), "cache", None)
+    if cache is not None and max_datasets_per_project > 0:
+        hit, data = cache.get(("bq_datasets", project, max_datasets_per_project))
+        if hit and isinstance(data, dict) and not data.get("nextPageToken"):
+            ds_ids = {((item or {}).get("datasetReference") or {}).get("datasetId") or ""
+                      for item in (data.get("datasets") or [])}
+            return dataset in ds_ids
+    try:
+        ctx.rest("GET", "https://bigquery.googleapis.com/bigquery/v2/projects/%s/datasets/%s" % (project, dataset),
+                 timeout=8, quiet_statuses=(404,))
+        return True
+    except GcpError as err:
+        if err.kind == "not_found":
+            return False
+        return None
+    except Exception:  # pylint: disable=broad-except
+        return None
+
+
 def _explicit_datasets(ctx):
     out = {(ctx.project, ctx.audit_dataset), (ctx.project, _routing_dataset(ctx))}
     central = getattr(ctx, "central_audit_project", "")
@@ -196,6 +227,7 @@ def _discover_tables(ctx, connectors_by_table, schemas_out):
     disc = _tcfg(ctx.settings, "discovery")
     explicit = _explicit_datasets(ctx)
     routing_ds = _routing_dataset(ctx)
+    routing_loc = _routing_dataset_location(ctx)
     pairs = discover_datasets(ctx)
     if not pairs:
         return None
@@ -203,9 +235,19 @@ def _discover_tables(ctx, connectors_by_table, schemas_out):
 
     def scan_dataset(project, dataset):
         is_explicit = (project, dataset) in explicit
+        is_routing = (project == ctx.project and dataset == routing_ds)
         label = "bigquery:%s" % dataset if project == ctx.project else "bigquery:%s.%s" % (project, dataset)
+        if is_routing and live:
+            exists = _routing_dataset_exists(ctx, project, dataset, disc["max_datasets_per_project"])
+            if exists is False:
+                LOG.debug("skipping uncreated routing dataset %s.%s", project, dataset)
+                return {"tables": [], "schemas": {}}
         try:
-            groups = ctx.registry.tables(project, dataset, ctx.quota_project, ctx.max_bytes)
+            if is_routing and getattr(ctx.registry, "_supports_query_opts", False):
+                groups = ctx.registry.tables(project, dataset, ctx.quota_project, ctx.max_bytes,
+                                             location=routing_loc, quiet_not_found=True)
+            else:
+                groups = ctx.registry.tables(project, dataset, ctx.quota_project, ctx.max_bytes)
         except GcpError as err:
             if is_explicit and dataset != routing_ds:
                 ctx.warn_error(label, err, "BigQuery dataset %s" % dataset)

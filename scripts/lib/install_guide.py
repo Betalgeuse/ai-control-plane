@@ -590,6 +590,7 @@ def owner_label(owner: str, lang: str = "ko") -> str:
 # ---------------------------------------------------------------------------------------------------- masking
 _SECRET_RES = [
     (re.compile(r"gcpai_[A-Za-z0-9_\-]{6,}"), "gcpai_****"),
+    (re.compile(r"GOCSPX-[0-9A-Za-z_\-]{10,}"), "GOCSPX-****"),
     (re.compile(r"AIza[0-9A-Za-z_\-]{20,}"), "AIza****"),
     (re.compile(r"ya29\.[0-9A-Za-z_\-.]+"), "ya29.****"),
     (re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._\-~+/=]{8,}"), r"\1****"),
@@ -955,6 +956,19 @@ STATUS_TEXT = {
 }
 
 
+_RUNTIME_UNVERIFIED_RE = re.compile(
+    r"VPC\s*서비스\s*제어|VPC[- ]?SC|service\s*perimeter|access[- ]context[- ]manager|"
+    r"연결\s*프로젝트|linked\s*project|런타임|runtime",
+    re.I,
+)
+
+
+def _is_runtime_unverified(item: dict) -> bool:
+    """True for unverified items that still matter at runtime even after a successful install (e.g. VPC-SC)."""
+    blob = "%s %s" % (item.get("text", ""), item.get("how", ""))
+    return bool(_RUNTIME_UNVERIFIED_RE.search(blob))
+
+
 def _now():
     return _dt.datetime.now()
 
@@ -1040,8 +1054,9 @@ def build_model(st: dict, exit_code: int, lang: str = "ko") -> dict:
     status_text = STATUS_TEXT[key][li].format(n=n_block if "blocked" in key else n_warn)
     unverified = [{"text": mask(u.get("text", "")), "how": mask(u.get("how", ""))} for u in st.get("unverified") or []]
     if exit_code == 0 and mode == "install":
-        # The install went through: what the pre-install checks could not decide did not stop it.
-        unverified = []
+        # Install-time checks (caller roles, billing, region) were proven by the finished install, but runtime-relevant
+        # items (such as VPC-SC perimeter membership or linked-project visibility) stay visible as informational notes.
+        unverified = [u for u in unverified if _is_runtime_unverified(u)]
     if unverified:
         if key == "pf_ok":
             key = "pf_warn"
@@ -1267,12 +1282,22 @@ def render_markdown(m: dict, lang: str = "ko") -> str:
         out += ["- %s" % w for w in m["warnings"]]
         out.append("")
     if m.get("unverified"):
-        out.append("## %s" % T("확인하지 못한 항목 (통과로 보지 않음)", "Could not be verified (not counted as passed)"))
-        out.append("")
-        out.append(T("아래 항목은 설치 계정의 조회 권한이 없거나 응답이 없어 판정하지 못했습니다. 설치는 시도할 수 있지만, 해당 제약이 실제로 "
-                     "걸려 있으면 설치 중 그 단계에서 멈춥니다. '확인 방법'으로 미리 확인하세요.",
-                     "These checks could not be decided (no read access or no answer). The install can be tried, but stops "
-                     "at that step if the restriction really applies. Verify them first."))
+        runtime_note = (m["exit_code"] == 0 and m["mode"] == "install")
+        if runtime_note:
+            out.append("## %s" % T("확인하지 못한 항목 (런타임 참고)", "Unverified items (runtime notes)"))
+            out.append("")
+            out.append(T("설치는 완료되었지만, 아래 항목은 조회 권한이 없어 설치 전 확인하지 못했습니다. 런타임 동작(예: VPC-SC 경계 차단, "
+                         "연결 프로젝트 데이터 수집)에 영향을 줄 수 있으므로 '확인 방법'으로 확인하세요.",
+                         "The install completed, but these checks could not be verified (no read access). They may "
+                         "still affect runtime behavior (such as VPC-SC perimeter denials or linked-project reads); "
+                         "verify them with the commands below."))
+        else:
+            out.append("## %s" % T("확인하지 못한 항목 (통과로 보지 않음)", "Could not be verified (not counted as passed)"))
+            out.append("")
+            out.append(T("아래 항목은 설치 계정의 조회 권한이 없거나 응답이 없어 판정하지 못했습니다. 설치는 시도할 수 있지만, 해당 제약이 실제로 "
+                         "걸려 있으면 설치 중 그 단계에서 멈춥니다. '확인 방법'으로 미리 확인하세요.",
+                         "These checks could not be decided (no read access or no answer). The install can be tried, but stops "
+                         "at that step if the restriction really applies. Verify them first."))
         out.append("")
         for u in m["unverified"]:
             out.append("- %s" % u["text"])
@@ -1379,17 +1404,26 @@ def render_markdown(m: dict, lang: str = "ko") -> str:
 
 
 def _short(text: str, width: int = 110) -> str:
-    """First sentence (up to the first '. ' / ': ' / '다. ') of TEXT, ending with '…' when it is longer than WIDTH."""
+    """First sentence (up to the first top-level '. ' / ': ' / '다. ') of TEXT, keeping parentheses balanced and
+    ending with '…' when it is longer than WIDTH."""
     text = " ".join(str(text or "").split())
-    m = re.search(r"(다\.|\.|:)(\s|$)", text)
-    if m and m.end() >= 20:
+    for m in re.finditer(r"(다\.|\.|:)(\s|$)", text):
+        if m.end() < 20:
+            continue
+        prefix = text[:m.start()]
+        if prefix.count("(") > prefix.count(")"):
+            continue
         first = text[:m.start() + len(m.group(1))].rstrip(":")
-        text = first if len(first) < len(text) else text
+        if len(first) < len(text):
+            text = first
+        break
     if len(text) > width:
         cut = text[:width - 1]
         if " " in cut[width // 2:]:
             cut = cut[:cut.rindex(" ")]
-        text = cut.rstrip(" ,·(") + "…"
+        cut = cut.rstrip(" ,·(:")
+        unclosed = max(0, cut.count("(") - cut.count(")"))
+        text = cut + "…" + (")" * unclosed)
     return text
 
 
@@ -1427,7 +1461,10 @@ def render_box(m: dict, path: str, lang: str = "ko") -> str:
         if len(m["warnings"]) > 4:
             out.append(_more(len(m["warnings"]) - 4, lang))
     if m.get("unverified"):
-        out.append("  %s (%d)" % (T("확인하지 못한 항목(통과 아님)", "Could not be verified"), len(m["unverified"])))
+        unv_heading = (T("확인하지 못한 항목(런타임 참고)", "Unverified (runtime notes)")
+                       if (m["exit_code"] == 0 and m["mode"] == "install")
+                       else T("확인하지 못한 항목(통과 아님)", "Could not be verified"))
+        out.append("  %s (%d)" % (unv_heading, len(m["unverified"])))
         for u in m["unverified"][:4]:
             out.append("   · %s" % _short(u["text"]))
         if len(m["unverified"]) > 4:

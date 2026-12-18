@@ -470,7 +470,7 @@ class Gcp:
         return out
 
     def query(self, sql, params=None, *, quota_project, module, max_bytes, max_rows=None,
-              timeout=QUERY_TIMEOUT_SECONDS):
+              timeout=QUERY_TIMEOUT_SECONDS, location=None, quiet_not_found=False):
         """Runs a parameterized query. Returns a QueryResult. Raises GcpError."""
         from google.api_core import exceptions as gexc
         from google.cloud import bigquery
@@ -488,7 +488,10 @@ class Gcp:
         )
         job = None
         try:
-            job = client.query(sql, job_config=job_config, timeout=30)
+            qkwargs = {"job_config": job_config, "timeout": 30}
+            if location:
+                qkwargs["location"] = location
+            job = client.query(sql, **qkwargs)
             rows_iter = job.result(timeout=timeout, max_results=max_rows)
             schema = [(f.name, f.field_type) for f in (rows_iter.schema or [])]
             rows = [dict(row.items()) for row in rows_iter]
@@ -502,7 +505,7 @@ class Gcp:
                     pass
             raise GcpError("timeout", message="query timed out")
         except gexc.GoogleAPICallError as err:
-            raise _classify_api_error(err, module)
+            raise _classify_api_error(err, module, quiet_not_found=quiet_not_found)
         except GcpError:
             raise
         except Exception as err:  # pylint: disable=broad-except
@@ -578,7 +581,7 @@ class QueryResult:
         self.total_rows = total_rows
 
 
-def _classify_api_error(err, module):
+def _classify_api_error(err, module, quiet_not_found=False):
     status = getattr(err, "code", None)
     message = str(getattr(err, "message", "") or "")[:500]
     reasons = []
@@ -586,11 +589,16 @@ def _classify_api_error(err, module):
         if isinstance(item, dict) and item.get("reason"):
             reasons.append(str(item["reason"]))
     reason = ",".join(reasons)
-    LOG.warning("bigquery error module=%s status=%s reason=%s message=%s", module, status, reason,
-                log_safe(message))
+    is_not_found = (status == 404 or "notFound" in reason)
+    if quiet_not_found and is_not_found:
+        LOG.debug("bigquery not_found module=%s status=%s reason=%s message=%s", module, status, reason,
+                  log_safe(message))
+    else:
+        LOG.warning("bigquery error module=%s status=%s reason=%s message=%s", module, status, reason,
+                    log_safe(message))
     if "bytesBilledLimitExceeded" in reason or "bytes billed" in message.lower():
         return GcpError("cost_limit", status=status, message=message, reason=reason)
-    if status == 404 or "notFound" in reason:
+    if is_not_found:
         return GcpError("not_found", status=status, message=message, reason=reason)
     if status in (401, 403) or "accessDenied" in reason:
         return GcpError("denied", status=status, message=message, reason=reason)

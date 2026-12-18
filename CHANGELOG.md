@@ -2,6 +2,22 @@
 
 All notable changes to AI Control Plane are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## 2.8.1 — 2026-12-18
+
+Blank-project live deployment hardening: Cloud Run IAP `ServiceNotAllowed` preflight detection and one-click OAuth client wiring, sign-in page troubleshooting UX, org-policy/VPC-SC preflight reliability, and blank-project telemetry & API-propagation fixes.
+
+### Added
+
+- **Cloud Run IAP `ServiceNotAllowed` (`application=995920231026`) preflight detection (`scripts/deploy.sh`, `scripts/lib/common.sh`)**: Detects cross-org deployer/admin domains, multi-organization `iam.managed.allowedPolicyMembers` policies, and unreadable organization domains under DRS during both `--preflight-only` and `install`, emitting a clear warning plus the pre-computed exact Redirect URI (`https://<SERVICE>-<PROJECT_NUMBER>.<REGION>.run.app/auth/google/callback`), direct Google Cloud Console OAuth creation link, and one-click `--oauth-client-json` install command before deployment.
+- **One-click OAuth client wiring (`scripts/install.sh`, `scripts/deploy.sh`, `scripts/lib/common.sh`)**: Added `--oauth-client-json FILE` (validates Web application OAuth JSON and Redirect URI, automatically selects `ACCESS_MODE=google_oauth` unless `--access-mode iap` is explicitly passed, stores client secret in Secret Manager, masks `GOCSPX-****` in reports/logs, and never writes raw secrets to `deploy.<project>.env`) and `--iap-oauth-client-json FILE` (wires custom OAuth into Cloud Run IAP via `gcloud iap settings set`). Also exports `CLOUDSDK_CORE_PROJECT="$PROJECT_ID"` for consistent gcloud/REST targeting.
+- **Sign-in page UX (`src/web/assets/js/login.js`, `src/web/assets/css/login.css`, `src/web/assets/js/i18n/ko.js`)**: Displays a "Switch Google account" / "다른 Google 계정으로 로그인" (`/_gcp_iap/clear_login_cookie`) link directly beneath the Google Sign-In button in IAP mode, adds a collapsible `ServiceNotAllowed (application=995920231026)` troubleshooting guide for Google-managed IAP, and adds a collapsible Cloud Run initial `admin` password lookup guide (`ai-control-plane-admin-password` in Secret Manager).
+
+### Fixed
+
+- **Org-policy retry, VPC-SC formatting, and runtime unverified notes (`scripts/lib/common.sh`, `scripts/lib/install_guide.py`)**: Retries transient network/connectivity errors (2x with 2s/4s backoff) when reading effective org policies in Step 0/8; strips stray whitespace and trailing quotes from Access Context Manager errors; keeps balanced parentheses when truncating summary box lines; preserves runtime-relevant unverified items (such as VPC-SC perimeter checks) in an informational runtime notes section of successful install reports (`exit_code == 0`).
+- **Blank-project `telemetry_routed` 404 WARNING (`src/controlplane/gcp.py`, `src/controlplane/schema.py`, `src/controlplane/services/telemetry.py`)**: Routes `telemetry_routed` `INFORMATION_SCHEMA` queries using `TELEMETRY_DATASET_LOCATION` instead of defaulting to `US`, skips uncreated `telemetry_routed` datasets on live blank projects before querying BigQuery, and suppresses 404 `WARNING` logs for optional routing datasets.
+- **Blank-project `SERVICE_DISABLED` propagation retry (`scripts/lib/common.sh`, `scripts/deploy.sh`)**: Retries transient `SERVICE_DISABLED` / "If you enabled this API recently" errors across gcloud/bq calls, IAM bindings, Secret Manager creation, and Cloud Run deployments right after Step 1/8 API enablement.
+
 ## 2.8.0 — 2026-12-18
 
 Enterprise customer deployment release: constrained-environment preflight hardening, comprehensive security review fixes, and full-feature functional defect fixes.

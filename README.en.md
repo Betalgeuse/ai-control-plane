@@ -9,7 +9,7 @@ A governance console for generative AI usage, cost, security and access control 
 Gemini Enterprise · Gemini Platform · Gemini Notebook · Antigravity · Model Armor · FinOps
 
 [![CI Tests](https://github.com/ldu1225/ai-control-plane/actions/workflows/tests.yml/badge.svg)](https://github.com/ldu1225/ai-control-plane/actions/workflows/tests.yml)
-[![Release](https://img.shields.io/badge/release-v2.8.0-18181B?style=flat-square)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v2.8.1-18181B?style=flat-square)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-Apache%202.0-18181B?style=flat-square)](LICENSE)
 [![Cloud Run](https://img.shields.io/badge/Google%20Cloud-Cloud%20Run-18181B?style=flat-square&logo=googlecloud&logoColor=white)](#3-quick-start-deploy-with-one-command)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-18181B?style=flat-square&logo=python&logoColor=white)](#2-architecture)
@@ -490,7 +490,8 @@ bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/i
 | `ACCESS_MODE` | `google` | One of `google`, `google_oauth`, `iap` or `password` ([Section 5](#5-sign-in-and-permissions), `--access-mode`) |
 | `ALLOWED_USERS` | Empty | Viewers to approve in advance for Google sign-in (`--viewers`; `none` clears the list). Example: `*@example.com,partner@example.org` |
 | `IAP_MEMBERS` | Empty (the deploying account in `iap` mode) | Principals allowed to access the dashboard in `iap` mode. Example: `group:ai-governance@example.com,user:a@example.com` |
-| `OAUTH_CLIENT_JSON` | Empty | Path to the OAuth client JSON downloaded for `google_oauth` mode (do not commit it) |
+| `OAUTH_CLIENT_JSON` | Empty | Path to the downloaded Web application OAuth client JSON (`--oauth-client-json FILE`, do not commit it). Unless `--access-mode iap` is passed, automatically switches to `ACCESS_MODE=google_oauth` to bypass Google-managed Cloud Run IAP. |
+| `IAP_OAUTH_CLIENT_JSON` | Empty | Optional (`--iap-oauth-client-json FILE` or `--access-mode iap --oauth-client-json FILE`). Wires a custom OAuth client directly into Cloud Run IAP via `gcloud iap settings set`. |
 | `BRIDGE_MEMBERS` | `allAuthenticatedUsers` | Principals that can pass the sign-in bridge in `google` mode. Under the domain restricted sharing organization policy the deployment drops `allUsers` and `allAuthenticatedUsers` and allows the organization and administrator domains instead ([5.4](#54-when-google-sign-in-stops-at-the-iap-page)). Example: `domain:example.com` |
 | `PUBLIC_BASE_URL` | Empty | Custom domain. Example: `https://ai-governance.example.com`. It is also the audience of the maintenance scheduler token. |
 | `GUEST_ACCESS` | `false` | Demo only. `true` lets anyone with the link browse read-only as a guest without signing in ([5.3](#53-guest-access-demo-only)). `google`, `google_oauth` and `password` only |
@@ -595,7 +596,7 @@ Preparing `google_oauth` mode (one time only):
 1. Google Cloud console > Google Auth Platform > Branding: enter the app name and the support email.
 2. Audience: `Internal` if you use only organization accounts, `External` if you also use external Google accounts (publish the app or add test users).
 3. Clients > Create client > Web application. Add `https://DASHBOARD_HOST/auth/google/callback` to the authorized redirect URIs.
-4. Download the JSON right after you create the client, and put its path in `OAUTH_CLIENT_JSON` (the client secret is shown only at this point). The script stores the client secret in Secret Manager and does not print it.
+4. Download the JSON right after creating the client and run `./scripts/install.sh --project PROJECT_ID --caps-api-url ... --oauth-client-json ./client_secret.json` (or put its path in `OAUTH_CLIENT_JSON`; the client secret is shown only at creation time). Unless `--access-mode iap` is explicitly passed, `ACCESS_MODE=google_oauth` is selected automatically; the secret is stored only in Secret Manager and never written to env files, logs, or reports (masked as `****`).
 
 ### 5.2 Roles
 
@@ -625,10 +626,11 @@ Turn it on only when anyone should be able to open a demo from a link. Keep it o
 In `google` mode, Google sign-in first has to pass IAP (Identity-Aware Proxy) in front of the sign-in bridge. When IAP refuses an account, the user sees Google's "You don't have access" page instead of the dashboard, and the dashboard records no access request. IAP admits an account only when both of these hold:
 
 1. **IAP allowlist**: `roles/iap.httpsResourceAccessor` on the bridge service covers the account (`allAuthenticatedUsers`, `domain:company-domain`, `user:email` or a group). With the domain restricted sharing organization policy (`iam.allowedPolicyMemberDomains`), IAM refuses `allAuthenticatedUsers` and accounts of customers (Workspace / Cloud Identity) that the policy does not allow.
-2. **OAuth client**: Cloud Run IAP uses a Google-managed OAuth client by default, and that client signs in **only accounts of the organization the project belongs to**. Accounts of affiliates in another organization, partner accounts and personal Gmail accounts are stopped even when the allowlist names them.
+2. **OAuth client & Workspace Additional Google services policy**: Cloud Run IAP uses a Google-managed OAuth client (`application=995920231026&source=scrip`) by default. It signs in **only accounts of the organization the project belongs to**, so accounts in other organizations (affiliates, partners, personal Gmail) stop at `ServiceNotAllowed` even when on the IAP allowlist. Even same-organization accounts hit `ServiceNotAllowed` when Google Workspace Admin Console > **Apps > Additional Google services > Access to additional services without individual control** is turned OFF.
 
 What the deploy script does:
 
+- In both `--preflight-only` and `install`, when deployer/admin email domains differ from the organization/owner domain, when `iam.managed.allowedPolicyMembers` spans multiple organizations, or when the organization domain cannot be read under DRS, the script emits a warning with the **pre-computed exact Redirect URI (`https://<SERVICE>-<PROJECT_NUMBER>.<REGION>.run.app/auth/google/callback`), direct Console OAuth client creation link, and one-click `--oauth-client-json` command** before deployment.
 - Without domain restricted sharing, it allows `allAuthenticatedUsers` on the bridge (with the managed OAuth client this still admits organization accounts only).
 - With domain restricted sharing, it allows `domain:` bindings for the organization's primary domain and for the domains of `ADMIN_EMAILS` / `ALLOWED_USERS`, of people on the project IAM policy and of Gemini Enterprise license holders (public mail domains and google.com excluded).
 - `ADMIN_EMAILS` / `ALLOWED_USERS` are also allowed as `user:` bindings.
@@ -641,11 +643,13 @@ In the UI (Settings > Access control > **Google sign-in (Identity-Aware Proxy)**
 - **Allow Google sign-in** admits a company domain (for example `cymbal.example.com`) or one account at IAP. Accounts of an allowed domain can sign in with Google, and the ones not approved yet show up as access requests.
 - Approving an account also admits it at IAP, with a result per account: `Google sign-in ready`, `Not allowed at IAP` or `Blocked by organization policy`. **Sync approved accounts** applies every approved account again.
 - Changes can take a few minutes to apply.
-- The sign-in page says under the Google button which accounts work and what to do on "You don't have access" (choose another account, or ask for an ID and password).
+- In IAP mode, the sign-in page shows a **Switch Google account** (`/_gcp_iap/clear_login_cookie`) link directly beneath the Google Sign-In button, plus collapsible help for Google-managed IAP `ServiceNotAllowed (application=995920231026)` errors and the Cloud Run initial `admin` password lookup command (`ai-control-plane-admin-password`).
 
-When accounts outside the organization need access:
+When outside accounts need access or `ServiceNotAllowed` blocks sign-in:
 
-1. **Connect a Google OAuth client** (recommended, no redeployment): create an OAuth client in this project once and connect it to the dashboard. From then on Google sign-in uses this client instead of IAP, so any Google account on the approved list (an account or a `*@domain` rule) can sign in, whatever its organization (partners, affiliates in other organizations, Gmail, google.com). Google offers no API that creates such clients, so creating it is the only console step.
+0. **Workspace policy toggle** (same-organization accounts only): in Google Workspace Admin Console, turn ON **Apps > Additional Google services > Access to additional services without individual control**.
+1. **One-click `--oauth-client-json` deployment**: download a Web application OAuth client JSON from Google Cloud Console and pass `--oauth-client-json <FILE>` to `install.sh` / `deploy.sh`. The installer validates the Redirect URI and automatically switches to `ACCESS_MODE=google_oauth`, bypassing Google-managed IAP completely (`--access-mode iap --oauth-client-json <FILE>` or `--iap-oauth-client-json <FILE>` wires custom OAuth directly into Cloud Run IAP instead).
+2. **Connect a Google OAuth client in the UI** (no redeployment): sign in as `admin` using the one-time password from Secret Manager (`ai-control-plane-admin-password`), create an OAuth client in this project once, and connect it in the dashboard. From then on Google sign-in uses this client instead of IAP, so any Google account on the approved list (an account or a `*@domain` rule) can sign in, whatever its organization (partners, affiliates in other organizations, Gmail, google.com). Google offers no API that creates such clients, so creating it is the only console step.
    1. Google Cloud console > Google Auth Platform > **Branding**: enter an app name (for example the dashboard name) and a support email, then save.
    2. **Audience**: choose `External` and select **Publish app** so the status is `In production`. `Internal` admits your organization only, and `Testing` admits listed test users only. Only the basic sign-in scopes (openid, email, profile) are used, so Google verification is not needed.
    3. **Clients** > Create client > Web application > add `https://DASHBOARD_HOST/auth/google/callback` to the authorized redirect URIs (the UI and the end of the deployment show the exact address) > Create. Copy the client ID and the client secret (the secret is shown only at this point).
@@ -654,8 +658,8 @@ When accounts outside the organization need access:
    - The secret is stored only in Secret Manager (`<SERVICE_NAME>-oauth-connected-secret`), never in the UI, the API, the logs or the settings store. The dashboard's service account may add, read and destroy versions of this one secret only. Replacing or disconnecting the client destroys the previous version.
    - **Disconnect** goes back to sign-in through the IAP bridge. When the secret cannot be read (for example a removed permission), sign-in falls back to the IAP bridge automatically and the UI shows a warning.
    - Available on deployments with `ACCESS_MODE` `google` or `password` (on `password`, connecting turns Google sign-in on). The deploy script creates the secret and its permissions; environments deployed with a version without this feature run `scripts/deploy.sh` once more.
-2. **ID/password account** (works immediately): Settings > Access control > Add account, create an ID and password and hand them over. Domain restricted sharing and the OAuth client rule do not apply.
-3. **OAuth client set at deployment**: deploy with `ACCESS_MODE=google_oauth` and `OAUTH_CLIENT_JSON` (preparation steps in [5.1](#51-choosing-a-sign-in-method)). The Google OAuth client in the UI is then read-only. A custom OAuth client on IAP also exists, but with domain restricted sharing outside accounts cannot be added to the IAP allowlist, so it does not help.
+3. **ID/password account** (works immediately): Settings > Access control > Add account, create an ID and password and hand them over. Domain restricted sharing and the OAuth client rule do not apply.
+4. **OAuth client via `deploy.env`**: deploy with `ACCESS_MODE=google_oauth` and `OAUTH_CLIENT_JSON` (preparation steps in [5.1](#51-choosing-a-sign-in-method)). The Google OAuth client in the UI is then read-only. A custom OAuth client on IAP (`--iap-oauth-client-json`) also exists, but with domain restricted sharing outside accounts cannot be added to the IAP allowlist, so it does not help.
 
 When the dashboard itself runs behind IAP (domain restricted sharing together with `run.managed.requireInvokerIam`; the deployment says so at the end), the IAP allowlist is the access list. ID/password sign-in is not available, so add people in the UI or with `gcloud iap web add-iam-policy-binding`.
 
@@ -1156,7 +1160,7 @@ If `workspace.project_id` is empty or starts with `your-`, the data APIs return 
 # 1. build the image
 gcloud artifacts repositories create ai-control-plane --repository-format=docker --location=REGION --project=PROJECT_ID
 gcloud builds submit --project=PROJECT_ID --region=REGION \
-  --tag REGION-docker.pkg.dev/PROJECT_ID/ai-control-plane/ai-control-plane:2.8.0 .
+  --tag REGION-docker.pkg.dev/PROJECT_ID/ai-control-plane/ai-control-plane:2.8.1 .
 
 # 2. write the variables file, then apply (terraform.tfvars is excluded from Git)
 cd terraform
@@ -1270,7 +1274,7 @@ The **Data sources** icon in the top bar shows the connection status and latency
 |---|---|
 | `deploy.sh` is restricted at the Cloud Build step | The script builds as the dedicated builder SA (`SERVICE_NAME-build`) and falls back from regional Cloud Build to global Cloud Build, then to Cloud Shell or local Docker. If all three are blocked, set a prebuilt image in `IMAGE`. |
 | Granting IAP access on the sign-in bridge fails | The **Google sign-in (IAP) check** at the end of the deployment lists what was refused and why. When domain restricted sharing blocks `allAuthenticatedUsers`, the organization, administrator, project member and Gemini Enterprise user domains are allowed instead. Add more in Settings > Access control > Google sign-in, or set `BRIDGE_MEMBERS="domain:example.com"` ([5.4](#54-when-google-sign-in-stops-at-the-iap-page)). |
-| Google sign-in shows Google's "You don't have access" page | IAP refused the account. Check that the account (or its domain) is in the Google sign-in list under Settings > Access control, and whether it is an account outside the organization (an affiliate in another organization, a partner, personal Gmail). Connect a Google OAuth client in Settings > Access control for outside accounts (no redeployment), or give them an ID and password ([5.4](#54-when-google-sign-in-stops-at-the-iap-page)). If the browser is signed in to another Google account, select **Use another Google account** on the sign-in page. |
+| Google sign-in shows "You don't have access" or `ServiceNotAllowed (application=995920231026)` | Blocked by Google-managed Cloud Run IAP. (1) If the browser defaulted to another Google account, select **Switch Google account** directly beneath the Google button on `/login`. (2) For same-organization accounts, verify Google Workspace Admin Console > **Apps > Additional Google services > Access to additional services without individual control** is ON. (3) For cross-organization accounts or restricted Workspace environments, redeploy with `--oauth-client-json <FILE>` or sign in as `admin` (Secret Manager `ai-control-plane-admin-password`) and connect a Google OAuth client in Settings > Access control ([5.4](#54-when-google-sign-in-stops-at-the-iap-page)). |
 | Deployment with `--no-invoker-iam-check` fails | The organization policy `run.managed.requireInvokerIam` is turned on. `deploy.sh` automatically tries `--allow-unauthenticated` and Direct Cloud Run IAP (`ACCESS_MODE=iap`). |
 | IAP deployment fails (project without an organization) | Turn on IAP once in the Security tab of the Cloud Run console, then run again, or use `ACCESS_MODE=password`. |
 | "Access is not approved yet" after sign-in | An administrator approves the request in Settings > Access control, or adds the account to `ALLOWED_USERS`. |

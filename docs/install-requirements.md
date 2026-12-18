@@ -142,7 +142,7 @@ ACP_REF=<릴리스 태그> bash <(curl -fsSL https://github.com/ldu1225/ai-contr
 |---|---|---|---|
 | `gcp.resourceLocations` | 리전·BigQuery 위치가 허용 밖이면 **중단**. 판정할 수 없는 값 그룹이면 `[주의]` | 버킷·Secret Manager(사용자 관리 복제, 해당 리전)·Artifact Registry·Cloud Run·Cloud Scheduler 는 `--region`, BigQuery 데이터세트는 `--dataset-location`(없으면 `--region`)에 만듭니다. 허용된 리전으로 다시 실행하거나 프로젝트 예외 요청 | 설치자 / 조직 정책 관리자 |
 | (위치 관련) 멀티 리전·자동 복제 | `--dataset-location US`/`EU` 를 지정했는데 정책이 허용하지 않으면 **중단** | 감사 로그 데이터세트를 지정 위치에 만들지 못하면 다른 위치(US 등)로 **대체하지 않고** 원인과 함께 멈춥니다(연결 프로젝트는 경고 후 건너뜀). 시크릿은 위치 제한 정책이 있는 프로젝트에서는 자동 복제로 대체하지 않습니다. 위치 제한이 없는 프로젝트에서 리전 복제 생성이 실패한 경우에만 자동 복제(Google 이 위치 선택)로 만들고 그 사실을 경고합니다 | 설치자 |
-| `iam.allowedPolicyMemberDomains`, `iam.managed.allowedPolicyMembers` (도메인 제한 공유) | `[자동]` | `allUsers`/`allAuthenticatedUsers` 바인딩을 건너뛰고 대시보드 자체 로그인으로 공개. 조직 밖 계정은 설정 > 접근 제어의 OAuth 클라이언트 연결 또는 ID/비밀번호 계정 사용 | - |
+| `iam.allowedPolicyMemberDomains`, `iam.managed.allowedPolicyMembers` (도메인 제한 공유) | `[자동]` (다중 조직·도메인 불일치·조직 도메인 미확인 시 IAP `[주의]` 경고 병기) | `allUsers`/`allAuthenticatedUsers` 바인딩을 건너뛰고 대시보드 자체 로그인으로 공개. 사전 점검에서 Cloud Run 관리형 IAP `ServiceNotAllowed (application=995920231026)` 위험을 감지하면 리디렉션 URI, 콘솔 OAuth 생성 링크, `--oauth-client-json <FILE>` 원클릭 명령을 미리 안내 | 설치자 / Workspace 관리자 |
 | `run.managed.requireInvokerIam` | `[자동]` | `allUsers` invoker 로 공개. 도메인 제한 공유와 함께면 Cloud Run IAP 로 바로 배포(정기 작업은 인스턴스 안에서 실행) | - |
 | `run.allowedIngress` (internal 전용) | **중단** | 브라우저가 접속할 수 없음. 이 프로젝트만 `all` 예외, 또는 외부 HTTPS 부하 분산기 + IAP 뒤에 배치(직접 구성) | 조직 정책 관리자 / 네트워크 담당 |
 | `run.allowedVPCEgress` (all-traffic 강제) | `--vpc-network`/`--vpc-subnet` 이 있으면 `[자동]`, 없으면 **중단** | 비공개 Google 액세스가 켜진 서브넷 지정 | 네트워크 담당 |
@@ -164,11 +164,27 @@ ACP_REF=<릴리스 태그> bash <(curl -fsSL https://github.com/ldu1225/ai-contr
 
 정책을 읽지 못했을 때:
 
-- 조회 권한이 없으면(`roles/orgpolicy.policyViewer` 필요) 또는 조회 API 가 꺼져 있으면 해당 제약은 `[확인 불가]` 로 보고합니다.
+- 조회 권한이 없으면(`roles/orgpolicy.policyViewer` 필요) 또는 조회 API 가 꺼져 있으면 해당 제약은 `[확인 불가]` 로 보고합니다. 일시적 네트워크 오류는 0/8 단계에서 자동 재시도(2회, 2초·4초 대기)합니다.
   사전 점검만 할 때는 API 를 켜지 않으므로, 빈 프로젝트에서는 먼저
   `gcloud services enable cloudresourcemanager.googleapis.com orgpolicy.googleapis.com --project PROJECT_ID` 를 실행하면
   정확히 점검됩니다(실제 설치는 이 API 를 스스로 켭니다).
+- VPC Service Controls 등 런타임 동작에 영향을 주는 `[확인 불가]` 항목은 설치가 성공(`exit 0`)한 경우에도 최종 설치 리포트의 **확인하지 못한 항목 (런타임 참고)** 에 그대로 남겨 후속 점검이 누락되지 않도록 합니다.
 - 판단이 틀렸다고 확신하면 `--skip-preflight-blockers` 로 조직 정책 차단을 넘어갈 수 있습니다(넘어간 항목은 리포트에 경고로 남음).
+
+### 4.1 Cloud Run IAP `ServiceNotAllowed (application=995920231026)` 사전 감지 및 원클릭 OAuth 연결
+
+기본 로그인 모드(`ACCESS_MODE=google` 또는 `iap`)에서 Cloud Run IAP 는 Google 관리형 OAuth 클라이언트(`application=995920231026&source=scrip`)를 사용합니다. 아래 두 조건 중 하나에 해당하면 로그인 화면이 Google 의 `ServiceNotAllowed` 페이지에서 차단됩니다.
+
+1. **다른 조직 계정 사용**: 프로젝트가 속한 조직과 다른 도메인·조직(협력사, 다중 조직 DRS 허용 외부 계열사, 개인 Gmail 등)의 계정으로 로그인할 때
+2. **Workspace 추가 Google 서비스 제한**: 같은 조직 계정이라도 Google Workspace 관리 콘솔의 **앱 > 추가 Google 서비스 > 개별 제어가 없는 추가 서비스 액세스(Access to additional services without individual control)** 가 꺼져 있을 때
+
+대응 방법(3가지 중 선택):
+
+| 방법 | 적용 대상 | 명령 / 절차 |
+|---|---|---|
+| 1. Workspace 설정 허용 | 같은 조직 계정만 사용 | Workspace 관리 콘솔 > 앱 > 추가 Google 서비스 > 개별 제어가 없는 추가 서비스 액세스 ON |
+| 2. `--oauth-client-json` 원클릭 배포 | 외부 조직 계정 포함 / Workspace 설정 변경 불가 | 사전 점검(`--preflight-only`)이 미리 출력한 리디렉션 URI(`https://<SERVICE>-<PROJECT_NUMBER>.<REGION>.run.app/auth/google/callback`)로 콘솔에서 웹 애플리케이션 OAuth 클라이언트를 만들고 JSON 을 내려받아 `--oauth-client-json <FILE>` 로 실행 (`--access-mode iap` 를 지정하지 않으면 자동으로 `ACCESS_MODE=google_oauth` 전환, 보안 비밀은 Secret Manager 에만 저장하고 로그·설정 파일·리포트에는 `****` 마스킹). Cloud Run IAP 자체에 맞춤 OAuth 를 연결하려면 `--iap-oauth-client-json <FILE>` 또는 `--access-mode iap --oauth-client-json <FILE>` 사용 |
+| 3. 대시보드 UI 에서 연결 | 배포 후 재배포 없이 전환 | `/login` 에서 `admin` 계정(Secret Manager `ai-control-plane-admin-password` 일회용 비밀번호)으로 로그인 > 설정 > 접근 제어 > **Google OAuth 클라이언트 연결** |
 
 ---
 
@@ -332,6 +348,7 @@ ACP_REF=<릴리스 태그> bash <(curl -fsSL https://github.com/ldu1225/ai-contr
 | 최소 권한 SA 사칭 + `--grant-org-roles` | `--grant-org-roles` 무시 경고(한국어 병기), 설치 성공 | 성공 | ACP 는 조직 역할 불필요 |
 | `teardown.sh` 비대화형 가드 | `--dry-run` 성공, `--yes` 없이 비대화형 중단(exit 1), `--yes` 삭제 성공 | 일치 | |
 | Caps API 자동 업그레이드 소스 고정 | 고정 태그·커밋(`CAPS_UPGRADE_TAG`/`CAPS_UPGRADE_COMMIT`) 단위 테스트 고정 | — | `refs/heads/main` 제거 |
+| 빈 프로젝트 종단간 실환경 검증(2.8.1) | 다중 조직 DRS·외부 도메인 IAP `ServiceNotAllowed (application=995920231026)` 사전 감지 및 Redirect URI·콘솔 링크·`--oauth-client-json` 명령 사전 출력; ACM 조회 불가 시 런타임 참고 항목 유지 | 전체 설치 성공(`SERVICE_DISABLED` API 전파 자동 재시도, `telemetry_routed` 미생성 404 WARNING 0건, `/login` 계정 전환·초기 비밀번호·IAP 도움말 표시) | 빈 프로젝트 라이브 검증 피드백 반영 |
 
 ### 실환경 검증이 남은 항목
 

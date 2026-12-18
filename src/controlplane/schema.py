@@ -589,12 +589,14 @@ def group_tables(rows):
 
 
 class SchemaRegistry:
+    _supports_query_opts = True
+
     def __init__(self, gcp):
         self.gcp = gcp
         self._tables = TTLCache(2048)
         self._schemas = TTLCache(1024)
 
-    def tables(self, project, dataset, quota_project, max_bytes):
+    def tables(self, project, dataset, quota_project, max_bytes, *, location=None, quiet_not_found=False):
         """Returns {logical: info}. Raises GcpError (not_found when the dataset is missing, cached negatively)."""
         if not valid_project(project) or not valid_dataset(dataset):
             raise ValueError("invalid dataset reference")
@@ -602,8 +604,14 @@ class SchemaRegistry:
         def load():
             from .gcp import GcpError
             sql = "SELECT table_name, table_type FROM `%s.%s.INFORMATION_SCHEMA.TABLES`" % (project, dataset)
+            qkwargs = {}
+            if location:
+                qkwargs["location"] = location
+            if quiet_not_found:
+                qkwargs["quiet_not_found"] = True
             try:
-                res = self.gcp.query(sql, {}, quota_project=quota_project, module="schema", max_bytes=max_bytes)
+                res = self.gcp.query(sql, {}, quota_project=quota_project, module="schema",
+                                     max_bytes=max_bytes, **qkwargs)
             except GcpError as err:
                 if err.kind == "not_found":
                     return {"__missing__": err}

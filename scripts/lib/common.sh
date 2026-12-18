@@ -26,34 +26,124 @@ info() { printf '    %s\n' "$*"; }
 warn() { printf '    warning: %s\n' "$*" >&2; guide_warn_hook "$*"; }
 die()  { printf 'error: %s\n' "$*" >&2; guide_error "$*"; exit 1; }
 
-# Runs a command, or prints it with DRY_RUN=1.
-run() {
-  if [[ "${DRY_RUN:-0}" == "1" ]]; then printf '    [dry-run] %s\n' "$*" >&2; return 0; fi
-  "$@"
+# Sleeps SECONDS unless ACP_RETRY_SLEEP overrides it (used by offline unit tests).
+_retry_sleep_common() {
+  local secs="$1"
+  if [[ -n "${ACP_RETRY_SLEEP-}" ]]; then
+    secs="$ACP_RETRY_SLEEP"
+  fi
+  [[ "$secs" == "0" ]] || sleep "$secs"
 }
 
-# IAM bindings for a just-created service account can fail until it has propagated.
-retry() {
-  local n=0
-  until "$@"; do
-    n=$((n + 1))
-    [[ $n -ge 6 ]] && return 1
-    sleep 10
+# True when FILE contains a transient GCP API activation propagation error (SERVICE_DISABLED shortly after Step 1).
+is_service_disabled_error() {
+  [[ -s "${1:-}" ]] || return 1
+  grep -Eiq 'SERVICE_DISABLED|enabled this API recently|has not been used in project .* before or it is disabled' "$1" 2>/dev/null
+}
+
+# Runs a command, or prints it with DRY_RUN=1.
+# For direct gcloud/bq calls, retries transient SERVICE_DISABLED propagation errors (10s -> 20s -> 30s) that can occur
+# immediately after enabling APIs on a brand-new project.
+run() {
+  if [[ "${DRY_RUN:-0}" == "1" ]]; then printf '    [dry-run] %s\n' "$*" >&2; return 0; fi
+  if [[ "${1:-}" != "gcloud" && "${1:-}" != "bq" ]]; then
+    "$@"
+    return $?
+  fi
+  local err rc=0 attempt wait_s
+  local -a waits=(10 20 30)
+  err="$(mktemp 2>/dev/null || true)"
+  if [[ -z "$err" ]]; then
+    "$@"
+    return $?
+  fi
+  for attempt in 1 2 3 4; do
+    if "$@" 2>"$err"; then
+      [[ -s "$err" ]] && cat "$err" >&2
+      rm -f "$err"
+      [[ $attempt -eq 1 ]] || guide_auto "API 활성화 전파 지연(SERVICE_DISABLED): $((attempt - 1))회 자동 재시도 후 성공 (${1-} ${2-} ${3-})"
+      return 0
+    else
+      rc=$?
+    fi
+    if [[ $attempt -lt 4 ]] && is_service_disabled_error "$err"; then
+      wait_s="${waits[$((attempt - 1))]}"
+      warn "API activation still propagating (SERVICE_DISABLED, attempt ${attempt}/4); retrying in ${wait_s}s..."
+      _retry_sleep_common "$wait_s"
+      continue
+    fi
+    [[ -s "$err" ]] && cat "$err" >&2
+    rm -f "$err"
+    return "$rc"
   done
-  [[ $n -eq 0 ]] || guide_auto "IAM 전파 지연: ${n}회 자동 재시도 후 성공 (${1-} ${2-} ${3-})"
-  return 0
+  [[ -s "$err" ]] && cat "$err" >&2
+  rm -f "$err"
+  return "$rc"
+}
+
+# IAM bindings for a just-created service account (and recently enabled APIs returning SERVICE_DISABLED) can fail
+# transiently until propagation finishes.
+retry() {
+  local n=0 err rc=0 saw_sd=0 wait_s
+  local -a sd_waits=(10 20 30 30 30)
+  err="$(mktemp 2>/dev/null || true)"
+  while :; do
+    if [[ -n "$err" ]]; then
+      if "$@" 2>"$err"; then
+        [[ -s "$err" ]] && cat "$err" >&2
+        rm -f "$err"
+        if [[ $n -gt 0 ]]; then
+          if [[ "$saw_sd" == "1" ]]; then
+            guide_auto "API 활성화 전파 지연(SERVICE_DISABLED): ${n}회 자동 재시도 후 성공 (${1-} ${2-} ${3-})"
+          else
+            guide_auto "IAM 전파 지연: ${n}회 자동 재시도 후 성공 (${1-} ${2-} ${3-})"
+          fi
+        fi
+        return 0
+      else
+        rc=$?
+      fi
+    elif "$@"; then
+      [[ $n -eq 0 ]] || guide_auto "IAM 전파 지연: ${n}회 자동 재시도 후 성공 (${1-} ${2-} ${3-})"
+      return 0
+    else
+      rc=$?
+    fi
+    if [[ -n "$err" ]] && is_service_disabled_error "$err"; then
+      saw_sd=1
+    fi
+    n=$((n + 1))
+    if [[ $n -ge 6 ]]; then
+      [[ -n "$err" && -s "$err" ]] && cat "$err" >&2
+      rm -f "$err"
+      return "$rc"
+    fi
+    if [[ "$saw_sd" == "1" ]]; then
+      wait_s="${sd_waits[$((n - 1))]}"
+      _retry_sleep_common "$wait_s"
+    else
+      _retry_sleep_common 10
+    fi
+  done
 }
 
 # Like retry(), but buffers stderr so transient propagation errors (such as a just-created scheduler service account
-# returning NOT_FOUND on attempt 1) are printed only if all attempts fail.
+# returning NOT_FOUND or recently enabled API returning SERVICE_DISABLED on attempt 1) are printed only if all attempts fail.
 retry_quiet() {
-  local n=0 err rc=0
+  local n=0 err rc=0 saw_sd=0 wait_s
+  local -a sd_waits=(10 20 30 30 30)
   err="$(mktemp 2>/dev/null || true)"
   while :; do
     if [[ -n "$err" ]]; then
       if "$@" 2>"$err"; then
         rm -f "$err"
-        [[ $n -eq 0 ]] || guide_auto "일시 오류(전파 지연): ${n}회 자동 재시도 후 성공 (${1-} ${2-} ${3-})"
+        if [[ $n -gt 0 ]]; then
+          if [[ "$saw_sd" == "1" ]]; then
+            guide_auto "API 활성화 전파 지연(SERVICE_DISABLED): ${n}회 자동 재시도 후 성공 (${1-} ${2-} ${3-})"
+          else
+            guide_auto "일시 오류(전파 지연): ${n}회 자동 재시도 후 성공 (${1-} ${2-} ${3-})"
+          fi
+        fi
         return 0
       else
         rc=$?
@@ -63,13 +153,21 @@ retry_quiet() {
     else
       rc=$?
     fi
+    if [[ -n "$err" ]] && is_service_disabled_error "$err"; then
+      saw_sd=1
+    fi
     n=$((n + 1))
     if [[ $n -ge 6 ]]; then
       [[ -n "$err" && -s "$err" ]] && cat "$err" >&2
       rm -f "$err"
       return "$rc"
     fi
-    sleep 10
+    if [[ "$saw_sd" == "1" ]]; then
+      wait_s="${sd_waits[$((n - 1))]}"
+      _retry_sleep_common "$wait_s"
+    else
+      _retry_sleep_common 10
+    fi
   done
 }
 
@@ -369,8 +467,11 @@ auth = env.get("AUTH_MODE", "").strip().lower()
 if auth == "iap":
     out("MAP", "ACCESS_MODE", "iap")
 elif auth == "google":
-    bridge = env.get("SIGN_IN_BRIDGE_URL") or env.get("IAP_ACCESS_RESOURCE") or env.get("GOOGLE_OAUTH_CLIENT_ID")
-    out("MAP", "ACCESS_MODE", "google" if bridge else "password")
+    if env.get("GOOGLE_OAUTH_CLIENT_ID") and not env.get("SIGN_IN_BRIDGE_URL"):
+        out("MAP", "ACCESS_MODE", "google_oauth")
+    else:
+        bridge = env.get("SIGN_IN_BRIDGE_URL") or env.get("IAP_ACCESS_RESOURCE")
+        out("MAP", "ACCESS_MODE", "google" if bridge else "password")
 limits = (container.get("resources") or {}).get("limits") or {}
 if limits.get("memory"):
     out("MAP", "MEMORY", limits["memory"])
@@ -494,7 +595,7 @@ strip_service_account_emails() {
 # project has no organization or the caller may not read it (roles/resourcemanager.organizationViewer).
 iap_org_domain() {
   local project="$1" org_id disp
-  [[ "${DRY_RUN:-0}" == "1" ]] && return 0
+  [[ "${DRY_RUN:-0}" == "1" && "${PREFLIGHT_ONLY:-0}" != "1" ]] && return 0
   org_id="$(gcloud projects get-ancestors "$project" --format=json 2>/dev/null | python3 -c '
 import json, sys
 try:
@@ -509,6 +610,276 @@ except Exception:
   disp="$(trim_ws "$disp" | tr '[:upper:]' '[:lower:]')"
   [[ "$disp" =~ ^[a-z0-9-]+(\.[a-z0-9-]+)+$ ]] && printf '%s' "$disp"
   return 0
+}
+
+# validate_oauth_client_json FILE EXPECTED_REDIRECT_URI [MODE]
+# Validates a downloaded Google OAuth Web application client JSON without printing its client_secret.
+# Prints the client_id on stdout; emits warnings on stderr if the expected redirect URI is missing.
+# MODE is "google_oauth" (default; checks BASE_URL/auth/google/callback) or "iap" (checks IAP handleRedirect URI).
+validate_oauth_client_json() {
+  local json_file="$1" expected_uri="$2" mode="${3:-google_oauth}"
+  [[ -f "$json_file" ]] || die "OAuth client JSON file not found: ${json_file} [한국어] OAuth 클라이언트 JSON 파일을 찾을 수 없습니다: ${json_file}"
+  python3 - "$json_file" "$expected_uri" "$mode" <<'PYOAUTH'
+import json, re, sys
+
+path, expected_uri, mode = sys.argv[1], sys.argv[2], sys.argv[3]
+try:
+    with open(path, encoding="utf-8") as fh:
+        raw = json.load(fh)
+except Exception as err:  # pylint: disable=broad-except
+    sys.exit("invalid OAuth client JSON (%s): %s" % (path, type(err).__name__))
+
+if not isinstance(raw, dict) or not isinstance(raw.get("web"), dict):
+    sys.exit("OAuth client JSON (%s) is not a 'Web application' client (expected top-level 'web' object) "
+             "[한국어] 웹 애플리케이션(Web application) 유형의 OAuth 클라이언트 JSON 이 아닙니다." % path)
+body = raw["web"]
+cid_raw = body.get("client_id")
+csec_raw = body.get("client_secret")
+if not isinstance(cid_raw, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*\.apps\.googleusercontent\.com", cid_raw.strip()):
+    sys.exit("OAuth client JSON (%s) has no valid client_id (...apps.googleusercontent.com; only [A-Za-z0-9._-] allowed) "
+             "[한국어] OAuth 클라이언트 JSON 의 client_id 형식이 올바르지 않습니다(...apps.googleusercontent.com)." % path)
+cid = cid_raw.strip()
+if not isinstance(csec_raw, str) or not csec_raw.strip() or re.search(r"[\x00-\x1f\x7f]", csec_raw):
+    sys.exit("OAuth client JSON (%s) has no valid client_secret (download the JSON right after creating the client; control characters are not allowed) "
+             "[한국어] OAuth 클라이언트 JSON 에 올바른 client_secret 이 없습니다. 클라이언트 생성 직후 내려받은 JSON 을 사용하세요." % path)
+
+uris = [str(u).strip() for u in (body.get("redirect_uris") or []) if str(u).strip()]
+if mode == "iap":
+    iap_uri = "https://iap.googleapis.com/v1/oauth/clientIds/%s:handleRedirect" % cid
+    if iap_uri not in uris:
+        print("WARN_URI|" + iap_uri, file=sys.stderr)
+elif expected_uri:
+    if expected_uri not in uris:
+        print("WARN_URI|" + expected_uri, file=sys.stderr)
+
+print(cid)
+PYOAUTH
+}
+
+# configure_iap_custom_oauth PROJECT REGION SERVICE JSON_FILE
+# Wires a downloaded Web OAuth client JSON into Cloud Run IAP via `gcloud iap settings set`.
+# Never prints or persists client_secret (writes a 0600 temp YAML inside a 0700 dir with EXIT/INT/TERM trap cleanup).
+configure_iap_custom_oauth() {
+  local project="$1" region="$2" service="$3" json_file="$4"
+  local cid="" err="" val_err="" set_rc=0 detail=""
+  val_err="$(mktemp)"
+  cid="$(validate_oauth_client_json "$json_file" "" iap 2>"$val_err" || true)"
+  if [[ -f "$val_err" ]]; then
+    while IFS= read -r _vline; do
+      if [[ "$_vline" == WARN_URI\|* ]]; then
+        warn "OAuth client JSON is missing the Cloud Run IAP redirect URI: ${_vline#WARN_URI|} (add it in Google Cloud Console > Auth > Clients). [한국어 안내] OAuth 클라이언트의 승인된 리디렉션 URI에 ${_vline#WARN_URI|} 를 추가하세요."
+      elif [[ -n "$_vline" ]]; then
+        err="$_vline"
+      fi
+    done <"$val_err"
+    rm -f "$val_err"
+  fi
+  [[ -n "$cid" ]] || die "${err:-invalid OAuth client JSON for IAP}"
+  if [[ "${DRY_RUN:-0}" == "1" ]]; then
+    info "[dry-run] configure custom IAP OAuth client (${cid}) on ${service} via gcloud iap settings set (secret masked)"
+    IAP_OAUTH_CLIENT="custom"
+    return 0
+  fi
+  detail="$(
+    set -euo pipefail
+    tmpdir="$(umask 077; mktemp -d)"
+    trap 'rm -rf "$tmpdir"' EXIT
+    trap 'rm -rf "$tmpdir"; exit 130' INT
+    trap 'rm -rf "$tmpdir"; exit 143' TERM
+    cfg="${tmpdir}/iap-settings.yaml"
+    if ! python3 - "$json_file" "$cfg" <<'PYIAPSET'
+import json, os, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    raw = json.load(fh)
+web = raw["web"]
+cid = str(web["client_id"]).strip()
+csec = str(web["client_secret"]).strip()
+fd = os.open(sys.argv[2], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as fh:
+    fh.write("accessSettings:\n")
+    fh.write("  oauthSettings:\n")
+    fh.write("    clientId: %s\n" % json.dumps(cid))
+    fh.write("    clientSecret: %s\n" % json.dumps(csec))
+PYIAPSET
+    then
+      printf '__PREP_ERR__'
+      exit 1
+    fi
+    set_err="${tmpdir}/err.log"
+    if retry gcloud iap settings set "$cfg" \
+        --project="$project" --resource-type=cloud-run --region="$region" --service="$service" --quiet >/dev/null 2>"$set_err"; then
+      exit 0
+    fi
+    python3 - "$json_file" "$set_err" <<'PYSCRUB' || true
+import json, re, sys
+try:
+    with open(sys.argv[2], encoding="utf-8", errors="replace") as fh:
+        txt = " ".join(fh.read().splitlines()[-3:])
+except Exception:
+    txt = ""
+try:
+    with open(sys.argv[1], encoding="utf-8") as fh:
+        sec = str((json.load(fh).get("web") or {}).get("client_secret") or "").strip()
+    if sec:
+        txt = txt.replace(sec, "****")
+except Exception:
+    pass
+txt = re.sub(r"GOCSPX-[^\s\"']+", "GOCSPX-****", txt)
+sys.stdout.write(txt[:240])
+PYSCRUB
+    exit 1
+  )" || set_rc=$?
+  if [[ "$set_rc" == "0" ]]; then
+    IAP_OAUTH_CLIENT="custom"
+    info "configured custom IAP OAuth client (${cid}) on ${service} (secret masked)"
+    guide_auto "맞춤 IAP OAuth 클라이언트(${cid})를 ${service} 에 자동 연결"
+    return 0
+  fi
+  [[ "$detail" == "__PREP_ERR__" ]] && die "failed to prepare IAP OAuth settings file"
+  warn "could not apply custom IAP OAuth client (${cid}) on ${service}: ${detail} [한국어 안내] ${service} 의 Cloud Run IAP 맞춤 OAuth 클라이언트 설정에 실패했습니다(${detail}). --oauth-client-json 으로 직접 Google OAuth 모드(google_oauth)를 사용하거나 콘솔에서 IAP OAuth 설정을 확인하세요."
+  return 1
+}
+
+# preflight_iap_signin_risk PROJECT PROJECT_NUMBER REGION SERVICE ACCESS_MODE BASE_URL ACCOUNT ADMINS VIEWERS
+# Read-only check (runs in both --preflight-only and install) that warns early when Google-managed Cloud Run IAP
+# (application=995920231026&source=scrip / ServiceNotAllowed) is likely to block Google sign-in:
+#   1) deployer/admin email domain differs from project owner domain(s) or detected org domain, OR
+#   2) iam.managed.allowedPolicyMembers lists multiple organizations (2+ organizations/ in allowedPrincipalSets), OR
+#   3) org domain could not be read (IAP_ORG_DOMAIN empty) while DRS (ORGPOL_DRS=1) is enforced.
+# Prints exact Redirect URI, Console OAuth client creation link, and one-click --oauth-client-json command.
+preflight_iap_signin_risk() {
+  local project="$1" number="$2" region="$3" service="$4" access_mode="$5" base_url="$6"
+  local account="$7" admins="${8:-}" viewers="${9:-}"
+  [[ "$access_mode" == "google" || "$access_mode" == "iap" ]] || return 0
+  [[ "${DRY_RUN:-0}" == "1" && "${PREFLIGHT_ONLY:-0}" != "1" ]] && return 0
+  [[ "${IAP_OAUTH_CLIENT:-}" == "custom" ]] && return 0
+  [[ -n "${IAP_OAUTH_CLIENT_JSON:-}" ]] && return 0
+  [[ "$access_mode" == "google" && -n "${GOOGLE_OAUTH_CLIENT_ID:-}" ]] && return 0
+
+  local bridge_svc="${service}-signin"
+  local iap_svc="$bridge_svc"
+  [[ "$access_mode" == "iap" ]] && iap_svc="$service"
+  local redirect_uri="${base_url%/}/auth/google/callback"
+  local redirect_label="리디렉션 URI (배포 전 확정값)"
+  local console_url="https://console.cloud.google.com/auth/clients/create?project=${project}"
+  local one_click="scripts/install.sh --project ${project} --region ${region}"
+  [[ -n "${CAPS_API_BASE_URL:-}" ]] && one_click+=" --caps-api-url ${CAPS_API_BASE_URL}"
+  [[ -n "${CAPS_API_PROJECT:-}" ]] && one_click+=" --caps-api-project ${CAPS_API_PROJECT}"
+  if [[ "$access_mode" == "iap" ]]; then
+    redirect_uri="https://iap.googleapis.com/v1/oauth/clientIds/<CLIENT_ID>:handleRedirect"
+    redirect_label="IAP 리디렉션 URI (클라이언트 생성 후 등록)"
+    one_click+=" --access-mode iap --oauth-client-json <client_secret.json>"
+  else
+    one_click+=" --oauth-client-json <client_secret.json>"
+  fi
+
+  local res="" status="" reasons=""
+  res="$(ACP_IAP_PF_PROJECT="$project" ACP_IAP_PF_REGION="$region" ACP_IAP_PF_SVC="$iap_svc" \
+    ACP_IAP_PF_ACCOUNT="$account" ACP_IAP_PF_ADMINS="$admins" ACP_IAP_PF_VIEWERS="$viewers" \
+    ACP_IAP_PF_ORG_DOMAIN="${IAP_ORG_DOMAIN:-}" ACP_IAP_PF_DRS="${ORGPOL_DRS:-0}" \
+    ACP_IAP_PF_MULTI_ORG="${ORGPOL_MULTI_ORG:-0}" python3 - <<'PYIAPRISK' 2>/dev/null || true
+import json, os, re, subprocess
+
+project = os.environ["ACP_IAP_PF_PROJECT"]
+region = os.environ["ACP_IAP_PF_REGION"]
+svc = os.environ["ACP_IAP_PF_SVC"]
+account = os.environ.get("ACP_IAP_PF_ACCOUNT") or ""
+admins = os.environ.get("ACP_IAP_PF_ADMINS") or ""
+viewers = os.environ.get("ACP_IAP_PF_VIEWERS") or ""
+org_domain = (os.environ.get("ACP_IAP_PF_ORG_DOMAIN") or "").strip().lower()
+drs = os.environ.get("ACP_IAP_PF_DRS") == "1"
+multi_org = os.environ.get("ACP_IAP_PF_MULTI_ORG") == "1"
+EMAIL_RE = re.compile(r"^[a-z0-9._%+'\-]+@([a-z0-9-]+(?:\.[a-z0-9-]+)+)$")
+
+
+def gc(*args):
+    try:
+        r = subprocess.run(["gcloud", *args, "--quiet"], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+        return r.returncode, r.stdout, r.stderr
+    except Exception:  # pylint: disable=broad-except
+        return 1, "", ""
+
+
+def domain_of(raw):
+    val = (raw or "").strip().lower()
+    for pfx in ("user:", "group:", "domain:"):
+        if val.startswith(pfx):
+            val = val[len(pfx):]
+            if pfx == "domain:":
+                return val if "." in val and not val.endswith("gserviceaccount.com") else ""
+    if val.startswith("*@"):
+        val = "x" + val[1:]
+    m = EMAIL_RE.match(val)
+    if not m:
+        return ""
+    dom = m.group(1)
+    return "" if dom.endswith("gserviceaccount.com") else dom
+
+
+# Skip warning if a custom IAP OAuth client is already configured on the service or project.
+for scope in (["--resource-type=cloud-run", "--service=" + svc, "--region=" + region], []):
+    rc, so, _ = gc("iap", "settings", "get", "--project=" + project, *scope, "--format=json")
+    if rc == 0 and "{" in so:
+        try:
+            data = json.loads(so[so.index("{"):])
+            if ((data.get("accessSettings") or {}).get("oauthSettings") or {}).get("clientId"):
+                print("CUSTOM|")
+                raise SystemExit(0)
+        except ValueError:
+            pass
+
+caller_domains = []
+for token in [account] + re.split(r"[,\s]+", admins + "," + viewers):
+    dom = domain_of(token)
+    if dom and dom not in caller_domains:
+        caller_domains.append(dom)
+
+owner_domains = []
+rc, so, _ = gc("projects", "get-iam-policy", project, "--format=json")
+if rc == 0 and "{" in so:
+    try:
+        pol = json.loads(so[so.index("{"):])
+        for b in pol.get("bindings") or []:
+            if b.get("role") == "roles/owner":
+                for m in b.get("members") or []:
+                    dom = domain_of(m)
+                    if dom and dom not in owner_domains:
+                        owner_domains.append(dom)
+    except ValueError:
+        pass
+
+reasons = []
+if org_domain:
+    diff_org = [d for d in caller_domains if d != org_domain]
+    if diff_org:
+        reasons.append("설치/관리자 도메인(%s)이 프로젝트 조직 도메인(%s)과 다름" % (", ".join(diff_org), org_domain))
+if owner_domains:
+    diff_owner = [d for d in caller_domains if d not in owner_domains]
+    if diff_owner:
+        reasons.append("설치/관리자 도메인(%s)이 프로젝트 소유자 도메인(%s)과 다름" % (", ".join(diff_owner), ", ".join(owner_domains)))
+if multi_org:
+    reasons.append("iam.managed.allowedPolicyMembers 에 복수 조직(2개 이상 organizations/) 허용")
+if drs and not org_domain:
+    reasons.append("도메인 제한 공유(DRS) 활성 상태에서 프로젝트 조직 도메인을 읽지 못함")
+
+if reasons:
+    print("RISK|" + "; ".join(reasons))
+else:
+    print("OK|")
+PYIAPRISK
+)"
+  status="${res%%|*}"
+  reasons="${res#*|}"
+  if [[ "$status" == "CUSTOM" ]]; then
+    IAP_OAUTH_CLIENT="custom"
+    return 0
+  fi
+  [[ "$status" == "RISK" ]] || return 0
+
+  warn "[주의] Google 관리형 Cloud Run IAP(application=995920231026&source=scrip / ServiceNotAllowed) 로그인 차단 위험 (${reasons}): 사용자가 프로젝트와 다른 조직 소속이거나 Google Workspace 관리 콘솔 '앱 > 추가 Google 서비스 > 개별 제어가 없는 추가 서비스 액세스(Apps > Additional Google services > Access to additional services without individual control)'가 OFF 이면 로그인이 차단됩니다. 우회 방법: (1) OAuth 클라이언트 생성(${console_url}) 시 리디렉션 URI ${redirect_uri} 등록 후 '${one_click}' 실행, (2) Workspace 추가 Google 서비스(개별 제어 없음) ON, 또는 (3) 배포 후 내장 'admin' 계정(Secret Manager: ${ADMIN_SECRET_NAME:-${service}-admin-password})으로 로그인해 설정 > 접근 제어에서 Google OAuth 클라이언트 연결(재배포 없음)."
+  info "  [OAuth 사전 준비] ${redirect_label}: ${redirect_uri}"
+  info "  [OAuth 사전 준비] OAuth 클라이언트 생성 링크   : ${console_url}"
+  info "  [OAuth 사전 준비] 원클릭 설치/업데이트 명령    : ${one_click}"
 }
 
 # configure_iap_access PROJECT PROJECT_NUMBER REGION SERVICE MODE [EXTRA_MEMBERS]
@@ -799,8 +1170,13 @@ PYIAP
   case "${IAP_OAUTH_CLIENT:-unknown}" in
     custom) IAP_REPORT+=("  OAuth       : 맞춤 OAuth 클라이언트. IAP가 허용한 조직 밖 계정도 Google 로그인 가능") ;;
     managed) IAP_REPORT+=("  OAuth       : Google 관리형. 이 프로젝트 조직${IAP_ORG_DOMAIN:+(${IAP_ORG_DOMAIN})} 계정만 Google 로그인 가능")
-      IAP_REPORT+=("                조직 밖 계정(협력사, 계열사 다른 조직, 개인 Gmail)은 IAP 화면에서 막힙니다") ;;
-    *) IAP_REPORT+=("  OAuth       : 확인 불가. 기본값(Google 관리형)이면 이 프로젝트 조직 계정만 Google 로그인 가능") ;;
+      IAP_REPORT+=("                조직 밖 계정(협력사, 계열사 다른 조직, 개인 Gmail)은 IAP 화면에서 막힙니다")
+      IAP_REPORT+=("  ServiceNotAllowed (application=995920231026) 발생 시:")
+      IAP_REPORT+=("                (1) Workspace '앱 > 추가 Google 서비스 > 개별 제어가 없는 추가 서비스 액세스' ON, 또는")
+      IAP_REPORT+=("                (2) OAuth 클라이언트 생성(https://console.cloud.google.com/auth/clients/create?project=${project}) 후 --oauth-client-json <파일> 로 재실행, 또는")
+      IAP_REPORT+=("                (3) 내장 'admin' 계정(Secret Manager) 로그인 후 설정 > 접근 제어에서 OAuth 클라이언트 연결") ;;
+    *) IAP_REPORT+=("  OAuth       : 확인 불가. 기본값(Google 관리형)이면 이 프로젝트 조직 계정만 Google 로그인 가능")
+      IAP_REPORT+=("  ServiceNotAllowed (application=995920231026) 발생 시: Workspace '추가 Google 서비스(개별 제어 없음)' ON 또는 --oauth-client-json <파일> 사용") ;;
   esac
   if [[ "$mode" == "bridge" && -n "${OAUTH_CONNECT_SECRET:-}" ]]; then
     IAP_REPORT+=("  조직 밖 계정 : 설정 > 접근 제어 > 'Google OAuth 클라이언트' 연결 (재배포 없음, README 5.4)")
@@ -1122,7 +1498,11 @@ for lp in linked:
     fields = (so or "").strip().split()
     number = fields[0] if fields and fields[0].isdigit() else ""
     if rc != 0 or not number:
-        reason = ((se or "").strip().splitlines() or ["조회 실패"])[-1][:160]
+        _raw_lines = [ln.strip() for ln in (se or "").splitlines() if ln.strip()]
+        reason = re.sub(r"\s+", " ", _raw_lines[-1] if _raw_lines else "조회 실패").strip()
+        while reason and reason[-1] in ("'", '"') and reason.count(reason[-1]) % 2 == 1:
+            reason = reason[:-1].rstrip()
+        reason = reason[:160] or "조회 실패"
         out("WARN", "연결 프로젝트 %s: 설치 계정(%s)이 프로젝트를 조회할 수 없습니다(%s). 허브 설치는 계속되지만 이 프로젝트의 데이터는 "
             "대시보드에 보이지 않습니다. [담당: 연결 프로젝트 소유자] 프로젝트 ID 오타가 아니라면 소유자가 대시보드 서비스 계정에 읽기 역할을 "
             "직접 부여하세요: gcloud projects add-iam-policy-binding %s --member=\"serviceAccount:%s\" --role=\"roles/viewer\" "
@@ -1473,7 +1853,7 @@ base = "https://bigquery.googleapis.com/bigquery/v2/projects/%s/datasets" % proj
 
 
 def get(url):
-    req = urllib.request.Request(url, headers={"Authorization": "Bearer " + token})
+    req = urllib.request.Request(url, headers={"Authorization": "Bearer " + token, "X-Goog-User-Project": project})
     with urllib.request.urlopen(req, timeout=15) as resp:
         return json.load(resp)
 
@@ -1951,7 +2331,7 @@ preflight_caller_permissions() {
 preflight_org_policies() {
   local project="$1" region="$2" dslocation="${3:-$2}" out rc=0
   ORGPOL_DRS=0; ORGPOL_REQUIRE_INVOKER_IAM=0; ORGPOL_BINAUTHZ=""; ORGPOL_VPC_EGRESS=0; ORGPOL_NO_DEFAULT_POOL=0
-  ORGPOL_LOCATIONS_RESTRICTED=0
+  ORGPOL_LOCATIONS_RESTRICTED=0; ORGPOL_MULTI_ORG=0
   VPCSC_RESTRICTED=""
   log "0/8 Organization policy preflight (조직 정책 사전 점검: ${project})"
   [[ "${DRY_RUN:-0}" == "1" ]] || gcloud services enable cloudresourcemanager.googleapis.com orgpolicy.googleapis.com \
@@ -1967,6 +2347,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 
 project = os.environ["ACP_PF_PROJECT"]
 region = os.environ["ACP_PF_REGION"].lower()
@@ -2020,6 +2401,30 @@ VPCSC_SERVICES = ["storage.googleapis.com", "bigquery.googleapis.com", "discover
                   "iap.googleapis.com", "iam.googleapis.com", "cloudresourcemanager.googleapis.com"]
 
 
+TRANSIENT_NET = re.compile(
+    r"network connectivity|UNAVAILABLE|DEADLINE_EXCEEDED|Connection reset|timed out|timeout|"
+    r"Temporary failure in name resolution|SSL|EOF occurred|502|503|504|try again",
+    re.I,
+)
+
+
+def _retry_delay(secs):
+    ov = os.environ.get("ACP_RETRY_SLEEP")
+    return float(ov) if (ov is not None and ov != "") else float(secs)
+
+
+def clean_err(text, limit=120):
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    raw = re.sub(r"\s+", " ", lines[-1] if lines else "").strip()
+    while raw and raw[0] in ("'", '"') and raw.count(raw[0]) % 2 == 1:
+        raw = raw[1:].lstrip()
+    while raw and raw[-1] in ("'", '"') and raw.count(raw[-1]) % 2 == 1:
+        raw = raw[:-1].rstrip()
+    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ("'", '"'):
+        raw = raw[1:-1].strip()
+    return raw[:limit]
+
+
 def gcloud(args):
     try:
         r = subprocess.run(["gcloud"] + args, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
@@ -2030,13 +2435,22 @@ def gcloud(args):
 
 def fetch(kind, name):
     base = ["resource-manager", "org-policies"] if kind == "legacy" else ["org-policies"]
-    rc, so, se = gcloud(base + ["describe", "constraints/" + name, "--project", project, "--effective", "--format=json"])
-    if rc != 0:
+    cmd = base + ["describe", "constraints/" + name, "--project", project, "--effective", "--format=json"]
+    se = ""
+    for attempt, wait_s in enumerate((2, 4, 0)):
+        rc, so, se = gcloud(cmd)
+        if rc == 0:
+            try:
+                return name, json.loads(so[so.index("{"):]), ""
+            except ValueError:
+                return name, None, so
+        if attempt < 2 and TRANSIENT_NET.search(se or ""):
+            delay = _retry_delay(wait_s)
+            if delay > 0:
+                time.sleep(delay)
+            continue
         return name, None, se
-    try:
-        return name, json.loads(so[so.index("{"):]), ""
-    except ValueError:
-        return name, None, so
+    return name, None, se
 
 
 def json_list(text):
@@ -2080,7 +2494,7 @@ def vpcsc_perimeter():
     rc, so, se = gcloud(["projects", "get-ancestors", project, "--format=json"])
     if rc != 0:
         PERIMETER_STATE.update(state="unreadable", reason="프로젝트 상위 리소스(조직) 조회 실패: %s"
-                               % ((se or "").strip().splitlines() or [""])[-1][:120])
+                               % clean_err(se, 120))
         return None
     org = next((str(a.get("id")) for a in json_list(so) if isinstance(a, dict) and a.get("type") == "organization"), "")
     if not org:
@@ -2090,7 +2504,7 @@ def vpcsc_perimeter():
     rc, so, se = acm(["policies", "list", "--organization", org])
     if rc != 0:
         PERIMETER_STATE.update(state="unreadable", reason="Access Context Manager 액세스 정책 조회 실패: %s"
-                               % ((se or "").strip().splitlines() or [""])[-1][:120])
+                               % clean_err(se, 120))
         return None
     member = "projects/" + project_number
     unread_policies = 0
@@ -2156,7 +2570,7 @@ def unreadable_reason(err):
     if re.search(r"NOT_FOUND|not found|does not exist|Invalid constraint|INVALID_ARGUMENT|not a valid|unknown constraint",
                  err, re.I):
         return "absent", ""
-    return "error", ((err.strip().splitlines() or [""])[-1])[:160] or "gcloud 응답 없음"
+    return "error", clean_err(err, 160) or "gcloud 응답 없음"
 
 
 UNREAD = {}   # constraint -> hint, for constraints whose effective policy could not be read
@@ -2199,6 +2613,20 @@ def listed(policy):
 def managed_on(name):
     pol = mres.get(name, (None, ""))[0] or {}
     return any(r.get("enforce") for r in ((pol.get("spec") or {}).get("rules") or []))
+
+
+def managed_allowed_orgs(name):
+    pol = mres.get(name, (None, ""))[0] or {}
+    orgs = set()
+    for rule in ((pol.get("spec") or {}).get("rules") or []):
+        if not isinstance(rule, dict):
+            continue
+        psets = (rule.get("parameters") or {}).get("allowedPrincipalSets") or []
+        if isinstance(psets, list):
+            for entry in psets:
+                for m in re.findall(r"organizations/(\d+)", str(entry)):
+                    orgs.add(m)
+    return sorted(orgs)
 
 
 GROUPS = {"asia": {"asia"}, "europe": {"eu", "europe"}, "us": {"us", "northamerica"},
@@ -2285,6 +2713,8 @@ elif readable("gcp.resourceLocations"):
 
 # 2. Domain restricted sharing (legacy and managed)
 allowed, denied, allv = listed(lp("iam.allowedPolicyMemberDomains"))
+if len(managed_allowed_orgs("iam.managed.allowedPolicyMembers")) >= 2:
+    sets["ORGPOL_MULTI_ORG"] = "1"
 if allowed or allv == "DENY" or managed_on("iam.managed.allowedPolicyMembers"):
     sets["ORGPOL_DRS"] = "1"
     lines.append("AUTO|도메인 제한 공유(iam.allowedPolicyMemberDomains) 사용 중: allUsers/allAuthenticatedUsers 바인딩을 건너뛰고 "
@@ -2518,7 +2948,7 @@ PYORG
       SET)
         var="${line%%=*}"
         case "$var" in
-          ORGPOL_DRS|ORGPOL_REQUIRE_INVOKER_IAM|ORGPOL_BINAUTHZ|ORGPOL_VPC_EGRESS|ORGPOL_NO_DEFAULT_POOL|VPCSC_RESTRICTED|ORGPOL_LOCATIONS_RESTRICTED)
+          ORGPOL_DRS|ORGPOL_REQUIRE_INVOKER_IAM|ORGPOL_BINAUTHZ|ORGPOL_VPC_EGRESS|ORGPOL_NO_DEFAULT_POOL|VPCSC_RESTRICTED|ORGPOL_LOCATIONS_RESTRICTED|ORGPOL_MULTI_ORG)
             printf -v "$var" '%s' "${line#*=}" ;;
         esac ;;
     esac
@@ -2795,14 +3225,21 @@ ensure_secret_created() {
     info "[dry-run] create secret ${secret} in ${region}"
     return 0
   fi
-  local sm_err
+  local sm_err sm_attempt
   sm_err="$(mktemp)"
-  if gcloud secrets create "$secret" --project "$project" \
-      --replication-policy=user-managed --locations="$region" \
-      --labels=app=ai-control-plane >/dev/null 2>"$sm_err"; then
-    rm -f "$sm_err"
-    return 0
-  fi
+  for sm_attempt in 1 2 3; do
+    if gcloud secrets create "$secret" --project "$project" \
+        --replication-policy=user-managed --locations="$region" \
+        --labels=app=ai-control-plane >/dev/null 2>"$sm_err"; then
+      rm -f "$sm_err"
+      return 0
+    fi
+    if [[ $sm_attempt -lt 3 ]] && is_service_disabled_error "$sm_err"; then
+      _retry_sleep_common "$((sm_attempt * 10))"
+      continue
+    fi
+    break
+  done
   # Where the organization restricts resource locations, the secret is never created with automatic replication
   # (Google-chosen locations) instead: the regional failure is shown as it is.
   if [[ "${ORGPOL_LOCATIONS_RESTRICTED:-0}" == "1" ]] || grep -Eiq 'resourceLocations|violates constraint' "$sm_err"; then
@@ -2835,10 +3272,11 @@ _bind_project_role_retry() {
       rm -f "$err_file"
       return 0
     fi
-    if [[ $attempt -lt 4 ]] \
-        && grep -Eiq 'does not exist|NOT_FOUND|INVALID_ARGUMENT|ABORTED|UNAVAILABLE|CONFLICT|409|429|concurrent' "$err_file" \
-        && ! grep -Eiq 'PERMISSION_DENIED|does not have permission' "$err_file"; then
-      sleep 4
+    if [[ $attempt -lt 4 ]] && {
+        is_service_disabled_error "$err_file" \
+        || { grep -Eiq 'does not exist|NOT_FOUND|INVALID_ARGUMENT|ABORTED|UNAVAILABLE|CONFLICT|409|429|concurrent' "$err_file" \
+             && ! grep -Eiq 'PERMISSION_DENIED|does not have permission' "$err_file"; }; }; then
+      _retry_sleep_common 4
     else
       break
     fi
