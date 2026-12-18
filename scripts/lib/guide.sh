@@ -6,6 +6,7 @@
 # it runs or execs, per-project child runs) appends events to ONE state directory (INSTALL_GUIDE_STATE, exported):
 #   guide_auto TEXT            something the installer handled by itself (adapted, granted, retried, ...)
 #   guide_warn TEXT            a warning the install continued past
+#   guide_unverified TEXT HOW  a check that could not be decided (never counted as passed)
 #   guide_block ID DETAIL K=V  a blocker of the catalog in install_guide.py (K=V fill its remediation templates)
 #   guide_error TEXT           the message of die()
 #   guide_step TEXT            a step header of log() ("3/8 ..." means resources may have been created)
@@ -86,6 +87,9 @@ guide_init() {
     guide__emit meta started "$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || true)"
     guide__emit meta root "$(cd "${GUIDE_LIB_DIR}/../.." 2>/dev/null && pwd)"
     guide__emit meta mode install
+    # Release ref of this run (ACP_REF / CAPS_API_REF): follow-up commands of the report name the same release.
+    [[ -n "${ACP_REF:-}" && "$product" == "acp" ]] && guide__emit meta ref "${ACP_REF}"
+    [[ -n "${CAPS_API_REF:-}" && "$product" == "caps" ]] && guide__emit meta ref "${CAPS_API_REF}"
     local a
     for a in "$@"; do guide__emit arg "$a"; done
   fi
@@ -104,6 +108,9 @@ guide_mode() { guide__emit meta mode "$1"; }
 guide_auto() { guide__emit auto "$*"; }
 guide_warn() { guide__emit warn "$*"; }
 guide_error() { guide__emit error "$*"; }
+# guide_unverified TEXT [HOW]: a check that could not be decided (no read access, no answer). It is never counted as
+# passed: the report lists it with HOW (a command that verifies it) and a read-only check exits 1.
+guide_unverified() { guide__emit unverified "${1-}" "${2-}"; }
 guide_step() { guide__emit step "$*"; }
 guide_mark_changes() { guide__emit changes 1; }
 guide_stopped_by_blockers() { guide__emit stopped blockers; }
@@ -134,7 +141,7 @@ guide_preflight_exit() {
   local rc=0
   if [[ "$(guide_count 'block|blockj')" != "0" ]]; then
     rc=2
-  elif [[ "$(guide_count warn)" != "0" ]]; then
+  elif [[ "$(guide_count 'warn|unverified')" != "0" ]]; then
     rc=1
   fi
   guide_exit_intended "$rc"

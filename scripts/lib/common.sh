@@ -12,6 +12,7 @@ if [[ -f "$(dirname "${BASH_SOURCE[0]}")/guide.sh" ]]; then
 else
   # A partial copy of the scripts without the guide: every guide_* call is a no-op (no report).
   for _guide_fn in guide_init guide_ctx guide_mode guide_auto guide_warn guide_error guide_step guide_mark_changes \
+      guide_unverified \
       guide_stopped_by_blockers guide_block guide_block_json guide_add_cleanup guide_report guide_warn_hook guide_exit_intended; do
     eval "${_guide_fn}() { :; }"
   done
@@ -192,6 +193,11 @@ normalize_project_id() {
 validate_project_id() {
   local pid="${1:-}" where="${2:-configuration}" lower
   [[ -n "$pid" && "$pid" != your-* && "$pid" != "PROJECT_ID" ]] || die "set PROJECT_ID in ${where}"
+  if [[ "$pid" =~ ^[0-9]{6,}$ ]]; then
+    die "invalid PROJECT_ID '${pid}' in ${where}: this looks like a project NUMBER; the installer needs the project ID. Look it up and re-run with it: gcloud projects describe ${pid} --format='value(projectId)'
+  [한국어 안내] '${pid}' 는 프로젝트 번호로 보입니다. 설치에는 프로젝트 ID(영문 소문자로 시작)가 필요합니다. 아래 명령으로 ID 를 확인한 뒤 --project <프로젝트 ID> 로 다시 실행하세요:
+    gcloud projects describe ${pid} --format='value(projectId)'"
+  fi
   if [[ "$pid" =~ [A-Z] ]]; then
     lower="$(printf '%s' "$pid" | tr '[:upper:]' '[:lower:]')"
     die "PROJECT_ID '${pid}' contains uppercase letters (looks like a project Name). Set the lowercase project ID instead (for example '${lower}')"
@@ -842,6 +848,352 @@ ensure_gcloud_auth() {
   printf '%s' "$acct"
 }
 
+# ---------------------------------------------------------------------------------------------- environment preflight
+# Cloud Run regions known when this release was made. Only used when the live list (gcloud run regions list) cannot be
+# read: a region in this list is accepted, any other one is reported as "could not be verified" (never blocked from a
+# list that may be out of date).
+ACP_KNOWN_RUN_REGIONS="africa-south1 asia-east1 asia-east2 asia-northeast1 asia-northeast2 asia-northeast3 asia-south1 asia-south2 asia-southeast1 asia-southeast2 australia-southeast1 australia-southeast2 europe-central2 europe-north1 europe-north2 europe-southwest1 europe-west1 europe-west10 europe-west12 europe-west2 europe-west3 europe-west4 europe-west6 europe-west8 europe-west9 me-central1 me-central2 me-west1 northamerica-northeast1 northamerica-northeast2 northamerica-south1 southamerica-east1 southamerica-west1 us-central1 us-east1 us-east4 us-east5 us-south1 us-west1 us-west2 us-west3 us-west4"
+
+# env_stop MESSAGE_EN MESSAGE_KO: a tool of this computer is missing or too old. Nothing in the cloud was touched.
+env_stop() {
+  guide_block tool_missing "$1" "message=$2"
+  guide_stopped_by_blockers
+  die "$1
+  [한국어 안내] $2
+   - 가장 쉬운 방법: Google Cloud Shell(https://shell.cloud.google.com)에서 같은 명령을 실행하세요 (gcloud·bq·python3·git·curl 포함).
+   - 로컬 PC: gcloud components update (bq: gcloud components install bq), python3 3.7 이상 설치 후 다시 실행하세요.
+   - 클라우드 리소스는 아무것도 만들거나 바꾸지 않았습니다."
+}
+
+# preflight_environment TOOL...: checks this computer before any cloud call: bash 3.2+ (the macOS system bash works),
+# the named tools on PATH, python3 3.7+ and a gcloud that has the `gcloud storage` commands the installer uses.
+# Stops with a Korean guide (and a tool_missing blocker in the install report when python3 itself works).
+preflight_environment() {
+  local tool major="${BASH_VERSINFO[0]:-0}" minor="${BASH_VERSINFO[1]:-0}" gver=""
+  if [[ "$major" -lt 3 || ( "$major" -eq 3 && "$minor" -lt 2 ) ]]; then
+    env_stop "bash ${BASH_VERSION:-?} is too old (bash 3.2 or newer is required)" \
+      "bash 버전(${BASH_VERSION:-?})이 너무 낮습니다. bash 3.2 이상이 필요합니다."
+  fi
+  for tool in "$@"; do
+    command -v "$tool" >/dev/null 2>&1 && continue
+    case "$tool" in
+      gcloud) env_stop "gcloud is required but was not found on PATH (install the Google Cloud CLI: https://cloud.google.com/sdk/docs/install)" \
+        "gcloud(Google Cloud CLI)를 찾을 수 없습니다. 설치: https://cloud.google.com/sdk/docs/install" ;;
+      bq) env_stop "bq is required but was not found on PATH (it ships with the Google Cloud CLI: gcloud components install bq)" \
+        "bq 명령을 찾을 수 없습니다. Google Cloud CLI 구성요소입니다: gcloud components install bq (apt/yum 설치본은 google-cloud-cli-bq 패키지 확인)" ;;
+      python3) env_stop "python3 is required but was not found on PATH (python3 3.7 or newer)" \
+        "python3 를 찾을 수 없습니다. python3 3.7 이상이 필요합니다." ;;
+      curl) env_stop "curl is required but was not found on PATH (the installer checks the Caps API with it)" \
+        "curl 을 찾을 수 없습니다. Caps API 상태 확인에 필요합니다." ;;
+      git) env_stop "git is required but was not found on PATH" "git 을 찾을 수 없습니다." ;;
+      *) env_stop "${tool} is required but was not found on PATH" "${tool} 명령을 찾을 수 없습니다." ;;
+    esac
+  done
+  if command -v python3 >/dev/null 2>&1 && ! python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 7) else 1)' 2>/dev/null; then
+    env_stop "python3 $(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null || echo '?') is too old (python3 3.7 or newer is required)" \
+      "python3 버전이 너무 낮습니다(3.7 이상 필요). python3 --version 으로 확인하세요."
+  fi
+  if command -v gcloud >/dev/null 2>&1; then
+    gver="$(gcloud version 2>/dev/null | sed -n 's/^Google Cloud SDK \([0-9][0-9.]*\).*/\1/p' | head -n 1 || true)"
+    [[ -n "$gver" ]] && guide_ctx gcloud_version "$gver"
+    if ! gcloud storage buckets --help >/dev/null 2>&1; then
+      env_stop "this gcloud${gver:+ (${gver})} has no 'gcloud storage' commands; update it: gcloud components update" \
+        "설치된 gcloud${gver:+(${gver})}에 'gcloud storage' 명령이 없습니다(구버전). gcloud components update 로 업데이트하세요."
+    fi
+  fi
+  return 0
+}
+
+# gcloud_impersonated_account: the service account gcloud impersonates (--impersonate-service-account as a property:
+# gcloud config set auth/impersonate_service_account SA, or CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT), or nothing.
+# Every gcloud call and access token of the run is then the service account's, not the signed-in user's.
+gcloud_impersonated_account() {
+  local sa
+  sa="$(trim_ws "$(gcloud config get-value auth/impersonate_service_account 2>/dev/null || true)")"
+  sa="${sa%%,*}"
+  [[ "$sa" == *@*.gserviceaccount.com ]] && printf '%s' "$sa"
+  return 0
+}
+
+# caller_effective_account ACCOUNT: the principal whose permissions decide this run: the impersonated service account
+# when gcloud impersonates one, else ACCOUNT (the active gcloud account).
+caller_effective_account() {
+  local sa
+  sa="$(gcloud_impersonated_account)"
+  if [[ -n "$sa" ]]; then printf '%s' "$sa"; else printf '%s' "$(trim_ws "${1:-}")"; fi
+}
+
+# resolve_project_ref VALUE: a project NUMBER given where a project ID is expected is looked up (read-only) and its ID
+# printed; anything else is printed unchanged. An unreadable number stops with how to look it up.
+resolve_project_ref() {
+  local ref="${1:-}" pid=""
+  if [[ ! "$ref" =~ ^[0-9]{6,}$ ]]; then
+    printf '%s' "$ref"
+    return 0
+  fi
+  pid="$(gcloud projects describe "$ref" --format='value(projectId)' 2>/dev/null | tail -n 1 | tr -d '[:space:]' || true)"
+  if [[ "$pid" =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]$ ]]; then
+    # Handled automatically (not a warning): the report lists it under what the installer did by itself.
+    printf "    '%s' is a project number; using its project ID '%s' [한국어] 프로젝트 번호 '%s' 를 프로젝트 ID '%s' 로 바꿔 진행합니다.\n" \
+      "$ref" "$pid" "$ref" "$pid" >&2
+    guide_auto "프로젝트 번호 ${ref} 를 프로젝트 ID ${pid} 로 자동 변환"
+    printf '%s' "$pid"
+    return 0
+  fi
+  guide_block project_inaccessible "project number ${ref} could not be resolved to a project ID" "project=${ref}"
+  guide_stopped_by_blockers
+  die "'${ref}' looks like a project NUMBER and this account cannot resolve it to a project ID (typo, or no access). Pass the project ID instead: --project PROJECT_ID
+  [한국어 안내] '${ref}' 는 프로젝트 번호로 보이는데, 현재 계정으로 프로젝트 ID 를 조회하지 못했습니다(오타이거나 권한 없음).
+   - 프로젝트 ID 확인: gcloud projects describe ${ref} --format='value(projectId)'  (또는 콘솔 상단 프로젝트 선택기)
+   - 확인한 ID 로 다시 실행: --project <프로젝트 ID>"
+}
+
+# preflight_project_state PROJECT: read-only. A project that is being deleted (DELETE_REQUESTED, 30 days) refuses every
+# change; stop before anything is tried.
+preflight_project_state() {
+  local project="$1" state
+  state="$(gcloud projects describe "$project" --format='value(lifecycleState)' 2>/dev/null | tail -n 1 | tr -d '[:space:]' || true)"
+  case "$state" in
+    DELETE_REQUESTED|DELETE_IN_PROGRESS)
+      guide_block project_not_active "lifecycleState=${state}" "project=${project}" "state=${state}"
+      preflight_stop "project ${project} is not active (lifecycleState=${state}): restore it (gcloud projects undelete ${project}) or use another project.
+   [한국어 안내] 프로젝트 '${project}' 가 삭제 요청 상태(${state})입니다. 30일 안이면 프로젝트 소유자가 복구할 수 있습니다: gcloud projects undelete ${project}. 복구하지 않을 프로젝트라면 다른 프로젝트 ID 로 다시 실행하세요." ;;
+  esac
+  return 0
+}
+
+# preflight_region PROJECT REGION: read-only. Checks REGION against the regions Cloud Run offers this project. A region
+# that is not offered stops with the closest names; when the list cannot be read, a region this release knows passes
+# and any other one is reported as "could not be verified".
+preflight_region() {
+  local project="$1" region="$2" list="" count nearest=""
+  list="$(gcloud run regions list --project "$project" --format='value(locationId)' 2>/dev/null \
+    | tr -d '\r' | grep -E '^[a-z]+-[a-z]+[0-9]+$' || true)"
+  count="$(printf '%s\n' "$list" | sed '/^$/d' | wc -l | tr -d '[:space:]')"
+  if [[ "$count" -ge 5 ]]; then
+    if printf '%s\n' "$list" | grep -qx "$region"; then
+      info "[OK]   리전 ${region}: Cloud Run 사용 가능"
+      return 0
+    fi
+    nearest="$(python3 -c '
+import difflib, sys
+print(", ".join(difflib.get_close_matches(sys.argv[1], sys.argv[2].split(), n=3, cutoff=0.6)))' "$region" "$(printf '%s ' $list)" 2>/dev/null || true)"
+    guide_block region_unavailable "region ${region} is not offered by Cloud Run in ${project}" "project=${project}" \
+      "region=${region}" "nearest=${nearest}" "suggest_region=${nearest%%,*}"
+    preflight_stop "region '${region}' is not a Cloud Run region of project ${project}${nearest:+ (closest: ${nearest})}. Re-run with a region of: gcloud run regions list --project ${project}
+   [한국어 안내] '${region}' 은(는) 이 프로젝트에서 Cloud Run 을 쓸 수 있는 리전이 아닙니다(오타 또는 미지원 리전)${nearest:+. 비슷한 리전: ${nearest}}. 사용 가능한 리전 확인: gcloud run regions list --project ${project} --format='value(locationId)'. --region 값을 바꿔 다시 실행하세요."
+    return 0
+  fi
+  if [[ " ${ACP_KNOWN_RUN_REGIONS} " == *" ${region} "* ]]; then
+    return 0
+  fi
+  printf '    [확인 불가] 리전 %s 이(가) Cloud Run 리전인지 확인하지 못했습니다(리전 목록을 읽을 수 없고, 이 릴리스가 아는 리전 목록에도 없음).\n      확인 방법: gcloud run regions list --project %s\n' "$region" "$project" >&2
+  guide_unverified "리전 '${region}' 이(가) Cloud Run 리전인지 확인하지 못했습니다(리전 목록 조회 실패, 이 릴리스가 아는 목록에도 없음). 오타라면 2단계(버킷 생성)에서 멈춥니다." \
+    "gcloud run regions list --project ${project} --format='value(locationId)'"
+  return 0
+}
+
+# preflight_linked_projects HUB_PROJECT ACCOUNT RUNTIME_SA LINKED_CSV
+# Read-only checks of the projects monitored together with the hub (--link-projects): can this account read each one
+# and set its IAM policy (the install grants the dashboard's service account read roles there), is it in another
+# organization than the hub (domain restricted sharing there can refuse the hub's service account), and - when Access
+# Context Manager is readable - is it in another VPC Service Controls perimeter than the hub. Findings never stop the
+# hub install (linked projects are best effort); they are warnings with the owner and the exact fix, or "could not be
+# verified" notes.
+preflight_linked_projects() {
+  local hub="$1" account="$2" runtime_sa="$3" csv="$4" out line kind body how token member
+  [[ -n "$(trim_ws "$csv")" ]] || return 0
+  member="$(caller_iam_member "$(caller_effective_account "$account")")"
+  token="$(gcloud auth print-access-token 2>/dev/null || true)"
+  out="$(ACP_ACCESS_TOKEN="$token" ACP_LP_HUB="$hub" ACP_LP_MEMBER="$member" ACP_LP_SA="$runtime_sa" ACP_LP_LIST="$csv" \
+    ACP_LP_HUB_NUMBER="${PROJECT_NUMBER:-}" ACP_CRM_ENDPOINT="${ACP_CRM_ENDPOINT:-}" python3 - <<'PYLINK'
+import json
+import os
+import re
+import subprocess
+import urllib.error
+import urllib.request
+
+hub = os.environ["ACP_LP_HUB"]
+member = os.environ["ACP_LP_MEMBER"]
+sa = os.environ["ACP_LP_SA"]
+token = os.environ.get("ACP_ACCESS_TOKEN") or ""
+hub_number = os.environ.get("ACP_LP_HUB_NUMBER") or ""
+# ACP_CRM_ENDPOINT: offline tests only, and only a loopback address (the access token never goes anywhere else).
+crm = (os.environ.get("ACP_CRM_ENDPOINT") or "").rstrip("/")
+if not re.match(r"^http://(127\.0\.0\.1|localhost):[0-9]{1,5}$", crm):
+    crm = "https://cloudresourcemanager.googleapis.com"
+linked = []
+for raw in os.environ["ACP_LP_LIST"].split(","):
+    raw = raw.strip()
+    if raw and raw != hub and raw not in linked and re.match(r"^[a-z][a-z0-9-]{4,28}[a-z0-9]$", raw):
+        linked.append(raw)
+
+
+def gcloud(args):
+    try:
+        r = subprocess.run(["gcloud"] + args, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+    except Exception as err:  # pylint: disable=broad-except
+        return 1, "", str(err)
+    return r.returncode, r.stdout, r.stderr
+
+
+def json_list(text):
+    try:
+        data = json.loads(text[text.index("["):])
+    except ValueError:
+        return []
+    return data if isinstance(data, list) else []
+
+
+def org_of(project):
+    """Organization id, '' for a project outside any organization, None when the ancestry cannot be read."""
+    rc, so, _ = gcloud(["projects", "get-ancestors", project, "--format=json"])
+    if rc != 0:
+        return None
+    return next((str(a.get("id")) for a in json_list(so) if isinstance(a, dict) and a.get("type") == "organization"), "")
+
+
+NEED = ["resourcemanager.projects.setIamPolicy", "serviceusage.services.enable", "logging.sinks.create",
+        "bigquery.datasets.create"]
+
+
+def granted(project):
+    """Permissions of NEED this account holds on PROJECT, or None when the test call itself failed."""
+    if not token:
+        return None
+    req = urllib.request.Request(
+        "%s/v1/projects/%s:testIamPermissions" % (crm, project),
+        data=json.dumps({"permissions": NEED}).encode("utf-8"), method="POST",
+        headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return set(json.load(resp).get("permissions") or [])
+    except Exception:  # pylint: disable=broad-except
+        return None
+
+
+def out(kind, *fields):
+    print("|".join([kind] + [str(f).replace("|", "/").replace("\n", " ") for f in fields]))
+
+
+hub_org = org_of(hub)
+numbers = {}
+for lp in linked:
+    rc, so, se = gcloud(["projects", "describe", lp, "--format=value(projectNumber,lifecycleState)"])
+    fields = (so or "").strip().split()
+    number = fields[0] if fields and fields[0].isdigit() else ""
+    if rc != 0 or not number:
+        reason = ((se or "").strip().splitlines() or ["조회 실패"])[-1][:160]
+        out("WARN", "연결 프로젝트 %s: 설치 계정(%s)이 프로젝트를 조회할 수 없습니다(%s). 허브 설치는 계속되지만 이 프로젝트의 데이터는 "
+            "대시보드에 보이지 않습니다. [담당: 연결 프로젝트 소유자] 프로젝트 ID 오타가 아니라면 소유자가 대시보드 서비스 계정에 읽기 역할을 "
+            "직접 부여하세요: gcloud projects add-iam-policy-binding %s --member=\"serviceAccount:%s\" --role=\"roles/viewer\" "
+            "--condition=None  (확인: gcloud projects describe %s)" % (lp, member, reason, lp, sa, lp))
+        continue
+    numbers[lp] = number
+    if len(fields) > 1 and fields[1] in ("DELETE_REQUESTED", "DELETE_IN_PROGRESS"):
+        out("WARN", "연결 프로젝트 %s 가 삭제 요청 상태(%s)입니다. 복구(gcloud projects undelete %s)하거나 --link-projects 에서 빼세요."
+            % (lp, fields[1], lp))
+        continue
+    perms = granted(lp)
+    if perms is None:
+        out("UNVERIFIED", "연결 프로젝트 %s: 설치 계정의 권한(IAM 설정·로그 싱크·데이터세트 생성)을 확인하지 못했습니다. 권한이 없으면 "
+            "허브 설치는 계속되지만 이 프로젝트의 데이터가 비어 보입니다." % lp,
+            "gcloud projects get-iam-policy %s --flatten=bindings[].members --filter=\"bindings.members:%s\" "
+            "--format='value(bindings.role)'" % (lp, member))
+    elif "resourcemanager.projects.setIamPolicy" not in perms:
+        out("WARN", "연결 프로젝트 %s: 설치 계정(%s)에 IAM 정책 설정 권한이 없어 대시보드 서비스 계정에 읽기 역할을 부여할 수 없습니다. "
+            "허브 설치는 계속되지만 이 프로젝트의 데이터는 보이지 않습니다. [담당: 연결 프로젝트 소유자] 다음 중 하나: (A) 설치 계정에 "
+            "설치 기간 동안 권한 부여: gcloud projects add-iam-policy-binding %s --member=\"%s\" "
+            "--role=\"roles/resourcemanager.projectIamAdmin\" --condition=None  (B) 소유자가 서비스 계정에 직접 부여: gcloud "
+            "projects add-iam-policy-binding %s --member=\"serviceAccount:%s\" --role=\"roles/viewer\" --condition=None  "
+            "(확인: gcloud projects get-iam-policy %s --flatten=bindings[].members --filter=\"bindings.members:%s\")"
+            % (lp, member, lp, member, lp, sa, lp, sa))
+    else:
+        missing = [p for p in NEED[1:] if p not in perms]
+        if missing:
+            out("WARN", "연결 프로젝트 %s: 읽기 역할 부여는 가능하지만 로그 수집 준비 권한이 부족합니다(%s). 이 프로젝트의 감사 로그 "
+                "라우팅(싱크·데이터세트)은 건너뜁니다. [담당: 연결 프로젝트 소유자] 필요하면 roles/logging.configWriter, "
+                "roles/bigquery.admin, roles/serviceusage.serviceUsageAdmin 을 설치 계정에 부여하거나 --no-prepare-linked-projects "
+                "로 실행하세요." % (lp, ", ".join(missing)))
+        else:
+            out("OK", "연결 프로젝트 %s: 조회·IAM 설정·로그 수집 준비 권한 확인" % lp)
+    lp_org = org_of(lp)
+    if hub_org is None or lp_org is None:
+        out("UNVERIFIED", "연결 프로젝트 %s 가 허브와 같은 조직인지 확인하지 못했습니다(상위 리소스 조회 실패). 다른 조직이면 그 조직의 "
+            "도메인 제한 공유(DRS)가 허브 서비스 계정 바인딩을 거부할 수 있습니다." % lp,
+            "gcloud projects get-ancestors %s" % lp)
+    elif lp_org != hub_org:
+        out("WARN", "연결 프로젝트 %s 는 허브(%s)와 다른 조직(%s)입니다. 그 조직에 도메인 제한 공유(iam.allowedPolicyMemberDomains)가 "
+            "걸려 있으면 허브 서비스 계정(%s)에 역할을 부여할 수 없습니다. [담당: 연결 프로젝트 쪽 조직 정책 관리자] 허브 조직의 고객 "
+            "ID 를 허용 목록에 추가해야 합니다 (허브 조직 고객 ID 확인: gcloud organizations describe %s "
+            "--format='value(owner.directoryCustomerId)'; 정책 확인: gcloud org-policies describe "
+            "iam.allowedPolicyMemberDomains --project %s --effective)."
+            % (lp, hub_org or "조직 없음", lp_org or "조직 없음", sa, hub_org or "<HUB_ORG_ID>", lp))
+
+# VPC Service Controls: hub and linked projects in different perimeters (only when Access Context Manager is readable).
+if hub_org and hub_number.isdigit() and numbers:
+    def acm(args):
+        rc, so, se = gcloud(["access-context-manager"] + args + ["--format=json", "--quiet", "--billing-project", hub])
+        if rc != 0:
+            rc, so, se = gcloud(["access-context-manager"] + args + ["--format=json", "--quiet"])
+        return rc, so, se
+
+    where, readable = {}, True
+    rc, so, _ = acm(["policies", "list", "--organization", hub_org])
+    if rc != 0:
+        readable = False
+    else:
+        for pol in json_list(so):
+            pid = str((pol or {}).get("name", "")).rsplit("/", 1)[-1] if isinstance(pol, dict) else ""
+            if not pid:
+                continue
+            rc, so, _ = acm(["perimeters", "list", "--policy", pid])
+            if rc != 0:
+                readable = False
+                continue
+            for per in json_list(so):
+                if not isinstance(per, dict) or per.get("perimeterType") == "PERIMETER_TYPE_BRIDGE":
+                    continue
+                title = per.get("title") or str(per.get("name", "")).rsplit("/", 1)[-1]
+                for res in ((per.get("status") or {}).get("resources") or []):
+                    where[str(res)] = title
+    if readable:
+        hub_per = where.get("projects/" + hub_number, "")
+        for lp, number in sorted(numbers.items()):
+            lp_per = where.get("projects/" + number, "")
+            if lp_per != hub_per:
+                out("WARN", "VPC 서비스 제어: 허브 %s(%s)와 연결 프로젝트 %s(%s)의 서비스 경계가 다릅니다. 대시보드 서비스 계정(%s)이 "
+                    "연결 프로젝트의 API(BigQuery·Logging·Discovery Engine 등)를 호출할 때 경계에 막힙니다. [담당: 보안(VPC-SC) "
+                    "담당] %s"
+                    % (hub, hub_per or "경계 밖", lp, lp_per or "경계 밖", sa,
+                       ("연결 프로젝트 경계 '%s' 에 serviceAccount:%s 의 인그레스 규칙을" % (lp_per, sa) if lp_per else "")
+                       + (" 그리고 " if lp_per and hub_per else "")
+                       + ("허브 경계 '%s' 에 projects/%s 로 나가는 이그레스 규칙을" % (hub_per, number) if hub_per else "")
+                       + " 추가해야 합니다 (확인: Logs Explorer 에서 log_id(\"cloudaudit.googleapis.com/policy\") AND "
+                         "protoPayload.authenticationInfo.principalEmail=\"%s\")." % sa))
+    else:
+        out("UNVERIFIED", "허브와 연결 프로젝트(%s)가 같은 VPC 서비스 제어 경계인지 확인하지 못했습니다(Access Context Manager 조회 "
+            "권한 없음). 경계가 다르면 대시보드가 연결 프로젝트 데이터를 읽지 못합니다." % ", ".join(sorted(numbers)),
+            "gcloud access-context-manager perimeters list --policy=<ACCESS_POLICY_ID>   # 보안팀에 프로젝트 번호 %s 의 경계 문의"
+            % ", ".join([hub_number] + sorted(numbers.values())))
+PYLINK
+)" || true
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    kind="${line%%|*}"; body="${line#*|}"
+    case "$kind" in
+      OK) info "[OK]   ${body}" ;;
+      WARN) warn "[주의] ${body}" ;;
+      UNVERIFIED)
+        how="${body#*|}"; body="${body%%|*}"
+        printf '    [확인 불가] %s\n      확인 방법: %s\n' "$body" "$how" >&2
+        guide_unverified "$body" "$how" ;;
+    esac
+  done <<<"$out"
+  return 0
+}
+
 # Enables the foundational control-plane & billing APIs first so projects.testIamPermissions, IAM inspection,
 # Cloud Billing checks and batch API enabling never fail on a brand-new empty project.
 bootstrap_foundation_apis() {
@@ -1247,8 +1599,8 @@ _check_project_permissions() {
     printf '{"status":"skip","reason":"no_token"}\n'
     return 0
   fi
-  ACP_ACCESS_TOKEN="$token" python3 - "$@" <<'PYPREFLIGHT'
-import json, os, sys, urllib.error, urllib.request
+  ACP_ACCESS_TOKEN="$token" ACP_CRM_ENDPOINT="${ACP_CRM_ENDPOINT:-}" python3 - "$@" <<'PYPREFLIGHT'
+import json, os, re, sys, urllib.error, urllib.request
 
 mode, project = sys.argv[1], sys.argv[2]
 need_build = sys.argv[3] == "1"
@@ -1316,7 +1668,11 @@ for extra_perm in ("resourcemanager.projects.setIamPolicy", "discoveryengine.eng
     if extra_perm not in probe_perms:
         probe_perms.append(extra_perm)
 
-url = "https://cloudresourcemanager.googleapis.com/v1/projects/%s:testIamPermissions" % project
+# ACP_CRM_ENDPOINT: offline tests only, and only a loopback address (the access token never goes anywhere else).
+crm = (os.environ.get("ACP_CRM_ENDPOINT") or "").rstrip("/")
+if not re.match(r"^http://(127\.0\.0\.1|localhost):[0-9]{1,5}$", crm):
+    crm = "https://cloudresourcemanager.googleapis.com"
+url = "%s/v1/projects/%s:testIamPermissions" % (crm, project)
 
 
 def test_batch(perms):
@@ -1388,7 +1744,9 @@ PYPREFLIGHT
 PREFLIGHT_PENDING=()
 preflight_stop() {
   if [[ "${PREFLIGHT_ONLY:-0}" == "1" || "${PREFLIGHT_COLLECT:-0}" == "1" ]]; then
+    # The first line and the Korean guide of the message (cause, owner, commands); the checks then go on.
     printf '    [중단] %s\n' "$(printf '%s' "$1" | head -n 1)" >&2
+    printf '%s\n' "$1" | sed -n '2,$p' | sed -E -n '/한국어|\[안내\]/,$p' | sed 's/^/    /' >&2
     PREFLIGHT_PENDING+=("$1")
     return 0
   fi
@@ -1429,13 +1787,31 @@ preflight_caller_permissions() {
   if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
     docker_avail=1
   fi
+  # With gcloud impersonation every call runs as the service account: its permissions are checked and it is the member
+  # that remediation commands name (granting roles to the signed-in user would change nothing).
+  local signed_in="$account" verify_cmd
+  account="$(caller_effective_account "$account")"
   member="$(caller_iam_member "$account")"
+  if [[ "$account" != "$signed_in" ]]; then
+    info "gcloud impersonates ${account} (signed in as ${signed_in}): its permissions decide this run [한국어] gcloud 가 서비스 계정 ${account} 를 사칭 중입니다(로그인 계정 ${signed_in}). 권한 점검과 안내는 이 서비스 계정 기준입니다."
+    guide_ctx account "$account"
+  fi
+  verify_cmd="gcloud projects get-iam-policy ${project} --flatten=bindings[].members --filter=\"bindings.members:${member}\" --format='value(bindings.role)'"
   verdict="$(ACP_HAS_LOCAL_DOCKER="$docker_avail" _check_project_permissions "$mode" "$project" "$need_build" "$need_sink" "$need_iap" "$need_sched" "$need_audit")"
   status="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("status","skip"))' "$verdict" 2>/dev/null || echo "skip")"
   reason="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("reason",""))' "$verdict" 2>/dev/null || true)"
   if [[ "$status" == "ok" ]]; then
+    info "[OK]   설치 계정 ${account}: 필요한 프로젝트 권한 확인 (${project})"
     return 0
   fi
+  # caller_perms_unverified WHY: the permission test itself did not answer. Never a pass: the report says so and how to
+  # check by hand (an install still goes on; a missing permission then stops the step that needs it, with its cause).
+  caller_perms_unverified() {
+    printf '    [확인 불가] 설치 계정 %s 의 프로젝트 %s 권한을 확인하지 못했습니다 (%s).\n      확인 방법: %s\n' \
+      "$account" "$project" "$1" "$verify_cmd" >&2
+    guide_unverified "설치 계정 ${account} 의 '${project}' 권한을 확인하지 못했습니다 ($1). 권한이 부족하면 설치 중 해당 단계에서 멈춥니다. 필요한 최소 역할은 docs/install-requirements.md 의 '필요한 최소 권한' 표를 보세요." \
+      "$verify_cmd"
+  }
   if [[ "$status" == "skip" ]]; then
     # On mTLS / Context-Aware Access workstations, raw REST testIamPermissions returns HTTP 401 while gcloud CLI
     # succeeds through the client certificate. Probe getIamPolicy via gcloud so deploy still fails fast for callers
@@ -1444,7 +1820,6 @@ preflight_caller_permissions() {
       iam_probe_err="$(mktemp)"
       if ! gcloud projects get-iam-policy "$project" --format='value(etag)' >/dev/null 2>"$iam_probe_err"; then
         if grep -Eiq 'PERMISSION_DENIED|does not have permission' "$iam_probe_err"; then
-          rm -f "$iam_probe_err"
           guide_block caller_missing_roles "cannot read the IAM policy of ${project}" "project=${project}" \
             "account=${account}" "roles=roles/owner"
           preflight_stop "account ${account} lacks required IAM permissions on project ${project} (cannot read project IAM policy).
@@ -1458,11 +1833,21 @@ preflight_caller_permissions() {
   [한국어 안내] 현재 로그인된 계정(${account})에 '${project}' 프로젝트 배포 권한(IAM 정책 조회/설정)이 없습니다.
    1) 다른 Google 계정으로 잘못 로그인된 경우: gcloud auth login 실행 후 소유자 계정으로 다시 로그인하세요.
    2) 프로젝트 관리자에게 '${account}' 계정에 소유자(roles/owner) 또는 편집자+프로젝트 IAM 관리자 권한 부여를 요청하신 뒤 다시 실행해 주세요."
+        else
+          caller_perms_unverified "권한 테스트 API 응답 HTTP 401, IAM 정책 조회도 실패: $(tail -n 1 "$iam_probe_err" | cut -c1-160)"
         fi
-        [[ "${PREFLIGHT_ONLY:-0}" == "1" ]] && { rm -f "$iam_probe_err"; return 0; }
+        rm -f "$iam_probe_err"
+        return 0
       fi
       rm -f "$iam_probe_err"
+      caller_perms_unverified "권한 테스트 API 가 HTTP 401 로 응답(mTLS/컨텍스트 인식 액세스 환경); IAM 정책 조회는 가능하지만 개별 권한은 판정 불가"
+      return 0
     fi
+    case "$reason" in
+      no_token) caller_perms_unverified "gcloud 액세스 토큰을 얻지 못함" ;;
+      http_*) caller_perms_unverified "권한 테스트 API 응답 ${reason#http_}" ;;
+      *) caller_perms_unverified "권한 테스트 API 호출 실패${reason:+: ${reason}}" ;;
+    esac
     return 0
   fi
   perms_csv="$(python3 -c 'import json,sys; print(", ".join(json.loads(sys.argv[1]).get("missing_perms",[])))' "$verdict")"
@@ -1470,6 +1855,7 @@ preflight_caller_permissions() {
   if [[ "$status" == "bootstrap" ]]; then
     if [[ "${DRY_RUN:-0}" == "1" ]]; then
       info "[dry-run] account ${account} has IAM admin access; would grant missing deployment roles: ${roles_csv}"
+      guide_auto "설치 계정(${account})에 부족한 배포 역할 부여: ${roles_csv} (계정에 IAM 관리 권한이 있어 설치가 직접 부여)"
       return 0
     fi
     info "account ${account} has IAM admin access; granting missing deployment roles: ${roles_csv}"
@@ -1505,7 +1891,9 @@ preflight_caller_permissions() {
 
   [한국어 안내] 현재 로그인된 계정(${account})에 '${project}' 프로젝트 배포 권한(IAM 정책 설정/API 활성화)이 없습니다.
    1) 다른 Google 계정으로 잘못 로그인된 경우: gcloud auth login 실행 후 소유자 계정으로 다시 로그인하세요.
-   2) 프로젝트 관리자에게 위 명령어로 '${account}' 계정에 소유자(roles/owner) 또는 편집자+프로젝트 IAM 관리자(roles/editor + roles/resourcemanager.projectIamAdmin) 권한 부여를 요청하신 뒤 동일 명령어를 다시 실행해 주세요."
+   2) 프로젝트 관리자에게 위 명령어로 '${account}' 계정에 소유자(roles/owner) 또는 편집자+프로젝트 IAM 관리자(roles/editor + roles/resourcemanager.projectIamAdmin) 권한 부여를 요청하신 뒤 동일 명령어를 다시 실행해 주세요.
+   3) 소유자 권한을 줄 수 없는 조직이라면 부족한 역할만 요청하세요(최소 권한): ${roles_csv}
+      확인: ${verify_cmd}"
 }
 
 # preflight_org_policies PROJECT REGION DATASET_LOCATION
@@ -1525,6 +1913,7 @@ preflight_caller_permissions() {
 preflight_org_policies() {
   local project="$1" region="$2" dslocation="${3:-$2}" out rc=0
   ORGPOL_DRS=0; ORGPOL_REQUIRE_INVOKER_IAM=0; ORGPOL_BINAUTHZ=""; ORGPOL_VPC_EGRESS=0; ORGPOL_NO_DEFAULT_POOL=0
+  ORGPOL_LOCATIONS_RESTRICTED=0
   VPCSC_RESTRICTED=""
   log "0/8 Organization policy preflight (조직 정책 사전 점검: ${project})"
   [[ "${DRY_RUN:-0}" == "1" ]] || gcloud services enable cloudresourcemanager.googleapis.com orgpolicy.googleapis.com \
@@ -1532,6 +1921,7 @@ preflight_org_policies() {
   out="$(ACP_PF_PROJECT="$project" ACP_PF_REGION="$region" ACP_PF_DSLOC="$dslocation" \
     ACP_PF_VPC_NETWORK="${VPC_NETWORK:-}" ACP_PF_VPC_SUBNET="${VPC_SUBNET:-}" ACP_PF_IMAGE="${IMAGE:-}" \
     ACP_PF_WORKER_POOL="${CLOUD_BUILD_WORKER_POOL:-}" ACP_PF_PROJECT_NUMBER="${PROJECT_NUMBER:-}" \
+    ACP_PF_NEEDED_SAS="${PREFLIGHT_NEEDED_SAS:-}" \
     python3 - <<'PYORG'
 import concurrent.futures as cf
 import json
@@ -1547,11 +1937,28 @@ has_vpc = bool(os.environ.get("ACP_PF_VPC_NETWORK") and os.environ.get("ACP_PF_V
 prebuilt = bool(os.environ.get("ACP_PF_IMAGE"))
 worker_pool = os.environ.get("ACP_PF_WORKER_POOL") or ""
 project_number = os.environ.get("ACP_PF_PROJECT_NUMBER") or ""
+needed_sas = [a for a in re.split(r"[,\s]+", os.environ.get("ACP_PF_NEEDED_SAS") or "") if a]
 LEGACY = ["gcp.resourceLocations", "iam.allowedPolicyMemberDomains", "run.allowedIngress", "run.allowedVPCEgress",
           "run.allowedBinaryAuthorizationPolicies", "gcp.restrictNonCmekServices", "serviceuser.services",
           "cloudbuild.allowedWorkerPools", "storage.publicAccessPrevention", "storage.uniformBucketLevelAccess",
-          "iam.disableServiceAccountKeyCreation", "iam.automaticIamGrantsForDefaultServiceAccounts"]
-MANAGED = ["run.managed.requireInvokerIam", "iam.managed.allowedPolicyMembers"]
+          "iam.disableServiceAccountKeyCreation", "iam.automaticIamGrantsForDefaultServiceAccounts",
+          "iam.disableServiceAccountCreation", "gcp.restrictServiceUsage", "gcp.restrictCmekCryptoKeyProjects",
+          "cloudbuild.disableCreateDefaultServiceAccount"]
+if has_vpc:
+    LEGACY.append("compute.restrictSharedVpcSubnetworks")
+MANAGED = ["run.managed.requireInvokerIam", "iam.managed.allowedPolicyMembers",
+           "iam.managed.disableServiceAccountCreation"]
+# What each constraint decides for this install (shown when it cannot be read: never reported as passed).
+WHY = {"gcp.resourceLocations": "리전·BigQuery 위치 허용 여부", "iam.allowedPolicyMemberDomains": "도메인 제한 공유(DRS)",
+       "run.allowedIngress": "Cloud Run 외부 접속 허용 여부", "run.allowedVPCEgress": "Cloud Run VPC 송신 강제",
+       "run.allowedBinaryAuthorizationPolicies": "Binary Authorization 강제",
+       "gcp.restrictNonCmekServices": "CMEK 강제", "serviceuser.services": "API 사용 제한",
+       "gcp.restrictServiceUsage": "API 사용 제한", "cloudbuild.allowedWorkerPools": "Cloud Build 풀 제한",
+       "iam.disableServiceAccountCreation": "서비스 계정 생성 금지",
+       "iam.managed.disableServiceAccountCreation": "서비스 계정 생성 금지(관리형)",
+       "run.managed.requireInvokerIam": "Cloud Run invoker IAM 강제",
+       "iam.managed.allowedPolicyMembers": "도메인 제한 공유(관리형)",
+       "compute.restrictSharedVpcSubnetworks": "Shared VPC 서브넷 제한"}
 REQUIRED_APIS = {"run.googleapis.com", "artifactregistry.googleapis.com", "storage.googleapis.com",
                  "secretmanager.googleapis.com", "bigquery.googleapis.com", "logging.googleapis.com",
                  "iam.googleapis.com", "iamcredentials.googleapis.com", "cloudresourcemanager.googleapis.com",
@@ -1612,6 +2019,9 @@ def acm(args):
 
 
 GUIDE_PERIMETER = {}
+# How the perimeter lookup ended: "found" / "none" (read, project in no perimeter) / "no_org" (project outside any
+# organization: perimeters cannot hold it) / "unreadable" (Access Context Manager or the ancestry could not be read).
+PERIMETER_STATE = {"state": "unreadable", "reason": "", "org": "", "dry_run": None}
 
 
 def guide(gid, detail, **params):
@@ -1627,34 +2037,55 @@ def vpcsc_perimeter():
     """(title, restricted services) of the regular service perimeter that holds this project, or None when there is
     none or Access Context Manager cannot be read (roles/accesscontextmanager.policyReader on the organization)."""
     if not project_number.isdigit():
+        PERIMETER_STATE.update(state="unreadable", reason="프로젝트 번호를 알 수 없음")
         return None
-    rc, so, _ = gcloud(["projects", "get-ancestors", project, "--format=json"])
-    org = next((str(a.get("id")) for a in json_list(so) if isinstance(a, dict) and a.get("type") == "organization"),
-               "") if rc == 0 else ""
-    if not org:
-        return None
-    rc, so, _ = acm(["policies", "list", "--organization", org])
+    rc, so, se = gcloud(["projects", "get-ancestors", project, "--format=json"])
     if rc != 0:
+        PERIMETER_STATE.update(state="unreadable", reason="프로젝트 상위 리소스(조직) 조회 실패: %s"
+                               % ((se or "").strip().splitlines() or [""])[-1][:120])
+        return None
+    org = next((str(a.get("id")) for a in json_list(so) if isinstance(a, dict) and a.get("type") == "organization"), "")
+    if not org:
+        PERIMETER_STATE.update(state="no_org")
+        return None
+    PERIMETER_STATE["org"] = org
+    rc, so, se = acm(["policies", "list", "--organization", org])
+    if rc != 0:
+        PERIMETER_STATE.update(state="unreadable", reason="Access Context Manager 액세스 정책 조회 실패: %s"
+                               % ((se or "").strip().splitlines() or [""])[-1][:120])
         return None
     member = "projects/" + project_number
+    unread_policies = 0
+    PERIMETER_STATE.update(state="none")
     for pol in json_list(so):
         pid = str((pol or {}).get("name", "")).rsplit("/", 1)[-1] if isinstance(pol, dict) else ""
         if not pid:
             continue
         rc, so, _ = acm(["perimeters", "list", "--policy", pid])
         if rc != 0:
+            unread_policies += 1
             continue
         for per in json_list(so):
             if not isinstance(per, dict) or per.get("perimeterType") == "PERIMETER_TYPE_BRIDGE":
                 continue
             status = per.get("status") or {}
+            spec = per.get("spec") or {}
+            if per.get("useExplicitDryRunSpec") and member in (spec.get("resources") or []) \
+                    and member not in (status.get("resources") or []):
+                # A dry-run perimeter denies nothing yet: it only logs what it would deny once enforced.
+                PERIMETER_STATE["dry_run"] = (per.get("title") or str(per.get("name", "")).rsplit("/", 1)[-1],
+                                              [str(x) for x in (spec.get("restrictedServices") or [])], pid)
+                continue
             if member in (status.get("resources") or []):
                 name = per.get("title") or str(per.get("name", "")).rsplit("/", 1)[-1]
                 restricted = [str(s) for s in (status.get("restrictedServices") or [])]
                 if "*" in restricted:
                     restricted = sorted(set(restricted + VPCSC_SERVICES) - {"*"})
                 GUIDE_PERIMETER.update(perimeter=str(per.get("name", "")).rsplit("/", 1)[-1], policy_id=pid)
+                PERIMETER_STATE.update(state="found")
                 return name, restricted
+    if unread_policies:
+        PERIMETER_STATE.update(state="unreadable", reason="액세스 정책 %d개의 경계 목록 조회 실패" % unread_policies)
     return None
 
 
@@ -1667,18 +2098,48 @@ with cf.ThreadPoolExecutor(max_workers=8) as pool:
     except Exception:  # pylint: disable=broad-except
         perimeter = None
 
-lines, blockers, sets = [], [], {}
-if all(p is None for p, _ in lres.values()):
-    err = "\n".join(e or "" for _, e in lres.values())
-    reason = ((lres[LEGACY[0]][1] or "").strip().splitlines() or [""])[-1]
-    if re.search(r"SERVICE_DISABLED|has not been used|is disabled", err):
-        hint = ("Cloud Resource Manager API 가 꺼져 있습니다. 먼저 실행: gcloud services enable cloudresourcemanager.googleapis.com "
-                "orgpolicy.googleapis.com --project %s" % project)
-    elif re.search(r"PERMISSION_DENIED|403|does not have", err):
-        hint = "정책 조회 권한이 없습니다. 조직 관리자에게 roles/orgpolicy.policyViewer 를 요청하면 정확히 점검할 수 있습니다"
-    else:
-        hint = reason[:160]
-    lines.append("SKIP|조직 정책을 읽지 못해 사전 점검을 건너뜁니다 (%s). 배포 중 자동 대응 경로로 진행합니다." % hint)
+lines, blockers, sets, unverified = [], [], {}, []
+
+
+def unverify(text, how):
+    """A check that could not be decided: reported as such (with how to verify it), never as passed."""
+    unverified.append(text.replace("|", "/") + "|" + how.replace("|", "/"))
+
+
+def unreadable_reason(err):
+    """(kind, hint) of a failed policy read. kind 'absent' means the constraint does not exist for this project or
+    gcloud release (nothing to enforce); every other kind leaves the question open."""
+    err = err or ""
+    if re.search(r"SERVICE_DISABLED|has not been used|is disabled|API .*not enabled", err, re.I):
+        return "disabled", ("조직 정책 조회 API 가 꺼져 있습니다(설치 실행 시에는 자동으로 켭니다). 미리 켜려면: gcloud services enable "
+                            "cloudresourcemanager.googleapis.com orgpolicy.googleapis.com --project %s" % project)
+    if re.search(r"PERMISSION_DENIED|\b403\b|does not have|not authorized|forbidden", err, re.I):
+        return "denied", "정책 조회 권한이 없습니다. 조직 관리자에게 roles/orgpolicy.policyViewer 를 요청하면 정확히 점검할 수 있습니다"
+    if re.search(r"NOT_FOUND|not found|does not exist|Invalid constraint|INVALID_ARGUMENT|not a valid|unknown constraint",
+                 err, re.I):
+        return "absent", ""
+    return "error", ((err.strip().splitlines() or [""])[-1])[:160] or "gcloud 응답 없음"
+
+
+UNREAD = {}   # constraint -> hint, for constraints whose effective policy could not be read
+for _name, (_pol, _err) in list(lres.items()) + list(mres.items()):
+    if _pol is None:
+        _kind, _hint = unreadable_reason(_err)
+        if _kind != "absent":
+            UNREAD[_name] = _hint
+ALL_UNREAD = bool(lres) and all(n in UNREAD for n in lres)
+if UNREAD:
+    names = sorted(UNREAD)
+    hint = UNREAD[names[0]]
+    scope = "조직 정책 전체" if ALL_UNREAD else "조직 정책 %d개(%s)" % (len(names), ", ".join(
+        "%s[%s]" % (n, WHY[n]) if n in WHY else n for n in names))
+    unverify("%s 를 읽지 못해 해당 제약의 통과 여부를 판정하지 못했습니다: %s. 제약이 실제로 걸려 있으면 설치 중 해당 단계에서 멈추고, "
+             "그때 원인과 조치를 다시 안내합니다." % (scope, hint),
+             "gcloud org-policies list --project %s   # 또는 조직 정책 관리자에게 이 프로젝트의 유효 정책 확인 요청" % project)
+
+
+def readable(*names):
+    return not any(n in UNREAD for n in names)
 
 
 def lp(name):
@@ -1719,6 +2180,8 @@ def loc_match(loc, value):
         group = name[:-len("-locations")]
         if group in GROUPS.get(cont, set()) or group == loc:
             return True
+        if loc == "eu" and group == "europe":
+            return None   # whether the EU multi-region is a member of europe-locations is not decided here
         if group in KNOWN_GROUPS or re.match(r"^[a-z]+-[a-z]+\d+$", group) or re.match(r"^[a-z]+\d*$", group) is None:
             return False
         return None if len(group) == 2 else False
@@ -1741,6 +2204,7 @@ def loc_verdict(loc, policy):
 # names another one, so every finding says which flag fixes it.
 pol = lp("gcp.resourceLocations")
 if pol:
+    sets["ORGPOL_LOCATIONS_RESTRICTED"] = "1"   # nothing may be created in a location nobody chose (secrets, datasets)
     raw_allowed = pol.get("allowedValues") or []
     raw_denied = pol.get("deniedValues") or []
     allowed_txt = ", ".join(raw_allowed[:8]) or "-"
@@ -1778,7 +2242,7 @@ if pol:
         else:
             lines.append("OK|gcp.resourceLocations: %s, %s 허용 (Secret Manager·버킷·Artifact Registry 는 %s, BigQuery 는 %s 에 "
                          "생성)" % (region, dsloc, region, dsloc))
-else:
+elif readable("gcp.resourceLocations"):
     lines.append("OK|gcp.resourceLocations: 제한 없음")
 
 # 2. Domain restricted sharing (legacy and managed)
@@ -1790,7 +2254,7 @@ if allowed or allv == "DENY" or managed_on("iam.managed.allowedPolicyMembers"):
                  "Gemini Enterprise 사용자·프로젝트 구성원의 도메인을 허용하고, 거부된 항목은 배포 끝 'Google 로그인(IAP) 점검'에 "
                  "표시합니다. 조직 밖 계정(협력사 등)은 설정 > 접근 제어에서 Google OAuth 클라이언트를 연결하거나(재배포 없음) "
                  "ID/비밀번호 계정('admin' + Secret Manager 비밀번호로 로그인 후 발급)을 쓰세요.")
-else:
+elif readable("iam.allowedPolicyMemberDomains", "iam.managed.allowedPolicyMembers"):
     lines.append("OK|도메인 제한 공유: 없음")
 
 # 3. Cloud Run invoker IAM (managed)
@@ -1809,7 +2273,7 @@ if (allowed and "all" not in allowed) or "all" in denied or allv == "DENY":
                     "조직 관리자에게 이 프로젝트만 예외(run.allowedIngress 에 all 허용)를 요청하거나, 외부 HTTPS 부하 분산기+IAP 뒤에 "
                     "배치해야 합니다." % (", ".join(allowed) or "-"))
     guide("ingress_internal_only", blockers[-1], allowed=", ".join(allowed) or "-")
-else:
+elif readable("run.allowedIngress"):
     lines.append("OK|run.allowedIngress: 외부 접속 허용")
 
 # 5. Cloud Run VPC egress
@@ -1839,18 +2303,24 @@ if need:
                     "지원하지 않으므로 조직 관리자에게 이 프로젝트만 예외를 요청하세요." % ", ".join(need))
     guide("cmek_required", blockers[-1], services=", ".join(need))
 
-# 8. Restricted services
-allowed, denied, allv = listed(lp("serviceuser.services"))
-if allowed or denied:
+# 8. Restricted services: the legacy constraint (serviceuser.services) and its successor (gcp.restrictServiceUsage).
+for cname in ("serviceuser.services", "gcp.restrictServiceUsage"):
+    allowed, denied, allv = listed(lp(cname))
+    allowed = [a[3:] if a.startswith("is:") else a for a in allowed]
+    denied = [d[3:] if d.startswith("is:") else d for d in denied]
+    if not (allowed or denied or allv == "DENY"):
+        continue
     blocked = set(denied)
-    if allowed:
+    if allowed or allv == "DENY":
         blocked |= {a for a in REQUIRED_APIS | set(OPTIONAL_APIS) if a not in allowed}
     req = sorted(blocked & REQUIRED_APIS)
     if req:
-        blockers.append("serviceuser.services: 필수 API 사용이 금지되어 있습니다: %s. 조직 관리자에게 허용을 요청하세요." % ", ".join(req))
-        guide("required_api_denied", blockers[-1], apis=" ".join(req))
+        blockers.append("%s: 필수 API 사용이 금지되어 있습니다: %s. 조직 관리자에게 허용을 요청하세요." % (cname, ", ".join(req)))
+        guide("required_api_denied", blockers[-1], apis=" ".join(req), api_constraint=cname)
     for api in sorted(blocked & set(OPTIONAL_APIS)):
-        lines.append("WARN|serviceuser.services: %s 금지 -> %s 기능 제한" % (api, OPTIONAL_APIS[api]))
+        lines.append("WARN|%s: %s 금지 -> %s 기능 제한" % (cname, api, OPTIONAL_APIS[api]))
+    if not blocked & (REQUIRED_APIS | set(OPTIONAL_APIS)):
+        lines.append("OK|%s 적용됨: 이 설치가 쓰는 API 는 모두 허용되어 있습니다." % cname)
 
 # 9. Cloud Build worker pools
 allowed, denied, allv = listed(lp("cloudbuild.allowedWorkerPools"))
@@ -1869,12 +2339,62 @@ if (allowed or allv == "DENY") and not prebuilt:
                             "미리 빌드한 이미지를 지정하거나(--image), Docker 가 있는 환경(Google Cloud Shell 등)에서 다시 실행하세요.")
             guide("build_pool_denied", blockers[-1])
 
-# 10. Constraints this deployment already satisfies
+# 10. Constraints this deployment already satisfies: buckets are created with uniform access and public access
+# prevention, no service account key is created, and the image is built and run by dedicated service accounts (not by
+# the default Compute Engine / legacy Cloud Build service accounts), so their missing Editor grant changes nothing.
 for name, text in (("storage.publicAccessPrevention", "버킷 공개 차단"), ("storage.uniformBucketLevelAccess", "균일 버킷 접근"),
                    ("iam.disableServiceAccountKeyCreation", "서비스 계정 키 생성 금지"),
-                   ("iam.automaticIamGrantsForDefaultServiceAccounts", "기본 서비스 계정 자동 권한 부여 금지")):
+                   ("iam.automaticIamGrantsForDefaultServiceAccounts",
+                    "기본 서비스 계정 자동 권한 부여 금지: 전용 런타임·빌드 서비스 계정을 쓰므로 영향 없음"),
+                   ("cloudbuild.disableCreateDefaultServiceAccount",
+                    "Cloud Build 기본 서비스 계정 생성 안 함: 전용 빌드 서비스 계정으로 빌드하므로 영향 없음")):
     if enforced(name):
         lines.append("OK|%s(%s) 적용됨: 이 배포는 그대로 준수합니다." % (name, text))
+
+# 10a. Service account creation disabled: the dedicated accounts must already exist.
+sa_policy = "iam.disableServiceAccountCreation" if enforced("iam.disableServiceAccountCreation") else (
+    "iam.managed.disableServiceAccountCreation" if managed_on("iam.managed.disableServiceAccountCreation") else "")
+if sa_policy:
+    missing_sas = []
+    for email in needed_sas:
+        rc, _, _ = gcloud(["iam", "service-accounts", "describe", email, "--project", project, "--format=value(email)"])
+        if rc != 0:
+            missing_sas.append(email)
+    if missing_sas:
+        blockers.append("%s: 이 프로젝트에서 서비스 계정을 만들 수 없는데 설치에 필요한 전용 서비스 계정이 없습니다: %s. 조직 정책 "
+                        "관리자에게 이 프로젝트 예외를 요청하거나, 권한이 있는 관리자가 같은 이름으로 미리 만들어 두면 설치가 재사용합니다."
+                        % (sa_policy, ", ".join(missing_sas)))
+        guide("sa_creation_denied", blockers[-1], accounts=",".join(missing_sas), constraint="constraints/" + sa_policy)
+    elif needed_sas:
+        lines.append("OK|%s 적용됨: 필요한 서비스 계정(%s)이 이미 있어 그대로 재사용합니다." % (sa_policy, ", ".join(needed_sas)))
+    else:
+        lines.append("WARN|%s 적용됨: 설치는 전용 서비스 계정을 새로 만듭니다. 계정이 미리 만들어져 있지 않으면 3단계에서 멈춥니다."
+                     % sa_policy)
+
+# 10b. CMEK key projects: only matters with CMEK, which this installer does not use.
+if lp("gcp.restrictCmekCryptoKeyProjects") and not need:
+    lines.append("OK|gcp.restrictCmekCryptoKeyProjects 적용됨: 이 설치는 CMEK 키를 쓰지 않으므로 영향 없음 (CMEK 강제는 "
+                 "gcp.restrictNonCmekServices 로 따로 점검).")
+
+# 10c. Shared VPC subnets (only with --vpc-network/--vpc-subnet).
+if has_vpc:
+    allowed, denied, allv = listed(lp("compute.restrictSharedVpcSubnetworks"))
+    subnet = (os.environ.get("ACP_PF_VPC_SUBNET") or "").lower()
+    if allowed or denied or allv == "DENY":
+        if subnet.startswith("projects/"):
+            ok = (not allowed or any(subnet == a or subnet.startswith(a.rstrip("/") + "/") or a.startswith("under:")
+                                     for a in allowed)) and subnet not in denied and allv != "DENY"
+            if ok:
+                lines.append("OK|compute.restrictSharedVpcSubnetworks: 지정한 서브넷이 허용 목록과 충돌하지 않습니다 (under: 범위 값은 "
+                             "배포 시 최종 확인).")
+            else:
+                lines.append("WARN|compute.restrictSharedVpcSubnetworks: 지정한 서브넷(%s)이 허용 목록(%s)에 없습니다. Cloud Run 배포가 "
+                             "거부되면 네트워크 담당에게 허용된 서브넷을 받아 --vpc-subnet 으로 다시 실행하세요."
+                             % (subnet, ", ".join(allowed[:4]) or "-"))
+        else:
+            unverify("compute.restrictSharedVpcSubnetworks 가 적용되어 있는데 --vpc-subnet 이 짧은 이름(%s)이라 허용 여부를 판정하지 "
+                     "못했습니다." % (subnet or "-"),
+                     "gcloud org-policies describe compute.restrictSharedVpcSubnetworks --project %s --effective" % project)
 
 # 11. VPC Service Controls probe: can this environment reach Cloud Storage of the project at all?
 rc, so, se = gcloud(["storage", "buckets", "list", "--project", project, "--limit", "1", "--format=value(name)"])
@@ -1903,6 +2423,30 @@ if perimeter:
     lines.append("AUTO|VPC 서비스 제어: 이 프로젝트는 서비스 경계 '%s' 안에 있습니다(이 배포가 쓰는 제한 서비스: %s). %s."
                  % (title, short, ", ".join(plan)))
 
+elif PERIMETER_STATE["state"] == "no_org":
+    lines.append("OK|VPC 서비스 제어: 조직에 속하지 않은 프로젝트라 서비스 경계에 들어갈 수 없습니다.")
+elif PERIMETER_STATE["state"] == "none":
+    lines.append("OK|VPC 서비스 제어: 이 프로젝트는 강제(enforced) 서비스 경계에 들어 있지 않습니다.")
+elif not any(g for g in guides if '"vpcsc_perimeter"' in g):
+    unverify("VPC 서비스 제어 경계 소속 여부를 확인하지 못했습니다 (%s). 이 실행 환경의 Cloud Storage 호출은 경계에 막히지 않았지만, "
+             "경계 안이라면 빌드·런타임 서비스 계정의 호출이 막힐 수 있습니다(배포 끝에 다시 점검해 필요한 인그레스 규칙을 출력합니다)."
+             % (PERIMETER_STATE["reason"] or "조회 권한 없음"),
+             "gcloud access-context-manager perimeters list --policy=<ACCESS_POLICY_ID>   # roles/accesscontextmanager."
+             "policyReader 필요. 또는 보안팀에 프로젝트 번호 %s 의 경계 소속 여부 문의" % (project_number or "<PROJECT_NUMBER>"))
+if PERIMETER_STATE["dry_run"]:
+    d_title, d_restricted, d_policy = PERIMETER_STATE["dry_run"]
+    if "*" in d_restricted:
+        d_restricted = sorted(set(d_restricted + VPCSC_SERVICES) - {"*"})
+    d_used = [x for x in VPCSC_SERVICES if x in d_restricted]
+    lines.append("WARN|VPC 서비스 제어(dry-run): 이 프로젝트는 dry-run 경계 '%s' 에 들어 있습니다. 지금은 아무것도 차단하지 않지만, "
+                 "경계가 강제(enforce)로 전환되면 이 배포가 쓰는 서비스(%s) 호출이 막힙니다. 전환 전에 보안팀에 대시보드·빌드 서비스 계정의 "
+                 "인그레스 규칙을 요청하세요. dry-run 위반 기록 확인: gcloud logging read "
+                 "'log_id(\"cloudaudit.googleapis.com/policy\") AND protoPayload.metadata.dryRun=true' --project %s "
+                 "--freshness=1d --limit=20"
+                 % (d_title, ", ".join(x.split(".")[0] for x in d_used) or "없음", project))
+
+for u in unverified:
+    print("UNVERIFIED|" + u)
 for line in lines:
     print("LINE|" + line)
 for b in blockers:
@@ -1927,12 +2471,16 @@ PYORG
           SKIP) warn "[건너뜀] ${body}" ;;
           *) info "${body}" ;;
         esac ;;
+      UNVERIFIED)
+        # Not a pass and not a warning of the install: a check that could not be decided, with how to verify it.
+        printf '    [확인 불가] %s\n      확인 방법: %s\n' "${line%%|*}" "${line#*|}" >&2
+        guide_unverified "${line%%|*}" "${line#*|}" ;;
       BLOCK) blockers+=("$line"); printf '    [중단] %s\n' "$line" >&2 ;;
       GUIDE) guide_block_json "$line" ;;
       SET)
         var="${line%%=*}"
         case "$var" in
-          ORGPOL_DRS|ORGPOL_REQUIRE_INVOKER_IAM|ORGPOL_BINAUTHZ|ORGPOL_VPC_EGRESS|ORGPOL_NO_DEFAULT_POOL|VPCSC_RESTRICTED)
+          ORGPOL_DRS|ORGPOL_REQUIRE_INVOKER_IAM|ORGPOL_BINAUTHZ|ORGPOL_VPC_EGRESS|ORGPOL_NO_DEFAULT_POOL|VPCSC_RESTRICTED|ORGPOL_LOCATIONS_RESTRICTED)
             printf -v "$var" '%s' "${line#*=}" ;;
         esac ;;
     esac
@@ -2209,12 +2757,31 @@ ensure_secret_created() {
     info "[dry-run] create secret ${secret} in ${region}"
     return 0
   fi
-  gcloud secrets create "$secret" --project "$project" \
-    --replication-policy=user-managed --locations="$region" \
-    --labels=app=ai-control-plane >/dev/null 2>&1 \
-    || gcloud secrets create "$secret" --project "$project" \
+  local sm_err
+  sm_err="$(mktemp)"
+  if gcloud secrets create "$secret" --project "$project" \
+      --replication-policy=user-managed --locations="$region" \
+      --labels=app=ai-control-plane >/dev/null 2>"$sm_err"; then
+    rm -f "$sm_err"
+    return 0
+  fi
+  # Where the organization restricts resource locations, the secret is never created with automatic replication
+  # (Google-chosen locations) instead: the regional failure is shown as it is.
+  if [[ "${ORGPOL_LOCATIONS_RESTRICTED:-0}" == "1" ]] || grep -Eiq 'resourceLocations|violates constraint' "$sm_err"; then
+    cat "$sm_err" >&2
+    rm -f "$sm_err"
+    warn "could not create secret ${secret} in ${region}; not falling back to automatic replication because resource locations are restricted [한국어] 시크릿 ${secret} 를 ${region} 에 만들지 못했습니다(위 오류). 리소스 위치가 제한된 프로젝트라 자동 복제(Google 이 위치 선택)로 대체하지 않았습니다. 확인: gcloud org-policies describe gcp.resourceLocations --project ${project} --effective"
+    return 1
+  fi
+  if gcloud secrets create "$secret" --project "$project" \
       --replication-policy=automatic \
-      --labels=app=ai-control-plane >/dev/null
+      --labels=app=ai-control-plane >/dev/null; then
+    warn "secret ${secret} could not be created with replication in ${region} ($(tail -n 1 "$sm_err" | cut -c1-160)); created with automatic replication instead [한국어] 시크릿 ${secret} 를 ${region} 단일 리전 복제로 만들지 못해 자동 복제(Google 이 저장 위치 선택)로 만들었습니다. 데이터 위치 요구사항이 있다면 시크릿을 지우고(gcloud secrets delete ${secret} --project ${project}) 원인을 해결한 뒤 다시 실행하세요."
+    rm -f "$sm_err"
+    return 0
+  fi
+  rm -f "$sm_err"
+  return 1
 }
 
 # _bind_project_role_retry PROJECT MEMBER ROLE
@@ -2703,10 +3270,23 @@ ensure_ai_log_sink() {
   if bq --project_id "$project" show --dataset "${project}:${dataset}" >/dev/null 2>&1; then
     info "dataset ${project}:${dataset} exists"
   else
-    run bq --project_id "$project" --location "$location" mk --dataset \
-      --description "AI audit logs routed for AI Control Plane" "${project}:${dataset}" \
-      || run bq --project_id "$project" --location "US" mk --dataset \
+    # The dataset is created in LOCATION only. It is never moved to another location behind the administrator's back
+    # (an earlier fallback to the US multi-region could put audit logs outside the chosen region): a failure stops
+    # with its cause and the flag that picks another location.
+    local mk_err
+    mk_err="$(mktemp)"
+    if [[ "${DRY_RUN:-0}" == "1" ]]; then
+      run bq --project_id "$project" --location "$location" mk --dataset \
         --description "AI audit logs routed for AI Control Plane" "${project}:${dataset}"
+    elif ! bq --project_id "$project" --location "$location" mk --dataset \
+        --description "AI audit logs routed for AI Control Plane" "${project}:${dataset}" 2>"$mk_err"; then
+      cat "$mk_err" >&2
+      rm -f "$mk_err"
+      die "could not create the BigQuery dataset ${project}:${dataset} in ${location} (see the error above). Nothing was created in another location. If ${location} is not a BigQuery location or an organization policy refuses it, re-run with --dataset-location <allowed BigQuery location>.
+  [한국어 안내] BigQuery 데이터세트 ${project}:${dataset} 를 ${location} 에 만들지 못했습니다(위 오류 참고). 다른 위치(US 등)에 대신 만들지 않았습니다. ${location} 이(가) BigQuery 위치가 아니거나 조직 정책(gcp.resourceLocations)이 막는다면 --dataset-location <허용된 BigQuery 위치> 를 붙여 다시 실행하세요.
+   확인: bq --project_id ${project} --location ${location} mk --dataset ${project}:${dataset}_probe (만든 뒤 bq rm -d 로 삭제) / gcloud org-policies describe gcp.resourceLocations --project ${project} --effective"
+    fi
+    rm -f "$mk_err"
   fi
   dest="bigquery.googleapis.com/projects/${project}/datasets/${dataset}"
   resolved="$(ai_log_filter_deduped "$project" "$dataset" "$sink")"
@@ -2759,13 +3339,14 @@ prepare_linked_project_telemetry() {
     --project "$project" --quiet >/dev/null 2>&1 || true
   if [[ "$create_sink" == "true" ]]; then
     if ! bq --project_id "$project" show --dataset "${project}:${dataset}" >/dev/null 2>&1; then
+      # Created in the hub's dataset location, or in the configured one: never in a location nobody chose (an earlier
+      # fallback to the US multi-region could put a linked project's audit logs outside the chosen region).
       bq --project_id "$project" --location "$location" mk --dataset \
         --description "AI audit logs routed for AI Control Plane" "${project}:${dataset}" >/dev/null 2>&1 \
         || { [[ -n "$fallback_loc" && "$fallback_loc" != "$location" ]] \
              && bq --project_id "$project" --location "$fallback_loc" mk --dataset \
                --description "AI audit logs routed for AI Control Plane" "${project}:${dataset}" >/dev/null 2>&1; } \
-        || bq --project_id "$project" --location "US" mk --dataset \
-          --description "AI audit logs routed for AI Control Plane" "${project}:${dataset}" >/dev/null 2>&1 || true
+        || warn "linked project ${project}: could not create the audit dataset ${project}:${dataset} in ${location}${fallback_loc:+ or ${fallback_loc}}; its audit logs are not routed [한국어] 연결 프로젝트 ${project}: 감사 로그 데이터세트 ${project}:${dataset} 를 ${location} 에 만들지 못해 이 프로젝트의 감사 로그 라우팅을 건너뜁니다. [담당: 연결 프로젝트 소유자] 권한(roles/bigquery.admin) 또는 조직 정책(gcp.resourceLocations)을 확인하세요: bq --project_id ${project} --location ${location} mk --dataset ${project}:${dataset}"
     fi
     if bq --project_id "$project" show --dataset "${project}:${dataset}" >/dev/null 2>&1; then
       dest="bigquery.googleapis.com/projects/${project}/datasets/${dataset}"
@@ -2792,7 +3373,11 @@ prepare_linked_project_telemetry() {
           writer="$(gcloud logging sinks describe "$sink" --project "$project" --format='value(writerIdentity)' 2>/dev/null || true)"
           if [[ -n "$writer" ]] && grant_dataset_role "$project" "$dataset" WRITER "$writer" >/dev/null 2>&1; then
             info "linked project ${project}: log sink ${sink} -> ${project}:${dataset} ready"
+          else
+            warn "linked project ${project}: the log sink ${sink} exists but its writer (${writer:-unknown}) could not be granted BigQuery Data Editor on ${project}:${dataset}; no log reaches the dataset until it is [한국어] 연결 프로젝트 ${project}: 로그 싱크 ${sink} 는 만들었지만 싱크 작성자(${writer:-알 수 없음})에게 데이터세트 쓰기 권한을 주지 못했습니다. 권한을 줄 때까지 로그가 쌓이지 않습니다. [담당: 연결 프로젝트 소유자] BigQuery 콘솔에서 ${project}:${dataset} 공유 설정에 위 작성자를 'BigQuery 데이터 편집자'로 추가하세요(확인: bq show --format=prettyjson ${project}:${dataset})."
           fi
+        else
+          warn "linked project ${project}: could not create or update the log sink ${sink}; its audit logs are not routed [한국어] 연결 프로젝트 ${project}: 로그 싱크 ${sink} 를 만들지 못해 감사 로그 라우팅을 건너뜁니다. [담당: 연결 프로젝트 소유자] 설치 계정에 roles/logging.configWriter 를 부여한 뒤 다시 실행하세요(확인: gcloud logging sinks list --project ${project})."
         fi
       fi
     fi

@@ -33,7 +33,7 @@
 #   --delete-roles          also delete the custom roles nothing holds any more
 #   --restore-blocked-users also restore users an administrator blocked
 #   --dry-run               print what would be removed and change nothing
-#   -y, --yes               do not ask for the project id
+#   -y, --yes               do not ask for the project id (required when there is no terminal: CI, pipes)
 #   -h, --help              show this help
 set -euo pipefail
 
@@ -75,6 +75,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 quiet() { "$@" >/dev/null 2>&1; }
+preflight_environment gcloud bq python3
 
 if [[ "$CONFIG_EXPLICIT" == "1" ]]; then
   [[ -f "$CONFIG" ]] || die "configuration file not found: $CONFIG"
@@ -298,8 +299,14 @@ if [[ "$DRY_RUN" == "1" ]]; then
   exit 0
 fi
 if [[ "$YES" != "1" ]]; then
-  read -r -p "Type the project id to continue: " answer
-  [[ "$answer" == "$PROJECT_ID" ]] || die "cancelled"
+  # Without a terminal (CI, a pipe) the confirmation cannot be asked: stop with the reason instead of ending silently.
+  if [[ ! -t 0 && "${ACP_FORCE_PROMPT:-0}" != "1" ]]; then
+    die "no terminal to confirm on: pass --yes to remove ${SERVICE_NAME} from ${PROJECT_ID} without the confirmation (or --dry-run to see what would be removed)
+  [한국어 안내] 터미널이 없는 실행(CI·파이프)이라 확인 입력을 받을 수 없습니다. 확인 없이 삭제하려면 --yes 를, 무엇이 삭제되는지만 보려면 --dry-run 을 붙여 다시 실행하세요. 아무것도 삭제하지 않았습니다."
+  fi
+  answer=""
+  read -r -p "Type the project id to continue (계속하려면 프로젝트 ID 를 입력하세요): " answer || true
+  [[ "$answer" == "$PROJECT_ID" ]] || die "cancelled: the project id did not match; nothing was removed [한국어] 입력한 프로젝트 ID 가 일치하지 않아 취소했습니다. 아무것도 삭제하지 않았습니다."
 fi
 
 # 1. Stop everything that can suspend someone before anybody is restored: otherwise a scheduled run, a usage event

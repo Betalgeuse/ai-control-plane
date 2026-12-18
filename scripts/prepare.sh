@@ -88,7 +88,7 @@ if [[ -n "$CLI_PROJECTS" ]]; then
   exit 0
 fi
 
-for tool in gcloud bq python3; do command -v "$tool" >/dev/null || die "$tool is required (Cloud Shell has all of them)"; done
+preflight_environment gcloud bq python3
 ACCOUNT="$(ensure_gcloud_auth)"
 PROJECT_ID="$(normalize_project_id "$PROJECT_ID")"
 [[ -n "$PROJECT_ID" ]] || PROJECT_ID="$(normalize_project_id "$(gcloud config get-value project 2>/dev/null || true)")"

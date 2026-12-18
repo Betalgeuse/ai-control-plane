@@ -358,9 +358,10 @@ if [[ -n "${CAPS_API_KEY-}" ]]; then
 fi
 unset CAPS_API_KEY
 
-for tool in gcloud bq python3; do command -v "$tool" >/dev/null || die "$tool is required"; done
+preflight_environment gcloud bq python3
 ACCOUNT="$(ensure_gcloud_auth)"
-CALLER_MEMBER="$(caller_iam_member "$ACCOUNT")"
+# With gcloud impersonation (auth/impersonate_service_account) the calls run as that service account.
+CALLER_MEMBER="$(caller_iam_member "$(caller_effective_account "$ACCOUNT")")"
 guide_ctx account "$ACCOUNT"
 
 # ------------------------------------------------------------------------------------ settings
@@ -442,7 +443,7 @@ elif [[ "$PROJECT_ID" =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]$ ]]; then
   fi
 fi
 
-REGION="$(trim_ws "${REGION:-asia-northeast3}")"
+REGION="$(trim_ws "${REGION:-asia-northeast3}" | tr '[:upper:]' '[:lower:]')"
 SERVICE_NAME="$(trim_ws "${SERVICE_NAME:-ai-control-plane}")"
 ACCESS_MODE="$(trim_ws "${ACCESS_MODE:-google}")"
 IAP_MEMBERS="${IAP_MEMBERS:-}"
@@ -542,7 +543,8 @@ WHERE_LABEL="$( [[ -f "$CONFIG" ]] && basename "$CONFIG" || echo "--project" )"
 validate_project_id "$PROJECT_ID" "$WHERE_LABEL"
 [[ -z "$AUDIT_PROJECT" ]] || validate_project_id "$AUDIT_PROJECT" "${WHERE_LABEL} (AUDIT_PROJECT)"
 [[ -z "$BILLING_PROJECT_ID" ]] || validate_project_id "$BILLING_PROJECT_ID" "${WHERE_LABEL} (BILLING_PROJECT_ID)"
-[[ "$REGION" =~ ^[a-z]+-[a-z]+[0-9]+$ ]] || die "invalid REGION '${REGION}' (for example 'asia-northeast3')"
+[[ "$REGION" =~ ^[a-z]+-[a-z]+[0-9]+$ ]] || die "invalid REGION '${REGION}' (for example 'asia-northeast3'). A region, not a zone (asia-northeast3-a) or a multi-region (US, asia); list them: gcloud run regions list
+  [한국어 안내] --region 값 '${REGION}' 이(가) 리전 형식이 아닙니다. 영역(asia-northeast3-a)이나 멀티 리전(US, asia)이 아닌 리전 이름을 넣으세요(예: asia-northeast3). 목록: gcloud run regions list --format='value(locationId)'"
 
 # Auto-default ADMIN_EMAILS to the active deploying gcloud account when omitted or left as template placeholder.
 # Never write a service account (*.gserviceaccount.com) into ADMIN_EMAILS or user:<sa> into IAP_MEMBERS.
@@ -851,10 +853,14 @@ CAPS_HEALTH_VERSION=""
 # The read-only checks below (Caps API health, caller roles, billing, organization policies) collect their blockers
 # and stop once, in preflight_finish, so one run reports all of them (install report: every owner at once).
 PREFLIGHT_COLLECT=1
+# The project itself (not being deleted) and the region (one Cloud Run offers; skipped when the dashboard already
+# runs there): read-only, before anything else is asked of the project.
+preflight_project_state "$PROJECT_ID"
+[[ "$EXISTING_IN_REGION" == "1" ]] || preflight_region "$PROJECT_ID" "$REGION"
 if [[ "$DRY_RUN" == "1" && "$PREFLIGHT_ONLY" != "1" ]]; then
   info "[dry-run] Caps API preflight skipped (a real run checks GET ${CAPS_API_BASE_URL}/v1/health and GET /v1/caps/policy with the key)"
 else
-  command -v curl >/dev/null || die "curl is required for the Caps API preflight"
+  preflight_environment curl
   CAPS_HEALTH_CODE="$(caps_api_get /v1/health)"
   [[ "$CAPS_HEALTH_CODE" == "200" ]] \
     || guide_block caps_api_unhealthy "GET /v1/health returned HTTP ${CAPS_HEALTH_CODE}" "code=${CAPS_HEALTH_CODE}"
@@ -890,7 +896,16 @@ preflight_caller_permissions deploy "$PROJECT_ID" "$ACCOUNT" "$NEED_BUILD" "$NEE
 # already has blockers, only read it.
 if [[ "$PREFLIGHT_ONLY" == "1" || ${#PREFLIGHT_PENDING[@]} -gt 0 ]]; then
   _billing="$(gcloud billing projects describe "$PROJECT_ID" --format='value(billingEnabled)' 2>/dev/null || true)"
-  if [[ "$(printf '%s' "$_billing" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')" == "false" ]]; then
+  _billing="$(printf '%s' "$_billing" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+  if [[ "$_billing" == "true" ]]; then
+    info "[OK]   결제 계정 연결됨 (${PROJECT_ID})"
+  elif [[ "$_billing" != "false" ]]; then
+    # Not readable (no billing visibility is common with reseller / central billing): never a pass.
+    printf '    [확인 불가] 프로젝트 %s 의 결제 연결 상태를 읽지 못했습니다.\n      확인 방법: gcloud billing projects describe %s\n' "$PROJECT_ID" "$PROJECT_ID" >&2
+    guide_unverified "프로젝트 '${PROJECT_ID}' 의 결제 연결 상태를 읽지 못했습니다(결제 조회 권한 없음 또는 Cloud Billing API 꺼짐). 결제가 연결되어 있지 않으면 Cloud Run 등 유료 API 를 켜는 1단계에서 멈춥니다." \
+      "gcloud billing projects describe ${PROJECT_ID} --format='value(billingEnabled)'   # 또는 결제 관리자에게 연결 여부 확인"
+  fi
+  if [[ "$_billing" == "false" ]]; then
     guide_block billing_disabled "billingEnabled=False" "project=${PROJECT_ID}"
     preflight_stop "Cloud Billing is not enabled on project ${PROJECT_ID}: link an active billing account (Billing > Link a billing account) or pass --billing-account ACCOUNT_ID, then re-run. [안내] '${PROJECT_ID}' 프로젝트에 결제 계정이 연결되어 있지 않습니다. 결제 담당자에게 연결을 요청하세요."
   fi
@@ -904,7 +919,13 @@ fi
 
 # Organization policies, VPC Service Controls and restricted services: adapt automatically or stop before creating
 # anything, with remediation (customer projects often enforce these; see README 14).
+# Service accounts step 3 creates when they are missing (checked when the organization disables their creation).
+PREFLIGHT_NEEDED_SAS="$SA_EMAIL"
+[[ "$ACCESS_MODE" == "google" ]] && PREFLIGHT_NEEDED_SAS="${PREFLIGHT_NEEDED_SAS},${BRIDGE_SA}"
+[[ -z "$IMAGE" ]] && PREFLIGHT_NEEDED_SAS="${PREFLIGHT_NEEDED_SAS},${BUILD_SA}"
 preflight_org_policies "$PROJECT_ID" "$REGION" "$DATASET_LOCATION"
+# Linked projects (--link-projects): access, organization and perimeter of each one (warnings, never a stop).
+preflight_linked_projects "$PROJECT_ID" "$ACCOUNT" "$SA_EMAIL" "${SCAN_PROJECTS:-}"
 preflight_finish
 if [[ "$ORGPOL_VPC_EGRESS" == "1" && -n "$VPC_NETWORK" && "$VPC_EGRESS" != "all-traffic" ]]; then
   warn "run.allowedVPCEgress requires all-traffic; overriding --vpc-egress ${VPC_EGRESS} -> all-traffic"

@@ -35,6 +35,14 @@ export INSTALL_GUIDE_REPORT_DIR="${INSTALL_GUIDE_REPORT_DIR:-$PWD}"
 
 REPO_URL="${ACP_REPO_URL:-https://github.com/ldu1225/ai-control-plane.git}"
 INSTALL_DIR="${ACP_INSTALL_DIR:-$HOME/ai-control-plane}"
+# Branch or release tag to install. Production installs pin a release, for example ACP_REF=v2.7.4 (the install report
+# prints its follow-up commands with the release of the checkout it ran from). Default: main.
+REPO_REF="${ACP_REF:-main}"
+[[ "$REPO_REF" =~ ^[A-Za-z0-9._/-]{1,80}$ && "$REPO_REF" != -* ]] || {
+  echo "error: ACP_REF must be a branch or tag name such as v2.7.4 (got '${REPO_REF}') [한국어] ACP_REF 는 브랜치나 릴리스 태그 이름이어야 합니다(예: v2.7.4)." >&2
+  exit 1
+}
+export ACP_REF="$REPO_REF"
 
 show_install_help() {
   cat <<'HELP'
@@ -138,18 +146,23 @@ fi
 if [[ -z "$LOCAL_ROOT" ]]; then
   # Move out of any deleted or target directory first so git/python/gcloud never fail on an orphaned $PWD.
   cd "$HOME" 2>/dev/null || cd /tmp
-  command -v git >/dev/null || { echo "error: git is required" >&2; exit 1; }
+  command -v git >/dev/null || {
+    echo "error: git is required to download the installer (or unpack a release archive and run scripts/install.sh from it; see docs/install-requirements.md)" >&2
+    echo "  [한국어 안내] 설치 파일을 내려받으려면 git 이 필요합니다. git 을 쓸 수 없는 환경(사내망 등)에서는 릴리스 압축 파일을 풀고 그 안의 scripts/install.sh 를 실행하세요(docs/install-requirements.md '오프라인/사내망 설치')." >&2
+    exit 1
+  }
   if [[ -f "$INSTALL_DIR/deploy.env" ]]; then
     cp -f "$INSTALL_DIR/deploy.env" "$INSTALL_DIR/deploy.env.bak" 2>/dev/null || true
     rm -f "$INSTALL_DIR/deploy.env" 2>/dev/null || true
   fi
   UPDATED=0
   if [[ -d "$INSTALL_DIR/.git" ]]; then
-    printf '\n==> Updating AI Control Plane in %s\n' "$INSTALL_DIR"
+    printf '\n==> Updating AI Control Plane in %s (%s)\n' "$INSTALL_DIR" "$REPO_REF"
     rm -f "$INSTALL_DIR/.git/index.lock" 2>/dev/null || true
+    # A pinned release (ACP_REF other than main) is fetched as exactly that ref and never falls back to HEAD.
     if git -C "$INSTALL_DIR" remote set-url origin "$REPO_URL" >/dev/null 2>&1 \
-        && (git -C "$INSTALL_DIR" fetch --depth 1 --quiet origin main >/dev/null 2>&1 \
-            || git -C "$INSTALL_DIR" fetch --depth 1 --quiet origin HEAD >/dev/null 2>&1) \
+        && (git -C "$INSTALL_DIR" fetch --depth 1 --quiet origin "$REPO_REF" >/dev/null 2>&1 \
+            || { [[ "$REPO_REF" == "main" ]] && git -C "$INSTALL_DIR" fetch --depth 1 --quiet origin HEAD >/dev/null 2>&1; }) \
         && git -C "$INSTALL_DIR" checkout -f -B main FETCH_HEAD >/dev/null 2>&1 \
         && git -C "$INSTALL_DIR" reset --hard --quiet FETCH_HEAD >/dev/null 2>&1; then
       UPDATED=1
@@ -163,10 +176,16 @@ if [[ -z "$LOCAL_ROOT" ]]; then
     CLONE_PARENT="$(dirname "$INSTALL_DIR")"
     mkdir -p "$CLONE_PARENT" 2>/dev/null || true
     CLONE_TMP="$(mktemp -d "${CLONE_PARENT}/.acp-clone.XXXXXX" 2>/dev/null || mktemp -d)"
-    printf '\n==> Downloading AI Control Plane into %s\n' "$INSTALL_DIR"
-    if ! git clone --depth 1 "$REPO_URL" "$CLONE_TMP"; then
+    printf '\n==> Downloading AI Control Plane (%s) into %s\n' "$REPO_REF" "$INSTALL_DIR"
+    CLONE_REF_ARGS=()
+    [[ "$REPO_REF" == "main" ]] || CLONE_REF_ARGS=(--branch "$REPO_REF")
+    if ! git -c advice.detachedHead=false clone --depth 1 ${CLONE_REF_ARGS[@]+"${CLONE_REF_ARGS[@]}"} "$REPO_URL" "$CLONE_TMP"; then
       rm -rf "$CLONE_TMP"
-      echo "error: failed to clone ${REPO_URL} (existing files in ${INSTALL_DIR} were kept untouched)" >&2
+      echo "error: failed to clone ${REPO_URL} (${REPO_REF}); existing files in ${INSTALL_DIR} were kept untouched" >&2
+      echo "  [한국어 안내] ${REPO_URL} (${REPO_REF}) 를 내려받지 못했습니다. ${INSTALL_DIR} 의 기존 파일은 그대로 두었습니다." >&2
+      echo "   - ACP_REF 값(브랜치/태그 이름)이 맞는지 확인하세요: git ls-remote --tags ${REPO_URL}" >&2
+      echo "   - 사내망/프록시에서 github.com 이 막혀 있다면: 네트워크 담당에게 github.com(HTTPS 443) 허용을 요청하거나," >&2
+      echo "     릴리스 압축 파일을 반입해 풀고 그 안의 scripts/install.sh 를 실행하세요 (docs/install-requirements.md '오프라인/사내망 설치')." >&2
       exit 1
     fi
     if [[ -d "$INSTALL_DIR" ]]; then
@@ -361,9 +380,26 @@ if [[ "$PREFLIGHT_ONLY" == "1" ]]; then
 elif [[ "$DRY_RUN" == "1" ]]; then
   guide_mode dry-run
 fi
-for tool in gcloud bq python3; do command -v "$tool" >/dev/null || die "$tool is required (Google Cloud Shell has all of them)"; done
+preflight_environment gcloud bq python3
 ACCOUNT="$(ensure_gcloud_auth)"
 guide_ctx account "$ACCOUNT"
+
+# A project NUMBER given for --project / --projects / --link-projects is looked up and replaced by its ID.
+resolve_project_refs() {  # resolve_project_refs CSV -> CSV
+  local raw tok out=()
+  IFS=',' read -r -a _ref_toks <<<"$1"
+  for raw in ${_ref_toks[@]+"${_ref_toks[@]}"}; do
+    tok="$(trim_ws "$raw")"
+    [[ -n "$tok" ]] || continue
+    out+=("$(resolve_project_ref "$tok")")
+  done
+  if [[ ${#out[@]} -gt 0 ]]; then
+    (IFS=','; printf '%s' "${out[*]}")
+  fi
+}
+[[ "$CLI_PROJECT" =~ ^[[:space:]]*[0-9]{6,}[[:space:]]*$ ]] && CLI_PROJECT="$(resolve_project_ref "$(trim_ws "$CLI_PROJECT")")"
+[[ "$CLI_PROJECTS" =~ (^|,)[[:space:]]*[0-9]{6,}[[:space:]]*(,|$) ]] && CLI_PROJECTS="$(resolve_project_refs "$CLI_PROJECTS")"
+[[ "$CLI_LINK_PROJECTS" =~ (^|,)[[:space:]]*[0-9]{6,}[[:space:]]*(,|$) ]] && CLI_LINK_PROJECTS="$(resolve_project_refs "$CLI_LINK_PROJECTS")"
 
 TARGET_PROJECTS="${CLI_PROJECTS:-$CLI_PROJECT}"
 ACTIVE_PROJECT="$(normalize_project_id "$(gcloud config get-value project 2>/dev/null || true)")"
