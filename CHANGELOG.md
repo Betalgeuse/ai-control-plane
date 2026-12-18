@@ -2,6 +2,29 @@
 
 All notable changes to AI Control Plane are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## 2.8.0 — 2026-12-18
+
+Enterprise customer deployment release: constrained-environment preflight hardening, comprehensive security review fixes, and full-feature functional defect fixes.
+
+### Added
+
+- **Constrained-environment preflight coverage & guides (`docs/install-requirements.md`, `scripts/release_bundle.sh`)**: Undecided org-policy or IAM checks now report `[확인 불가]` with exact verification commands instead of false OKs; removed silent US-multiregion dataset fallback; added detection for SA creation disablement, `gcp.restrictServiceUsage` (with verified `allowAll: true` remediation YAML), CMEK, `run.allowedIngress`, unbilled/deleting projects, invalid regions (with live post-enable confirmation), linked project permission/org/perimeter mismatches, and offline release bundle support; fixed hidden `(y/N)` PTY hangs globally via `CLOUDSDK_CORE_DISABLE_PROMPTS=1`; pinned Caps API auto-upgrade source to verified release tag + commit SHA (`v1.7.0`); pinned `ACP_REF=v<version>` in install report commands.
+- **Enterprise security guide (`docs/security.md`)**: Complete security controls reference, verified runtime service account least-privilege matrix, and documented threat model/limitations.
+
+### Fixed
+
+- **Security review hardening**:
+  - **(A-01 / D-05)** Rewrote AI Analyst SQL `FROM`-clause guard to block comma-join/field-name/backtick-escape bypasses and added BigQuery `dryRun` double-check enforcing `SELECT`-only, allowed datasets/tables, and max bytes billed.
+  - **(D-01)** Fresh installations now generate a cryptographically random 41-character initial admin password (`acp-init-...`) in Secret Manager instead of literal `'admin'`, and Cloud Run disables the `'admin'` fallback when `ADMIN_INITIAL_PASSWORD` is unset.
+  - **(D-02)** Removed default `roles/resourcemanager.projectIamAdmin` grant (`GRANT_PROJECT_IAM_ADMIN=true` opt-in), narrowed `roles/iap.admin` from project-level to the single Cloud Run IAP service resource, and eliminated automatic Editor role fallbacks on custom role failures.
+  - **(D-03)** Refused IAP login/startup when `AUTH_MODE=iap` is missing `IAP_AUDIENCE`.
+  - **(A-02 / A-03 / D-11 / D-13 / D-14)** Added per-account sign-in throttling (10/15m per client, 100/h per account), fixed Cloud Run unauthenticated rate-limit client IP extraction (`X-Forwarded-For`), restricted onboarding/vertex-logging actions to workspace projects, enforced centralized `.googleapis.com` host allowlist on SA-token requests, pinned container base image by SHA-256 digest, masked viewer billing account IDs, and hardened JSON depth/URL scheme/redirect checks.
+- **Functional verification defects (`DEF-01`, `DEF-02`, `DEF-03`, `DEF-04`, `DEF-06`)**:
+  - **(P1, DEF-01)** Fixed multi-currency (`USD`+`KRW`) project hard-cap summary cards to convert via workspace FX rates or display per-currency totals (`totalsByCurrency`) instead of summing raw mixed currencies.
+  - **(P2, DEF-02)** Isolated modal `AbortController` in policy editor tabs so saving a per-user cap no longer leaves the list stuck on a skeleton after background refresh.
+  - **(P2, DEF-03 / DEF-04)** Included project-scoped `blocked_projects` in `caps_row_view()` and aligned `enforce` dryRun `plan.review` SA filtering with `status.reviewQueue` / `POST .../review`.
+  - **(P3, DEF-06)** Computed historical `#/wtu?as_of=...` "next recovery" countdown relative to `as_of` instead of `Date.now()`.
+
 ## 2.7.4 — 2026-12-14
 
 ### Fixed
