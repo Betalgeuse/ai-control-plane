@@ -250,8 +250,15 @@ class PreflightTest(unittest.TestCase):
         rc, out, err = self.run_preflight({}, extra_env={
             "FAKE_DENY_ALL": "ERROR: (gcloud) PERMISSION_DENIED: The caller does not have permission"})
         self.assertEqual(rc, 0, err)
-        self.assertIn("[건너뜀]", err)
+        # Policies that cannot be read are reported as "could not be verified" with how to verify them ...
+        self.assertIn("[확인 불가]", err)
+        self.assertIn("조직 정책 전체", err)
         self.assertIn("roles/orgpolicy.policyViewer", err)
+        self.assertIn("확인 방법: gcloud org-policies list --project demo-project", err)
+        # ... and never as passed: no "[OK] ... 제한 없음 / 없음 / 허용" verdict for a constraint nobody could read.
+        self.assertNotIn("gcp.resourceLocations: 제한 없음", out)
+        self.assertNotIn("도메인 제한 공유: 없음", out)
+        self.assertNotIn("run.allowedIngress: 외부 접속 허용", out)
 
     def test_strict_mode_can_be_relaxed(self):
         policies = {"run.allowedIngress": {"listPolicy": {"allowedValues": ["internal"]}}}

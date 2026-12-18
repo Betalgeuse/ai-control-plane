@@ -73,3 +73,5 @@ crash.log
 .vscode/
 *.swp
 *.swo
+# Release bundles written by scripts/release_bundle.sh
+/dist/

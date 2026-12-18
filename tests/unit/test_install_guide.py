@@ -178,7 +178,12 @@ class ModelTest(unittest.TestCase):
                 "--admin-password", "hunter22", "--preflight-only", "--lang", "ko"]
         m = self.model([("block", "billing_disabled", "x")], args=args)
         cmd = m["resume"]["install"]
-        prefix = "bash <(curl -fsSL %s) " % install_guide.PRODUCTS["acp"]["install_url"]
+        # The follow-up command names the release of the checkout (never raw/main), as the Caps API installer does.
+        ref = install_guide.pinned_ref({"meta": {}}, "acp")
+        self.assertRegex(ref, r"^v\d+\.\d+\.\d+")
+        prefix = "ACP_REF=%s bash <(curl -fsSL %s) " % (
+            ref, install_guide.PRODUCTS["acp"]["install_url"].replace("{ref}", ref))
+        self.assertNotIn("raw/main", cmd)
         self.assertTrue(cmd.startswith(prefix), cmd)
         rebuilt = shlex.split(cmd[len(prefix):])
         self.assertEqual(rebuilt, ["--project", "cust-proj", "--org-name", "ACME Korea (주) 'HQ'", "--admins",
