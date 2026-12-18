@@ -57,6 +57,11 @@ PBKDF2_ITERATIONS = 200_000
 DEFAULT_INITIAL_ADMIN_PASSWORD = "admin"
 MIN_CHANGED_PASSWORD_LENGTH = 8
 PASSWORD_CHANGE_REQUIRED_MESSAGE = "You must change the initial administrator password before continuing."
+CURRENT_PASSWORD_INCORRECT = "Current password is incorrect."
+# Stored hashes may name their own iteration count (pbkdf2_sha256$<iterations>$<salt>$<hash>); bounds keep a
+# damaged or hostile store entry from turning one sign-in into minutes of CPU.
+MIN_PBKDF2_ITERATIONS = 100_000
+MAX_PBKDF2_ITERATIONS = 5_000_000
 
 
 def check_password_policy(password, account_id=""):
@@ -86,19 +91,35 @@ def hash_password(password):
 
 
 def verify_password(password, stored_hash):
-    """Constant-time verification of a PBKDF2-HMAC-SHA256 password hash."""
+    """Constant-time verification of a PBKDF2-HMAC-SHA256 password hash. Two stored formats are read:
+    pbkdf2_sha256$<salt>$<hash> (PBKDF2_ITERATIONS, the format hash_password writes) and
+    pbkdf2_sha256$<iterations>$<salt>$<hash> (the iteration count travels with the hash, so a later release can
+    raise the cost and this release still verifies its hashes after a rollback)."""
     if not isinstance(password, str) or not isinstance(stored_hash, str):
         return False
     parts = stored_hash.split("$")
-    if len(parts) != 3 or parts[0] != "pbkdf2_sha256":
+    if len(parts) not in (3, 4) or parts[0] != "pbkdf2_sha256":
         return False
+    iterations = PBKDF2_ITERATIONS
+    if len(parts) == 4:
+        if not parts[1].isascii() or not parts[1].isdigit() or len(parts[1]) > 8:
+            return False
+        iterations = int(parts[1])
+        if not MIN_PBKDF2_ITERATIONS <= iterations <= MAX_PBKDF2_ITERATIONS:
+            return False
     try:
-        salt_bytes = bytes.fromhex(parts[1])
-        expected = parts[2]
+        salt_bytes = bytes.fromhex(parts[-2])
+        expected = parts[-1]
+        expected.encode("ascii")
     except ValueError:
         return False
-    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt_bytes, PBKDF2_ITERATIONS).hex()
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt_bytes, iterations).hex()
     return hmac.compare_digest(dk.encode("ascii"), expected.encode("ascii"))
+
+
+# A well-formed hash of no password: checked when the account does not exist or has no password, so the answer
+# takes as long as for an existing account and the response time does not tell which account IDs exist.
+_DUMMY_PASSWORD_HASH = "pbkdf2_sha256$%s$%s" % ("00" * 16, "0" * 64)
 
 
 GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
@@ -377,9 +398,6 @@ class GoogleSignIn:
         password = str(password or "")
         if not username or not password or len(username) > 254 or len(password) > 256:
             raise ApiError("unauthenticated", "Invalid account ID or password.")
-        if username != "admin" and self.settings is not None and self.settings.is_blocked(username):
-            LOG.info("password sign-in rejected uid=%s reason=blocked", uid_for(username))
-            raise ApiError("forbidden", "Access to this workspace has been blocked by an administrator.")
         accounts = self._accounts()
         meta = accounts.get(username)
         sec = settings.get("security") or {}
@@ -396,9 +414,15 @@ class GoogleSignIn:
             verified = bool(initial) and hmac.compare_digest(password.encode("utf-8"), initial.encode("utf-8"))
             role = "admin"
             name = "Administrator"
+        else:
+            verify_password(password, _DUMMY_PASSWORD_HASH)   # same work as for an existing account
         if not verified:
             LOG.info("password sign-in rejected uid=%s", uid_for(username))
             raise ApiError("unauthenticated", "Invalid account ID or password.")
+        # Told only to a caller who proved the password: before that, "blocked" would confirm that the account exists.
+        if username != "admin" and self.settings is not None and self.settings.is_blocked(username):
+            LOG.info("password sign-in rejected uid=%s reason=blocked", uid_for(username))
+            raise ApiError("forbidden", "Access to this workspace has been blocked by an administrator.")
         https = request_is_https(headers)
         hours = self.session_hours(settings)
         claims = {"email": username, "name": name, "picture": "", "sub": "local:" + username,
@@ -424,7 +448,7 @@ class GoogleSignIn:
         if not username or username == "anonymous":
             raise ApiError("unauthenticated", "Sign in to continue.")
         if not isinstance(current_password, str) or not current_password or len(current_password) > 256:
-            raise ApiError("bad_request", "Current password is incorrect.")
+            raise ApiError("bad_request", CURRENT_PASSWORD_INCORRECT)
         accounts = self._accounts()
         meta = accounts.get(username)
         if meta and meta.get("passwordHash"):
@@ -437,7 +461,7 @@ class GoogleSignIn:
             raise ApiError("bad_request", "This account does not use a password.")
         if not verified:
             LOG.info("password change rejected uid=%s reason=wrong_current", uid_for(username))
-            raise ApiError("bad_request", "Current password is incorrect.")
+            raise ApiError("bad_request", CURRENT_PASSWORD_INCORRECT)
         if not isinstance(new_password, str) or len(new_password) < MIN_CHANGED_PASSWORD_LENGTH or \
                 len(new_password) > 256:
             raise ApiError("bad_request", "New password must be between 8 and 256 characters.")

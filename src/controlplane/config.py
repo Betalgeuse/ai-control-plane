@@ -1455,8 +1455,12 @@ def mask_settings_for_viewer(effective):
     """Returns the read-only settings view for viewers: e-mail addresses masked (approved accounts and the
     scheduler service accounts), the webhook URL reduced to its host, and deployment identifiers
     (VIEWER_HIDDEN_KEYS) replaced by ***. Policy values such as caps, periods and prices stay visible."""
-    from .security import mask_email  # local import to avoid a cycle
+    from .security import mask_billing_ids, mask_email  # local import to avoid a cycle
     out = copy.deepcopy(effective)
+    # The standard billing export table is named after the billing account (hidden below as account_id).
+    billing_table = get_path(out, "workspace.billing.table")
+    if billing_table:
+        set_path(out, "workspace.billing.table", mask_billing_ids(billing_table))
     for dotted_hook in ("governance.antigravity.webhook_url", "telemetry.routing.notify_webhook_url"):
         hook = get_path(out, dotted_hook) or ""
         if hook:

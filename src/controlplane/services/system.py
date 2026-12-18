@@ -8,9 +8,10 @@ import os
 import time
 
 from .. import __version__, config, timeutil
+from ..auth import CURRENT_PASSWORD_INCORRECT
 from ..gcp import GcpError
 from ..httpkit import ApiError, issue_csrf_token
-from ..security import GUEST_MODE, admin_guard, is_admin_email, mask_for_viewer, resolve_auth_mode
+from ..security import GUEST_MODE, admin_guard, is_admin_email, mask_billing_ids, mask_for_viewer, resolve_auth_mode
 from .base import AUDIT_DATA_ACCESS, describe_error, discovery_host
 from . import analyst, iap_access, pricing_sync, telemetry_routing
 
@@ -80,7 +81,8 @@ def bootstrap(ctx, handler):
                       "auditDataset": ws["audit_dataset"],
                       # The billing account ID is an administrator detail; viewers do not receive it.
                       "billing": {"projectId": config.billing_project(s), "dataset": ws["billing"]["dataset"],
-                                  "table": ws["billing"]["table"],
+                                  "table": ws["billing"]["table"] if ctx.identity.is_admin
+                                  else mask_billing_ids(ws["billing"]["table"]),
                                   "accountId": ws["billing"]["account_id"] if ctx.identity.is_admin else ""},
                       "timezone": ws["timezone"], "defaultRangeDays": ws["default_range_days"],
                       "today": timeutil.today_in(ws["timezone"]).isoformat()},
@@ -175,7 +177,21 @@ def password_login(ctx, handler):
     username = body.get("username") if "username" in body else body.get("email")
     password = body.get("password")
     next_path = body.get("next") or "/"
-    user, redirect_to, cookies = sign_in.password_login(username, password, next_path, handler.headers, s)
+    # Failed attempts are counted per account (security.LoginThrottle): a locked account answers 429 before the
+    # password is looked at, so the lock cannot be used to test passwords.
+    throttle = getattr(app, "login_throttle", None)
+    account = str(username or "").strip().lower()
+    client = getattr(ctx.identity, "rate_key", "")
+    if throttle is not None and account:
+        throttle.check(account, client)
+    try:
+        user, redirect_to, cookies = sign_in.password_login(username, password, next_path, handler.headers, s)
+    except ApiError as err:
+        if throttle is not None and account and err.code == "unauthenticated":
+            throttle.fail(account, client)
+        raise
+    if throttle is not None and account:
+        throttle.success(account, client)
     return {"user": user, "mustChangePassword": bool(user.get("mustChangePassword")),
             "redirect": redirect_to}, [("Set-Cookie", c) for c in cookies]
 
@@ -227,14 +243,26 @@ def change_password(ctx, handler):
     was_initial_admin = (str(getattr(ctx.identity, "email", "") or "").strip().lower() == "admin"
                          and bool(sign_in.default_admin_password_active()))
     body = ctx.body or {}
-    payload, cookies = sign_in.change_password(
-        ctx.identity,
-        body.get("currentPassword"),
-        body.get("newPassword"),
-        body.get("next") or "/",
-        handler.headers,
-        s,
-    )
+    # A wrong current password counts as a failed sign-in of that account (a stolen session must not be a way to
+    # guess the password without limit).
+    throttle = getattr(app, "login_throttle", None)
+    account = str(getattr(ctx.identity, "email", "") or "").strip().lower()
+    client = getattr(ctx.identity, "rate_key", "")
+    if throttle is not None and account:
+        throttle.check(account, client)
+    try:
+        payload, cookies = sign_in.change_password(
+            ctx.identity,
+            body.get("currentPassword"),
+            body.get("newPassword"),
+            body.get("next") or "/",
+            handler.headers,
+            s,
+        )
+    except ApiError as err:
+        if throttle is not None and account and err.message == CURRENT_PASSWORD_INCORRECT:
+            throttle.fail(account, client)
+        raise
     if was_initial_admin:
         _retire_initial_admin_secret(ctx)
     return payload, [("Set-Cookie", c) for c in cookies]

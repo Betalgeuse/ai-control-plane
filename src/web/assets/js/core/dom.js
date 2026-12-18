@@ -8,8 +8,11 @@ const URL_ATTRS = new Set(['href', 'src', 'action', 'formaction', 'xlink:href', 
 
 /** Allow relative paths, fragments, http(s), blob: and mailto: only. */
 function safeUrlAttr(value) {
-  const str = String(value).trim();
-  if (str.startsWith('//')) return null;
+  // Browsers drop tabs and line breaks anywhere in a URL and control characters and spaces at its ends before
+  // they parse it, so "java\tscript:" is javascript: to them; do the same before looking at the scheme.
+  // "/\\host" is read as "//host".
+  const str = String(value).replace(/[\t\n\r]+/g, '').replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/g, '');
+  if (str.startsWith('//') || str.startsWith('/\\') || str.startsWith('\\')) return null;
   if (/^(?:https?:|blob:|mailto:)/i.test(str)) return str;
   if (/^[a-z][a-z0-9+.-]*:/i.test(str)) return null;
   return str;

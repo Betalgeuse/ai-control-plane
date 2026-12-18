@@ -647,7 +647,10 @@ async function signOut() {
     redirectingToSignIn = true; // a 401 here means the session already ended; no second redirect
     const res = await api.post('/api/v1/auth/logout', {});
     const target = res && res.data && res.data.redirect;
-    const safe = typeof target === 'string' && target.startsWith('/') && !target.startsWith('//') && !target.includes('\\');
+    // Same rules as the sign-in page (login.js isSameOriginPath): a path of this origin without control characters.
+    const safe = typeof target === 'string' && target.startsWith('/') && !target.startsWith('//')
+      && !target.includes('\\') && !/[\u0000-\u001f\u007f]/.test(target)
+      && new URL(target, window.location.origin).origin === window.location.origin;
     window.location.replace(safe ? target : '/login?signed_out=1');
   } catch (err) {
     window.location.replace(err && err.status === 401 ? '/login?signed_out=1' : '/login?error=signout_partial');
