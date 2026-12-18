@@ -447,13 +447,16 @@ bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/i
 | 재실행 명령 | 원래 인자를 그대로 둔 명령(비밀값은 `****`) |
 | 진행 범위 | 아무것도 만들지 않았는지, 어느 단계까지 만들었는지(이어서 재실행 / `scripts/teardown.sh`) |
 
-설치일 전에 승인부터 받으려면 아무것도 만들지 않는 사전 점검만 실행합니다(종료 코드 0 준비 완료, 1 경고, 2 차단).
+설치일 전에 승인부터 받으려면 아무것도 만들지 않는 사전 점검만 실행합니다(종료 코드 0 준비 완료, 1 경고 또는 확인하지 못한 항목 있음, 2 차단). 조회 권한이 없어 판정하지 못한 항목은 통과로 처리하지 않고 **확인하지 못한 항목**으로 확인 명령과 함께 보고합니다.
+
+> **제약 환경(조직 정책, VPC Service Controls, 최소 권한 설치자, 사내망·오프라인)에 설치한다면 먼저 [설치 전 환경 요구사항 및 제약 환경 가이드](docs/install-requirements.md)를 보세요.** 실행 환경 지원 매트릭스, 필요한 최소 권한 표, 조직 정책별 대응, 릴리스 압축 파일 + 체크섬 설치 절차, 보안팀 사전 승인용 요약, 지원하지 않는 환경이 정리되어 있습니다.
 
 ```bash
 bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/install.sh) \
   --preflight-only --project PROJECT_ID --caps-api-url https://CAPS_API_URL --caps-api-project CAPS_PROJECT_ID
 ```
 
+- 리포트의 재실행 명령은 `main` 이 아니라 설치에 쓴 릴리스로 고정해서 적습니다(`ACP_REF=vX.Y.Z bash <(curl ... /raw/vX.Y.Z/scripts/install.sh) ...`). 직접 실행할 때도 `ACP_REF=<릴리스 태그>` 로 릴리스를 고정할 수 있습니다.
 - `--report-format json`(지원팀 전달용), `--lang en`(영어 리포트)을 함께 쓸 수 있습니다. `INSTALL_GUIDE_REPORT_DIR` 로 저장 위치를, `INSTALL_GUIDE=0` 으로 리포트를 끌 수 있습니다.
 - 리포트에는 API 키·비밀번호를 남기지 않습니다. 프로젝트 ID와 설치 계정은 조치에 필요하므로 그대로 적힙니다.
 
@@ -1395,7 +1398,7 @@ gcloud run services update-traffic ai-control-plane-signin --project $P --region
 
 ### 14.4 고객 프로젝트 사전 점검 (조직 정책·VPC Service Controls)
 
-`deploy.sh`와 `install.sh`는 리소스를 만들기 전에(0/8 단계) 프로젝트의 유효 조직 정책을 읽어 자동으로 맞추거나, 그대로는 배포할 수 없으면 아무 대시보드 리소스도 만들지 않고 바로 멈춘 뒤 조치를 안내합니다.
+`deploy.sh`와 `install.sh`는 리소스를 만들기 전에(0/8 단계) 프로젝트의 유효 조직 정책을 읽어 자동으로 맞추거나, 그대로는 배포할 수 없으면 아무 대시보드 리소스도 만들지 않고 바로 멈춘 뒤 조치를 안내합니다. 아래 표 밖의 제약(서비스 계정 생성 금지, `gcp.restrictServiceUsage`, dry-run 경계, 연결 프로젝트, 실행 환경, 오프라인 설치 등)과 지원하지 않는 환경은 [설치 전 환경 요구사항 및 제약 환경 가이드](docs/install-requirements.md)에 있습니다.
 
 - 변경 없이 점검만 하려면: `scripts/deploy.sh --project PROJECT_ID --dry-run`
 - 빈 프로젝트에서 정책을 읽지 못하면 안내대로 `gcloud services enable cloudresourcemanager.googleapis.com orgpolicy.googleapis.com --project PROJECT_ID`를 실행한 뒤 다시 점검합니다. 정책 조회 권한이 없으면 `roles/orgpolicy.policyViewer`를 요청합니다.

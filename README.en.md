@@ -444,7 +444,9 @@ bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/i
 
 Every run of the installer (success, preflight blockers or an error in the middle) leaves **`install-report-YYYYMMDD-HHMM.md`** in the directory it was started from and prints a short summary. What the scripts can fix or work around themselves (granting deployment roles, domain restricted sharing, Binary Authorization, build path fallbacks, IAM propagation retries) is handled automatically; only what is left goes into the report: status, what was handled automatically, every blocker with cause, impact, owner (installer, project owner, organization policy admin, VPC-SC admin, network admin, billing admin), the exact gcloud fix with real values and how to verify it, request mail drafts grouped by owner, the re-run command with the original arguments (secrets masked) and how far the run got (nothing created, or up to which step; `scripts/teardown.sh`).
 
-To get approvals before install day, run the read-only preflight (exit 0 ready, 1 warnings, 2 blocked):
+To get approvals before install day, run the read-only preflight (exit 0 ready, 1 warnings or checks that could not be verified, 2 blocked). A check that cannot be decided (no read access) is never reported as passed; it is listed as "could not be verified" with the command that verifies it. Follow-up commands in the report pin the release that was installed (`ACP_REF=vX.Y.Z ... /raw/vX.Y.Z/scripts/install.sh`), not `main`.
+
+> **Constrained environments** (organization policies, VPC Service Controls, least-privilege installers, restricted networks, offline installs): see the [pre-install requirements and constrained environment guide](docs/install-requirements.md) (Korean) for the support matrix, the minimum roles, the handling per organization policy, the release archive + checksum procedure and what is not supported.
 
 ```bash
 bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/install.sh) \
