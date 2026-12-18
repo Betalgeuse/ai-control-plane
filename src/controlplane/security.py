@@ -173,13 +173,18 @@ class IapVerifier:
 
     def verify(self, token, audience):
         """Returns the verified, lower-cased email claim or raises ValueError."""
+        # Without an expected audience an assertion IAP signed for any other application would pass (same issuer, same
+        # keys), so an unset audience refuses every assertion instead of skipping the check.
+        audience = str(audience or "").strip()
+        if not audience:
+            raise ValueError("IAP audience is not configured")
         if not token or len(token) > 8192 or token.count(".") != 2:
             raise ValueError("malformed assertion")
         # Hardcode the expected algorithm; never derive it from the unverified token.
         if _unverified_header(token).get("alg") != "ES256":
             raise ValueError("unexpected algorithm")
         from google.oauth2 import id_token  # lazy import
-        claims = id_token.verify_token(token, self._get_request(), audience=audience or None,
+        claims = id_token.verify_token(token, self._get_request(), audience=audience,
                                        certs_url=IAP_CERTS_URL, clock_skew_in_seconds=10)
         if claims.get("iss") != IAP_ISSUER:
             raise ValueError("unexpected issuer")
@@ -285,6 +290,17 @@ def client_key(headers, peer):
         return peer or "unknown"
 
 
+def anonymous_key(headers, peer, environ=None):
+    """Rate-limit key of a caller without a session (sign-in page, password sign-in, OAuth start and callback). On
+    Cloud Run every connection comes from Google's front end, so the TCP peer is the same for all visitors: keyed by
+    it, one visitor could use up the sign-in budget of everybody. There the key is the address the front end appended
+    to X-Forwarded-For (client_key). Elsewhere the header comes from the client itself and is ignored."""
+    environ = os.environ if environ is None else environ
+    if environ.get("K_SERVICE"):
+        return client_key(headers, peer)
+    return peer or "unknown"
+
+
 def guest_identity(headers, peer):
     return Identity("", "viewer", GUEST_MODE, "guest:%s" % client_key(headers, peer))
 
@@ -308,6 +324,10 @@ def authenticate(headers, peer, settings, verifier, environ=None, sessions=None,
                         picture=str(user.get("picture") or ""))
     if mode == "iap":
         token = headers.get(IAP_HEADER) or ""
+        if not str(sec.get("iap_audience") or "").strip():
+            # Fail closed whatever verifier is in use: no audience, no IAP sign-in (see IapVerifier.verify).
+            LOG.error("IAP sign-in refused: security.iap_audience (IAP_AUDIENCE) is not set")
+            raise ApiError("unauthenticated", "Authentication is required.")
         try:
             email = verifier.verify(token, sec.get("iap_audience") or "")
         except Exception as err:  # pylint: disable=broad-except
@@ -387,6 +407,90 @@ class RateLimiter:
             self.check(identity_key, "general_account")
             return
         self.check(identity_key, bucket)
+
+
+# ---------------------------------------------------------------------------
+# Failed sign-in throttling (per account, in memory)
+# ---------------------------------------------------------------------------
+
+class LoginThrottle:
+    """Counts failed password checks per account. The per-client "login" bucket alone lets one address try 120
+    passwords a minute and does nothing against guesses spread over many addresses, so failures are also counted
+    per account: at most `per_client` failures of one account from one client in `client_window` seconds, and at
+    most `per_account` failures of one account from all clients in `account_window` seconds (OWASP ASVS 2.2.1: no
+    more than 100 failed attempts per hour on a single account). While a limit is reached every further attempt on
+    that account is refused with 429 before the password is checked; the counters are sliding windows, so access
+    returns on its own. A successful sign-in clears the (account, client) counter only: a correct password from
+    one place does not reopen the account for guesses from elsewhere. Counters are per instance (in memory)."""
+
+    MAX_KEYS = 20000
+
+    def __init__(self, per_client=10, client_window=900, per_account=100, account_window=3600, clock=time.monotonic):
+        self.per_client = int(per_client)
+        self.client_window = float(client_window)
+        self.per_account = int(per_account)
+        self.account_window = float(account_window)
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._failures = {}
+
+    @staticmethod
+    def _account_key(account):
+        text = str(account or "").strip().lower()[:254]
+        return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:32]
+
+    def _keys(self, account, client):
+        acct = self._account_key(account)
+        return (("a", acct), self.per_account, self.account_window), \
+               (("c", acct, str(client or "")[:120]), self.per_client, self.client_window)
+
+    def _recent(self, key, window, now):
+        stamps = self._failures.get(key)
+        if not stamps:
+            return []
+        kept = [t for t in stamps if now - t < window]
+        if kept:
+            self._failures[key] = kept
+        else:
+            self._failures.pop(key, None)
+        return kept
+
+    def retry_after(self, account, client):
+        """Seconds until another attempt on `account` from `client` is accepted (0 = accepted now)."""
+        now = self._clock()
+        wait = 0.0
+        with self._lock:
+            for key, limit, window in self._keys(account, client):
+                stamps = self._recent(key, window, now)
+                if len(stamps) >= limit:
+                    wait = max(wait, window - (now - stamps[len(stamps) - limit]))
+        return int(math.ceil(wait)) if wait > 0 else 0
+
+    def check(self, account, client):
+        retry = self.retry_after(account, client)
+        if retry:
+            raise ApiError("rate_limited", "Too many failed sign-in attempts. Please retry later.",
+                           headers=[("Retry-After", str(retry))])
+
+    def fail(self, account, client):
+        now = self._clock()
+        with self._lock:
+            if len(self._failures) >= self.MAX_KEYS:
+                horizon = max(self.client_window, self.account_window)
+                for key in [k for k, v in self._failures.items() if not v or now - v[-1] >= horizon]:
+                    del self._failures[key]
+                if len(self._failures) >= self.MAX_KEYS:
+                    # Still full of live counters (a flood of distinct account names): drop the oldest quarter.
+                    for key in sorted(self._failures, key=lambda k: self._failures[k][-1])[:self.MAX_KEYS // 4]:
+                        del self._failures[key]
+            for key, limit, window in self._keys(account, client):
+                stamps = self._recent(key, window, now)
+                stamps.append(now)
+                self._failures[key] = stamps[-limit:]
+
+    def success(self, account, client):
+        with self._lock:
+            self._failures.pop(self._keys(account, client)[1][0], None)
 
 
 # ---------------------------------------------------------------------------
@@ -530,6 +634,15 @@ def _term_pattern(terms):
             _TERM_CACHE.clear()
         _TERM_CACHE[key] = compiled
     return compiled
+
+
+def mask_billing_ids(text):
+    """`text` with billing account IDs (XXXXXX-XXXXXX-XXXXXX, or with underscores as in the name of a billing export
+    table) replaced by X. The billing account ID is an administrator detail; the standard export table name
+    (gcp_billing_export_resource_v1_<account id>) carries it too."""
+    if not isinstance(text, str) or len(text) < 20:
+        return text
+    return _BILLING_ID_RE.sub(lambda m: "XXXXXX{0}XXXXXX{0}XXXXXX".format(m.group(1)), text)
 
 
 def guest_scrub_text(text, terms=()):

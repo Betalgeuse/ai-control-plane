@@ -32,8 +32,8 @@ SECRET_API = "https://secretmanager.googleapis.com/v1/"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 CALLBACK_PATH = "/auth/google/callback"
-_SECRET_RE = re.compile(r"^projects/[A-Za-z0-9._:-]{1,64}/secrets/[A-Za-z0-9_-]{1,255}$")
-_CLIENT_SECRET_RE = re.compile(r"^[A-Za-z0-9_\-]{10,200}$")
+_SECRET_RE = re.compile(r"^projects/[A-Za-z0-9._:-]{1,64}/secrets/[A-Za-z0-9_-]{1,255}\Z")
+_CLIENT_SECRET_RE = re.compile(r"^[A-Za-z0-9_\-]{10,200}\Z")
 
 
 def secret_resource(app):

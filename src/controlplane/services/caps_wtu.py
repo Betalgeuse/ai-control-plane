@@ -14,6 +14,7 @@ from __future__ import annotations
 import datetime as dt
 import re
 
+from .. import config
 from ..caps_client import CapsApiError, api_error_for
 from ..httpkit import ApiError
 from . import caps_governance
@@ -21,8 +22,8 @@ from . import caps_governance
 POOLS_PATH = "/v1/wtu/pools"
 QUOTA_STATUS_PATH = "/v1/users/{email}/quota-status"
 ENDPOINTS = (("GET", POOLS_PATH), ("GET", QUOTA_STATUS_PATH))
-_AS_OF_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?(\.\d+)?(Z|[+-]\d{2}:\d{2})$")
-_EMAIL_RE = re.compile(r"^[^@\s]{1,128}@[A-Za-z0-9.-]{1,253}$")
+_AS_OF_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?(\.\d+)?(Z|[+-]\d{2}:\d{2})\Z")
+_EMAIL_RE = re.compile(r"^[^@\s]{1,128}@[A-Za-z0-9.-]{1,253}\Z")
 
 
 def _params(ctx) -> dict:
@@ -128,6 +129,8 @@ def cycle_preview(ctx, settings):
     edition = str(params.get("wtuEdition") or ag.get("wtu_edition") or "auto").lower()
     anchor = str(params.get("wtuAnchorProject") if params.get("wtuAnchorProject") is not None
                  else ag.get("wtu_anchor_project") or "").strip().lower()
+    if anchor and not config.valid_project(anchor):
+        raise ApiError("bad_request", "Parameter 'wtuAnchorProject' must be a project ID.")
     now = dt.datetime.now(dt.timezone.utc)
     pool, project = None, anchor or None
     client = caps_governance._require_client(ctx)  # pylint: disable=protected-access

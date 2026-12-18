@@ -32,14 +32,14 @@ FIELDS = ("operation", "status", "user", "model", "tokens")
 LABELED = ("operation", "status", "tokens")
 # UI labels of mapped fields whose meaning is not known more precisely.
 GENERIC_LABELS = {"operation": "Operation", "status": "Status", "tokens": "Tokens"}
-LOG_NAME_RE = re.compile(r"^projects/[a-z0-9][a-z0-9.:\-]{0,98}/logs/[A-Za-z0-9_.%\-]{1,512}$")
-FILTER_RE = re.compile(r'^\s*logName\s*=\s*"(projects/[^/"]+/logs/[^"]+)"\s*$')
+LOG_NAME_RE = re.compile(r"^projects/[a-z0-9][a-z0-9.:\-]{0,98}/logs/[A-Za-z0-9_.%\-]{1,512}\Z")
+FILTER_RE = re.compile(r'^\s*logName\s*=\s*"(projects/[^/"]+/logs/[^"]+)"\s*\Z')
 INDEX_RE = re.compile(r"\[\d{1,3}\]")
-EMAIL_VALUE_RE = re.compile(r"^[A-Za-z0-9._%+\-']+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$")
+EMAIL_VALUE_RE = re.compile(r"^[A-Za-z0-9._%+\-']+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\Z")
 ID_VALUE_RE = re.compile(r"^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{16,}|[0-9]{6,}|"
                          r"[A-Za-z0-9_\-]{24,})$", re.I)
 TIMESTAMP_VALUE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}")
-SERVICE_RE = re.compile(r"^[a-z0-9][a-z0-9\-]*(?:\.[a-z0-9\-]+)+$")
+SERVICE_RE = re.compile(r"^[a-z0-9][a-z0-9\-]*(?:\.[a-z0-9\-]+)+\Z")
 LOG_ROOTS = ("labels", "httpRequest", "jsonPayload", "protoPayload", "operation", "sourceLocation")
 MAX_DISTINCT = 60
 MAX_FIELDS = 160
@@ -478,7 +478,7 @@ def split_log(short):
 
 def split_table(logical):
     """(service, rest) of an exported log table: "run_googleapis_com_requests" -> ("run.googleapis.com", "requests")."""
-    m = re.match(r"^([a-z0-9]+)_googleapis_com_(.+)$", logical or "")
+    m = re.match(r"^([a-z0-9]+)_googleapis_com_(.+)\Z", logical or "")
     if m:
         return "%s.googleapis.com" % m.group(1), m.group(2)
     return None, logical

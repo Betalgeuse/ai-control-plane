@@ -300,6 +300,21 @@ class CapsOnboardingAndExcludeTest(unittest.TestCase):
         self.assertIn("roles/aiplatform.admin", proj_cmd)
         self.assertIn("setPublisherModelConfig", proj_cmd)
 
+    def test_iam_and_logging_actions_refuse_projects_outside_the_workspace(self):
+        # Security review D-11: a well-formed project ID is not enough for an action the dashboard performs with its
+        # own service account. Nothing is read or written for a project that is not part of the workspace.
+        for fn, body in ((caps_governance.caps_onboarding_apply, {"scope": "projects", "projects": ["acme-spoke", "other-org-prod"]}),
+                         (caps_governance.enable_vertex_logging, {"projects": ["other-org-prod"]}),
+                         (caps_governance.enable_vertex_logging, {"projectId": "other-org-prod"})):
+            gcp = GcpFake()
+            _, ctx = self._app_and_ctx(gcp=gcp, body=body)
+            with mock.patch.object(self.client, "write_ex", side_effect=AssertionError("no Caps API write")), \
+                    mock.patch.object(caps_governance, "_merge_iam_roles", side_effect=AssertionError("no IAM write")):
+                with self.assertRaises(ApiError) as cm:
+                    fn(ctx)
+            self.assertEqual(cm.exception.status, 400, body)
+            self.assertIn("Not a project of this workspace: other-org-prod", cm.exception.message)
+
     def test_enable_vertex_logging_caps_api_and_fallback_paths(self):
         gcp = GcpFake()
         _, ctx = self._app_and_ctx(gcp=gcp, body={"projects": ["acme-hub", "acme-spoke"]})

@@ -148,6 +148,7 @@ const TEMPLATES = [
   [/^Ranges longer than (\d+) days are read from the Caps API by UTC day, so daily values follow UTC days\.$/, 'Ranges longer than {a} days are read from the Caps API by UTC day, so daily values follow UTC days.'],
   [/^The Caps API price table is in (\w*) without an exchange rate, so USD prices are not shown\.$/, 'The Caps API price table is in {a} without an exchange rate, so USD prices are not shown.'],
   [/^The Caps API prices are in (\w*) without an exchange rate, so credit caps \(in USD\) cannot be measured\.$/, 'The Caps API prices are in {a} without an exchange rate, so credit caps (in USD) cannot be measured.'],
+  [/^Project caps span multiple currencies \(([^)]+)\) without exchange rates for ([^;]+); totals are separated by currency\.$/, 'Project caps span multiple currencies ({a}) without exchange rates for {b}; totals are separated by currency.'],
   [/^The Caps API \((\S+)\) could not be read: (.+)$/, 'The Caps API ({a}) could not be read: {b}'],
   [/^The Caps API could not be read: (.+)$/, 'The Caps API could not be read: {a}'],
   [/^The deny policy (\S+) that this control plane wrote before the Caps API took over still exists at (\d+) attachment point\(s\); the people listed there stay denied until it is deleted \(scripts\/acp_freeze_enforcement\.sh --delete\)\.$/, 'The deny policy {a} that this control plane wrote before the Caps API took over still exists at {b} attachment point(s); the people listed there stay denied until it is deleted (scripts/acp_freeze_enforcement.sh --delete).'],

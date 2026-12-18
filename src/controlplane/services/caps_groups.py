@@ -62,7 +62,7 @@ ENDPOINTS = (
 )
 
 DOC = "antigravity_groups"
-GROUP_ID_RE = re.compile(r"^[a-z][a-z0-9-]{1,62}$")
+GROUP_ID_RE = re.compile(r"^[a-z][a-z0-9-]{1,62}\Z")
 VALID_SERVICES = frozenset(("antigravity", "gemini_platform", "gemini_enterprise"))
 VALID_RULE_TYPES = frozenset(("limit", "allow", "block"))
 VALID_POOLS = frozenset(("per_member", "shared"))
@@ -1152,8 +1152,8 @@ def _read_project_iam(ctx, project):
 
 
 _CI_V1 = "https://cloudidentity.googleapis.com/v1"
-_CUSTOMER_ID_RE = re.compile(r"^C[A-Za-z0-9]{4,32}$")
-_ORG_PARENT_RE = re.compile(r"^organizations/([0-9]{1,30})$")
+_CUSTOMER_ID_RE = re.compile(r"^C[A-Za-z0-9]{4,32}\Z")
+_ORG_PARENT_RE = re.compile(r"^organizations/([0-9]{1,30})\Z")
 _SYSTEM_GROUP_LOCALS = frozenset({"abuse", "postmaster"})
 
 

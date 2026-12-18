@@ -55,8 +55,21 @@ LOG = logging.getLogger("controlplane.auth")
 
 PBKDF2_ITERATIONS = 200_000
 DEFAULT_INITIAL_ADMIN_PASSWORD = "admin"
+# Initial passwords the installer generates (scripts/deploy.sh) start with this prefix. It tells the application that
+# the value is a one-time installer password: the first sign-in must replace it, like the old bootstrap password.
+GENERATED_INITIAL_PASSWORD_PREFIX = "acp-init-"
+# Written by the application over the initial password secret once the built-in admin has set a real password.
+RETIRED_INITIAL_PASSWORD = "__RETIRED__"
+# Local development only: accept the bootstrap password 'admin' when ADMIN_INITIAL_PASSWORD is unset. Ignored on
+# Cloud Run (K_SERVICE), where a deployment without an initial password has no usable built-in admin password.
+ALLOW_DEFAULT_ADMIN_PASSWORD_ENV = "ALLOW_DEFAULT_ADMIN_PASSWORD"
 MIN_CHANGED_PASSWORD_LENGTH = 8
 PASSWORD_CHANGE_REQUIRED_MESSAGE = "You must change the initial administrator password before continuing."
+CURRENT_PASSWORD_INCORRECT = "Current password is incorrect."
+# Stored hashes may name their own iteration count (pbkdf2_sha256$<iterations>$<salt>$<hash>); bounds keep a
+# damaged or hostile store entry from turning one sign-in into minutes of CPU.
+MIN_PBKDF2_ITERATIONS = 100_000
+MAX_PBKDF2_ITERATIONS = 5_000_000
 
 
 def check_password_policy(password, account_id=""):
@@ -86,19 +99,35 @@ def hash_password(password):
 
 
 def verify_password(password, stored_hash):
-    """Constant-time verification of a PBKDF2-HMAC-SHA256 password hash."""
+    """Constant-time verification of a PBKDF2-HMAC-SHA256 password hash. Two stored formats are read:
+    pbkdf2_sha256$<salt>$<hash> (PBKDF2_ITERATIONS, the format hash_password writes) and
+    pbkdf2_sha256$<iterations>$<salt>$<hash> (the iteration count travels with the hash, so a later release can
+    raise the cost and this release still verifies its hashes after a rollback)."""
     if not isinstance(password, str) or not isinstance(stored_hash, str):
         return False
     parts = stored_hash.split("$")
-    if len(parts) != 3 or parts[0] != "pbkdf2_sha256":
+    if len(parts) not in (3, 4) or parts[0] != "pbkdf2_sha256":
         return False
+    iterations = PBKDF2_ITERATIONS
+    if len(parts) == 4:
+        if not parts[1].isascii() or not parts[1].isdigit() or len(parts[1]) > 8:
+            return False
+        iterations = int(parts[1])
+        if not MIN_PBKDF2_ITERATIONS <= iterations <= MAX_PBKDF2_ITERATIONS:
+            return False
     try:
-        salt_bytes = bytes.fromhex(parts[1])
-        expected = parts[2]
+        salt_bytes = bytes.fromhex(parts[-2])
+        expected = parts[-1]
+        expected.encode("ascii")
     except ValueError:
         return False
-    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt_bytes, PBKDF2_ITERATIONS).hex()
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt_bytes, iterations).hex()
     return hmac.compare_digest(dk.encode("ascii"), expected.encode("ascii"))
+
+
+# A well-formed hash of no password: checked when the account does not exist or has no password, so the answer
+# takes as long as for an existing account and the response time does not tell which account IDs exist.
+_DUMMY_PASSWORD_HASH = "pbkdf2_sha256$%s$%s" % ("00" * 16, "0" * 64)
 
 
 GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
@@ -115,9 +144,9 @@ NOTICE_COOKIE = "cp_notice"
 TRANSACTION_TTL = 600
 NOTICE_TTL = 300
 MIN_SECRET_LENGTH = 32
-_TOKEN_RE = re.compile(r"^[A-Za-z0-9_\-]{8,3000}\.[A-Za-z0-9_\-]{43}$")
-_HOST_RE = re.compile(r"^[A-Za-z0-9.\-]{1,253}(:[0-9]{1,5})?$")
-_STATE_RE = re.compile(r"^[A-Za-z0-9_\-]{20,128}$")
+_TOKEN_RE = re.compile(r"^[A-Za-z0-9_\-]{8,3000}\.[A-Za-z0-9_\-]{43}\Z")
+_HOST_RE = re.compile(r"^[A-Za-z0-9.\-]{1,253}(:[0-9]{1,5})?\Z")
+_STATE_RE = re.compile(r"^[A-Za-z0-9_\-]{20,128}\Z")
 
 
 def _b64e(raw):
@@ -234,6 +263,12 @@ class GoogleSignIn:
         self.notices = Signer(secret, "notice")
         self.bridge = Signer(secret, "sign-in-bridge")
         self._verify_request = None
+        self._no_initial_warned = False
+        if environ.get("K_SERVICE") and str(environ.get("ADMIN_INITIAL_PASSWORD") or "").strip().lower() == \
+                DEFAULT_INITIAL_ADMIN_PASSWORD:
+            LOG.warning("built-in admin: the initial password secret still holds the well-known value 'admin'. "
+                        "Until the first sign-in replaces it, anyone who can reach this service can take the "
+                        "account. Sign in and change it now, or add a random version to the secret and redeploy.")
 
     # -- which identity provider signs users in ---------------------------------------
     def connected_oauth(self):
@@ -337,17 +372,48 @@ class GoogleSignIn:
         return (self.settings.auth_state() or {}).get("accounts") or {}
 
     def initial_admin_password(self):
-        """Initial password of the built-in 'admin' account.
+        """Initial password of the built-in 'admin' account, or '' when there is none.
 
-        Uses ADMIN_INITIAL_PASSWORD when configured (injected from Secret Manager on Cloud Run); falls back
-        to the bootstrap password 'admin' when unset so first sign-in always works on a fresh deployment.
-        Any weak/default initial password triggers mandatory replacement before dashboard access; once a
-        custom passwordHash is stored in the settings store, this initial value is never accepted again.
+        ADMIN_INITIAL_PASSWORD (injected from Secret Manager on Cloud Run) is the only source in production. When it
+        is unset, or holds the retired sentinel, the built-in admin has no initial password and password sign-in to
+        it is refused until an administrator stores one. The bootstrap password 'admin' is accepted only outside
+        Cloud Run and only with the explicit opt-in ALLOW_DEFAULT_ADMIN_PASSWORD=true (local development).
+        Once a custom passwordHash is stored in the settings store, this initial value is never accepted again.
         """
         configured = str(self.environ.get("ADMIN_INITIAL_PASSWORD") or "").strip()
-        if configured == "__RETIRED__":
+        if configured == RETIRED_INITIAL_PASSWORD:
             return ""
-        return configured if configured else DEFAULT_INITIAL_ADMIN_PASSWORD
+        if configured:
+            return configured
+        if self.default_admin_password_opt_in():
+            return DEFAULT_INITIAL_ADMIN_PASSWORD
+        return ""
+
+    def default_admin_password_opt_in(self):
+        """True when the bootstrap password 'admin' may stand in for a missing ADMIN_INITIAL_PASSWORD: never on
+        Cloud Run, elsewhere only with ALLOW_DEFAULT_ADMIN_PASSWORD set to a true value."""
+        if self.environ.get("K_SERVICE"):
+            return False
+        return str(self.environ.get(ALLOW_DEFAULT_ADMIN_PASSWORD_ENV) or "").strip().lower() in ("1", "true", "yes", "on")
+
+    def _warn_no_initial_admin_password(self):
+        """One clear log line (per process) when the built-in admin has neither a stored password nor an initial
+        one, so an operator who cannot sign in finds the reason and the fix in the service log."""
+        if getattr(self, "_no_initial_warned", False):
+            return
+        self._no_initial_warned = True
+        if str(self.environ.get("ADMIN_INITIAL_PASSWORD") or "").strip() == RETIRED_INITIAL_PASSWORD:
+            LOG.warning("built-in admin: the initial password is retired and no password is stored; password sign-in "
+                        "to 'admin' is refused. Add a new version to the initial password secret and redeploy, or "
+                        "sign in with another administrator account and reset it in Settings > Access control.")
+        elif self.environ.get("K_SERVICE"):
+            LOG.warning("built-in admin: ADMIN_INITIAL_PASSWORD is not set; password sign-in to 'admin' is refused "
+                        "(there is no default password on Cloud Run). Map a Secret Manager secret to "
+                        "ADMIN_INITIAL_PASSWORD (scripts/deploy.sh creates one with a random value).")
+        else:
+            LOG.warning("built-in admin: ADMIN_INITIAL_PASSWORD is not set; password sign-in to 'admin' is refused. "
+                        "Set ADMIN_INITIAL_PASSWORD, or for local development only %s=true (password 'admin').",
+                        ALLOW_DEFAULT_ADMIN_PASSWORD_ENV)
 
     def default_admin_password_active(self):
         """True while the built-in 'admin' account still uses the deployment's initial password."""
@@ -355,15 +421,17 @@ class GoogleSignIn:
         return not bool(admin_meta.get("passwordHash")) and bool(self.initial_admin_password())
 
     def must_change_password(self, email):
-        """True while the built-in 'admin' account still uses a weak/default initial password and must
-        change it before accessing the dashboard. Existing deployments with a strong random Secret Manager
-        initial password (>= 8 characters and not 'admin') are unaffected."""
+        """True while the built-in 'admin' account still uses an initial password that must be replaced before the
+        dashboard opens: the bootstrap password 'admin', one shorter than the password policy, or one the installer
+        generated (GENERATED_INITIAL_PASSWORD_PREFIX). A strong initial password an operator provisioned in Secret
+        Manager themselves is not forced to change."""
         if str(email or "").strip().lower() != "admin":
             return False
         if not self.default_admin_password_active():
             return False
         initial = self.initial_admin_password()
-        return initial.lower() == DEFAULT_INITIAL_ADMIN_PASSWORD or len(initial) < MIN_CHANGED_PASSWORD_LENGTH
+        return (initial.lower() == DEFAULT_INITIAL_ADMIN_PASSWORD or len(initial) < MIN_CHANGED_PASSWORD_LENGTH
+                or initial.startswith(GENERATED_INITIAL_PASSWORD_PREFIX))
 
     def _sync_auth_store(self):
         sync = getattr(self.settings, "sync_if_stale", None)
@@ -377,9 +445,6 @@ class GoogleSignIn:
         password = str(password or "")
         if not username or not password or len(username) > 254 or len(password) > 256:
             raise ApiError("unauthenticated", "Invalid account ID or password.")
-        if username != "admin" and self.settings is not None and self.settings.is_blocked(username):
-            LOG.info("password sign-in rejected uid=%s reason=blocked", uid_for(username))
-            raise ApiError("forbidden", "Access to this workspace has been blocked by an administrator.")
         accounts = self._accounts()
         meta = accounts.get(username)
         sec = settings.get("security") or {}
@@ -393,12 +458,22 @@ class GoogleSignIn:
             name = meta.get("name") or username
         elif username == "admin":
             initial = self.initial_admin_password()
-            verified = bool(initial) and hmac.compare_digest(password.encode("utf-8"), initial.encode("utf-8"))
+            if initial:
+                verified = hmac.compare_digest(password.encode("utf-8"), initial.encode("utf-8"))
+            else:
+                self._warn_no_initial_admin_password()
+                verify_password(password, _DUMMY_PASSWORD_HASH)   # same work as for any other refused sign-in
             role = "admin"
             name = "Administrator"
+        else:
+            verify_password(password, _DUMMY_PASSWORD_HASH)   # same work as for an existing account
         if not verified:
             LOG.info("password sign-in rejected uid=%s", uid_for(username))
             raise ApiError("unauthenticated", "Invalid account ID or password.")
+        # Told only to a caller who proved the password: before that, "blocked" would confirm that the account exists.
+        if username != "admin" and self.settings is not None and self.settings.is_blocked(username):
+            LOG.info("password sign-in rejected uid=%s reason=blocked", uid_for(username))
+            raise ApiError("forbidden", "Access to this workspace has been blocked by an administrator.")
         https = request_is_https(headers)
         hours = self.session_hours(settings)
         claims = {"email": username, "name": name, "picture": "", "sub": "local:" + username,
@@ -424,7 +499,7 @@ class GoogleSignIn:
         if not username or username == "anonymous":
             raise ApiError("unauthenticated", "Sign in to continue.")
         if not isinstance(current_password, str) or not current_password or len(current_password) > 256:
-            raise ApiError("bad_request", "Current password is incorrect.")
+            raise ApiError("bad_request", CURRENT_PASSWORD_INCORRECT)
         accounts = self._accounts()
         meta = accounts.get(username)
         if meta and meta.get("passwordHash"):
@@ -437,7 +512,7 @@ class GoogleSignIn:
             raise ApiError("bad_request", "This account does not use a password.")
         if not verified:
             LOG.info("password change rejected uid=%s reason=wrong_current", uid_for(username))
-            raise ApiError("bad_request", "Current password is incorrect.")
+            raise ApiError("bad_request", CURRENT_PASSWORD_INCORRECT)
         if not isinstance(new_password, str) or len(new_password) < MIN_CHANGED_PASSWORD_LENGTH or \
                 len(new_password) > 256:
             raise ApiError("bad_request", "New password must be between 8 and 256 characters.")

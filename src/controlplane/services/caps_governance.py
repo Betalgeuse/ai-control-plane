@@ -95,8 +95,8 @@ MAX_AUDIT_CALLS = 120
 MAX_BYMODEL_DAYS = 92
 TELEMETRY_LOOKBACK_DAYS = 30
 DEFAULT_INFERENCE_LOG = "businessaicode.googleapis.com/inference_response"
-MONTH_RE = re.compile(r"^(\d{4})-(0[1-9]|1[0-2])$")
-DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+MONTH_RE = re.compile(r"^(\d{4})-(0[1-9]|1[0-2])\Z")
+DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\Z")
 SURFACE = "antigravity"     # the control plane meters and caps Antigravity only (plan section 3)
 SOURCE = "caps_api"
 
@@ -764,13 +764,39 @@ def is_service_account(email):
     return isinstance(email, str) and email.endswith(".gserviceaccount.com") and "@" in email
 
 
+def _all_blocked_services(row):
+    """Union of global blocked_services, project-scoped blocked_projects values, and effective_blocked_services."""
+    seen = []
+    for s in (row.get("blocked_services") or ()):
+        if isinstance(s, str) and s not in seen:
+            seen.append(s)
+    bp = row.get("blocked_projects")
+    if isinstance(bp, dict):
+        for proj in sorted(bp):
+            for s in (bp.get(proj) or ()):
+                if isinstance(s, str) and s not in seen:
+                    seen.append(s)
+    for s in (row.get("effective_blocked_services") or ()):
+        if isinstance(s, str) and s not in seen:
+            seen.append(s)
+    return seen
+
+
 def caps_row_view(row):
     """The Caps state of one /v1/caps/users row for the Users pages: {"state", "capsStatus", "restoreAt",
-    "blockedServices", "enforcementStatus"}; state follows caps_state (no row: allowed, nothing caps the person)."""
+    "blockedServices", "blockedProjects", "enforcementStatus"}; state follows caps_state (no row: allowed, nothing
+    caps the person)."""
     row = row if isinstance(row, dict) else {}
+    bp = row.get("blocked_projects")
+    blocked_projects = {
+        str(p): [s for s in svcs if isinstance(s, str)]
+        for p, svcs in bp.items()
+        if isinstance(p, str) and isinstance(svcs, list) and any(isinstance(s, str) for s in svcs)
+    } if isinstance(bp, dict) else {}
     return {"state": caps_state(row) if row else EA, "capsStatus": row.get("status") or ("active" if not row else None),
             "restoreAt": row.get("restore_at"),
-            "blockedServices": [s for s in row.get("blocked_services") or [] if isinstance(s, str)],
+            "blockedServices": _all_blocked_services(row),
+            "blockedProjects": blocked_projects,
             "enforcementStatus": row.get("enforcement_status"), "restorePropagation": _restore_propagation(row)}
 
 
@@ -1147,10 +1173,10 @@ CAPS_ENFORCER_MANAGED_ROLES = (
     "roles/monitoring.viewer",
     "roles/bigquery.dataViewer",
 )
-_SA_EMAIL_RE = re.compile(r"^[a-z0-9._%+\-]{1,128}@[a-z0-9.\-]{1,128}\.iam\.gserviceaccount\.com$")
-_SAFE_REGION_RE = re.compile(r"^[a-z][a-z0-9-]{2,40}$")
-_SAFE_SVC_RE = re.compile(r"^[a-z][a-z0-9-]{1,62}$")
-_ORG_PARENT_RE = re.compile(r"^organizations/([0-9]{1,30})$")
+_SA_EMAIL_RE = re.compile(r"^[a-z0-9._%+\-]{1,128}@[a-z0-9.\-]{1,128}\.iam\.gserviceaccount\.com\Z")
+_SAFE_REGION_RE = re.compile(r"^[a-z][a-z0-9-]{2,40}\Z")
+_SAFE_SVC_RE = re.compile(r"^[a-z][a-z0-9-]{1,62}\Z")
+_ORG_PARENT_RE = re.compile(r"^organizations/([0-9]{1,30})\Z")
 
 
 def _caps_hub_metadata(ctx, health_info=None):
@@ -1392,6 +1418,17 @@ def caps_onboarding_plan(ctx):
     }
 
 
+def _require_workspace_projects(ctx, client, targets):
+    """Refuses project IDs that are not part of this workspace (its configured or discovered projects, including the
+    ones the Caps API does not cover yet). A well-formed ID alone is not enough for an action that changes a project
+    with the dashboard's own service account."""
+    cov = project_coverage(ctx, client=client)
+    in_scope = set(cov.get("workspaceProjects") or []) | set(cov.get("uncovered") or []) | set(ctx.all_projects)
+    outside = [pid for pid in targets if pid not in in_scope]
+    if outside:
+        raise ApiError("bad_request", "Not a project of this workspace: %s" % ", ".join(outside[:5]))
+
+
 def caps_onboarding_apply(ctx):
     """POST /api/v1/governance/antigravity/caps-onboarding/apply — grants Caps API & Enforcer managed IAM roles directly
     from the Control Plane SA on authorized projects (or org), then refreshes Caps API project discovery."""
@@ -1441,6 +1478,10 @@ def caps_onboarding_apply(ctx):
                 raise ApiError("bad_request", "Invalid project ID: %s" % pid)
             if pid not in targets:
                 targets.append(pid)
+        # Only projects of this workspace (the ones the onboarding plan offers): the service account's IAM rights
+        # are not a way to change the policy of any other project it happens to administer.
+        _require_workspace_projects(ctx, client, targets)
+
         def _apply_one(pid):
             try:
                 st, added = _merge_iam_roles(ctx, "projects/%s" % pid, role_members)
@@ -1540,6 +1581,7 @@ def enable_vertex_logging(ctx):
             raise ApiError("bad_request", "Invalid project ID: %s" % pid)
         if pid not in targets:
             targets.append(pid)
+    _require_workspace_projects(ctx, client, targets)
 
     health_info = caps_api_status(ctx, probe=True)
     hub = _caps_hub_metadata(ctx, health_info=health_info)
@@ -3059,12 +3101,34 @@ _CAPS_ACTIONS = {"suspend": "block", "block": "disallow", "restore": "restore"}
 
 
 def _uids(emails):
-    return [uid_for(str(e).lower()) for e in emails or [] if isinstance(e, str)]
+    """Converts person emails / workforce principals to control-plane UIDs, excluding service accounts (DEF-04)."""
+    out = []
+    for e in emails or []:
+        if not isinstance(e, str):
+            continue
+        key = identity.person_key(e)
+        if key is not None:
+            out.append(uid_for(key))
+    return out
 
 
 def map_enforce_result(data, trigger, audit_logged):
-    """A Caps EnforceResult in the shape of the local enforce endpoint (plan lists hold uids)."""
+    """A Caps EnforceResult in the shape of the local enforce endpoint (plan lists hold person uids)."""
     plan = data.get("plan") if isinstance(data.get("plan"), dict) else {}
+    changes = []
+    for c in data.get("changes") or []:
+        if not isinstance(c, dict):
+            continue
+        key = identity.person_key(c.get("email"))
+        if key is None:
+            continue
+        changes.append({
+            "email": key,
+            "uid": uid_for(key),
+            "action": _CAPS_ACTIONS.get(c.get("action"), c.get("action")),
+            "status": c.get("status"),
+            "message": c.get("message") or "",
+        })
     out = {"mode": data.get("mode") or "apply", "executed": bool(data.get("executed")),
            "result": data.get("result"), "trigger": trigger, "backend": data.get("backend"),
            "plan": {"aborted": bool(plan.get("aborted")), "abortReason": plan.get("abort_reason"),
@@ -3074,9 +3138,7 @@ def map_enforce_result(data, trigger, audit_logged):
                     "deferredBlocks": _uids(plan.get("deferred")), "capacityHeld": _uids(plan.get("capacity_held")),
                     "changeBudget": plan.get("change_budget")},
            "gates": [g for g in data.get("gates") or [] if isinstance(g, dict)],
-           "changes": [{"email": c.get("email"), "uid": uid_for(str(c.get("email") or "").lower()),
-                        "action": _CAPS_ACTIONS.get(c.get("action"), c.get("action")), "status": c.get("status"),
-                        "message": c.get("message") or ""} for c in data.get("changes") or [] if isinstance(c, dict)],
+           "changes": changes,
            "auditLogged": audit_logged, "webhookSent": False, "via": SOURCE}
     if data.get("result") == "job_started":
         job = data.get("job") if isinstance(data.get("job"), dict) else {}

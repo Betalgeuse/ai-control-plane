@@ -387,7 +387,7 @@ scripts/deploy.sh --project my-project-id --link-projects project-b,project-c \
 | 0. 사전 권한·결제 점검 | 기반 제어 API를 먼저 켜고, 호출자 IAM 권한 확인 및 자동 보강(Self-bootstrap), 결제 계정 연결 확인·자동 연결, 조직 정책·VPC Service Controls 사전 점검([14.4](#144-고객-프로젝트-사전-점검-조직-정책vpc-service-controls)), Caps API 점검(`GET /v1/health`, 키로 `GET /v1/caps/policy`)을 수행합니다. |
 | 1. 필수 API & 서비스 에이전트 | Cloud Run, Cloud Build, Artifact Registry, BigQuery, Logging, Monitoring, Cloud Trace, Discovery Engine, Gemini Platform, Model Armor, Storage, Secret Manager, IAP, Cloud Scheduler 등 API와 Google 관리형 서비스 에이전트(`service-PROJECT_NUMBER@...`)를 즉시 생성합니다. |
 | 2. 설정 버킷 | 공개 접근이 차단되고 버전 관리가 켜진 Cloud Storage 버킷을 생성합니다. |
-| 3. 전용 서비스 계정 & IAM | 런타임 SA, 로그인 브리지 SA, **전용 Cloud Build 빌더 SA**(Compute Engine 기본 SA에 의존하지 않음)를 만들고 최소 권한(`CustomAiControlPlaneLicenseReader` 포함)을 부여합니다([6.6](#66-런타임-서비스-계정-권한)). 통제 기능(`ENABLE_GOVERNANCE_ACTIONS=true`, 기본)이면 Gemini Enterprise 기능 관리 커스텀 역할(`CustomAiControlPlaneGeFeatureManager`), Agent Gateway 관리 커스텀 역할(`CustomAiControlPlaneGatewayManager`)을 만들고, 이번 릴리스에 한해 `roles/resourcemanager.projectIamAdmin`을 유지합니다(이전 릴리스의 마커 역할 정리용). IAM Deny 역할, `roles/iam.roleAdmin`, 마커 역할은 만들거나 부여하지 않습니다. `--link-projects`로 지정한 연동 프로젝트에도 읽기 전용 스캔 권한과 기능 관리 역할(통제 기능 사용 시)을 자동 부여하며, BigQuery 결제 내보내기 테이블이 있으면 자동으로 탐지합니다. |
+| 3. 전용 서비스 계정 & IAM | 런타임 SA, 로그인 브리지 SA, **전용 Cloud Build 빌더 SA**(Compute Engine 기본 SA에 의존하지 않음)를 만들고 최소 권한(`CustomAiControlPlaneLicenseReader` 포함)을 부여합니다([6.6](#66-런타임-서비스-계정-권한)). 통제 기능(`ENABLE_GOVERNANCE_ACTIONS=true`, 기본)이면 Gemini Enterprise 기능 관리 커스텀 역할(`CustomAiControlPlaneGeFeatureManager`), Agent Gateway 관리 커스텀 역할(`CustomAiControlPlaneGatewayManager`)을 만듭니다. 커스텀 역할을 만들 수 없으면 원인과 꺼지는 기능을 알리고, 더 넓은 편집자 역할로 대체하지 않습니다. `roles/resourcemanager.projectIamAdmin`은 기본으로 부여하지 않습니다(`GRANT_PROJECT_IAM_ADMIN=true`일 때만 부여. 이전 설치에서 이미 받은 배포는 그대로 두고 제거 명령을 안내합니다). IAM Deny 역할, `roles/iam.roleAdmin`, 마커 역할은 만들거나 부여하지 않습니다. `--link-projects`로 지정한 연동 프로젝트에도 읽기 전용 스캔 권한과 기능 관리 역할(통제 기능 사용 시)을 자동 부여하며, BigQuery 결제 내보내기 테이블이 있으면 자동으로 탐지합니다. |
 | 4. 컨테이너 이미지 | Artifact Registry 저장소를 만들고 전용 빌더 SA로 Cloud Build 이미지를 빌드합니다(리전 워커 제한 시 글로벌 Cloud Build -> Cloud Shell/로컬 Docker로 3단계 자동 전환). |
 | 5. 시크릿 | 세션 서명 키, 기본 `admin` 계정의 무작위 초기 비밀번호, 화면에서 연결할 OAuth 클라이언트 보안 비밀 자리(`google`, `password` 방식), Caps API 키(`SERVICE_NAME-caps-api-key`: `CAPS_API_PROJECT`가 있으면 부트스트랩 키로 발급, 다시 실행하면 재사용, `ROTATE_CAPS_API_KEY=1`이면 새로 발급)를 리전 제한 조직 정책(`constraints/gcp.resourceLocations`)에 맞춰 Secret Manager에 만듭니다. |
 | 6. 데이터 소스 일괄 활성화 | BigQuery 데이터셋(`ge_analytics`)과 파티션 Log Router 싱크 생성, **AI 서비스 Data Access 감사 로그 활성화**, 모든 Gemini Enterprise 앱의 **사용 로그 + 프롬프트·사용자 식별 로깅 활성화**, 연동 프로젝트 로그 싱크 온보딩(권한 보유 시), 조직명 및 Gemini Platform 엔드포인트 자동 탐지를 수행합니다. |
@@ -402,7 +402,7 @@ scripts/deploy.sh --project my-project-id --link-projects project-b,project-c \
 1. 출력된 주소의 `/login`으로 접속해 **Google 계정으로 로그인**을 누릅니다(Direct IAP로 자동 전환된 조직 환경에서는 주소 접속 즉시 Google IAP 로그인이 실행됩니다).
 2. `--admins`(`ADMIN_EMAILS`)로 지정한 계정은 즉시 관리자로, `--viewers`(`ALLOWED_USERS`)로 지정한 계정은 즉시 뷰어로 접속됩니다.
 3. 추가 사용자는 **설정 > 액세스 제어** 화면에서 이메일 또는 도메인을 바로 등록·승인할 수 있습니다.
-4. 기본 관리자 계정 `admin`은 신규 최초 배포 시 초기 비밀번호 `admin`으로 설정되어 Secret Manager(`SERVICE_NAME-admin-password`)에 저장되며, 최초 로그인 직후 **강제 비밀번호 변경 화면**(`/login?change_password=1`)이 표시됩니다. 새 비밀번호(8자 이상)로 변경하기 전에는 대시보드 및 모든 API가 차단(`403 password_change_required`)되며, 변경 즉시 초기 비밀번호 `admin`은 영구 폐기됩니다. 이미 기존 비밀번호가 저장된 배포의 재배포에서는 기존 비밀번호를 그대로 유지합니다. Google 로그인을 쓸 수 없는 조직(ID/비밀번호 로그인으로 자동 전환)에서도 이 계정으로 즉시 첫 로그인 후 비밀번호를 변경해 사용할 수 있습니다.
+4. 기본 관리자 계정 `admin`의 초기 비밀번호는 신규 최초 배포 때 설치 스크립트가 **무작위 일회용 값**(`acp-init-`으로 시작, 41자)으로 만들어 Secret Manager(`SERVICE_NAME-admin-password`)에만 저장합니다. 값은 터미널이나 설치 리포트에 출력되지 않으며, 설치 요약에 나오는 명령(`gcloud secrets versions access latest --secret=SERVICE_NAME-admin-password --project=PROJECT_ID`)으로 읽습니다. 이 값으로 처음 로그인하면 **강제 비밀번호 변경 화면**(`/login?change_password=1`)이 표시되고, 새 비밀번호(8자 이상)로 바꾸기 전에는 대시보드와 모든 API가 차단됩니다(`403 password_change_required`). 바꾸는 즉시 초기 비밀번호는 다시 받지 않고 시크릿의 해당 버전도 폐기됩니다. 알려진 기본 비밀번호(`admin`/`admin`)는 없습니다. 이미 시크릿에 값이 있는 배포를 다시 설치하면 그 값을 건드리지 않습니다. 다만 이전 버전 설치기가 넣은 `admin`이 한 번도 바뀌지 않은 채 남아 있으면 설치 중 경고와 교체 명령을 보여 줍니다. Google 로그인을 쓸 수 없는 조직(ID/비밀번호 로그인으로 자동 전환)에서도 이 계정으로 첫 로그인을 합니다.
 
 ### 3.4 배포 후 확인
 
@@ -529,7 +529,8 @@ bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/i
 | `CAPS_API_BASE_URL` | 없음(필수) | 먼저 설치한 Caps API 주소(`--caps-api-url`, https). Cloud Run의 `CAPS_API_BASE_URL`로 설정됩니다. 없으면 한도 화면이 `503 caps_api_not_configured`로 답합니다([8.6](#86-caps-api를-설정하지-않았거나-연결할-수-없을-때)). |
 | `CAPS_API_PROJECT` | 비어 있음 | Caps API가 설치된 프로젝트(`--caps-api-project`). 지정하면 배포가 그 프로젝트의 부트스트랩 키로 `POST /v1/admin/api-keys`를 호출해 범위를 제한한 키(`usage:read`, `caps:read`, `caps:write`, `users:write`, `models:read`)를 발급하고, 화면에 출력하지 않고 시크릿 `SERVICE_NAME-caps-api-key`에 바로 저장합니다. 시크릿이 이미 있으면 다시 발급하지 않고 재사용합니다. |
 | `ROTATE_CAPS_API_KEY` | 비어 있음 | `1`이면 새 키를 발급해 시크릿의 새 버전으로 저장합니다. 이전 키는 Caps API에서 폐기합니다. |
-| `ENABLE_GOVERNANCE_ACTIONS` | `true` | IAM 쓰기 역할 부여(`--read-only`면 `false`, `--no-read-only`면 `true`). Gemini Enterprise 기능 관리와 Agent Gateway 관리에 필요합니다. `roles/resourcemanager.projectIamAdmin`은 이번 릴리스에 한해 이전 허용 정책 교체 방식이 남긴 마커 역할을 풀고 예전 '전체 AI 접근 차단'으로 뺀 역할을 돌려주는 데만 쓰며, 다음 릴리스에서 제거합니다. |
+| `ENABLE_GOVERNANCE_ACTIONS` | `true` | 통제 기능용 최소 권한 커스텀 역할 부여(`--read-only`면 `false`, `--no-read-only`면 `true`). Gemini Enterprise 기능 관리와 Agent Gateway 관리에 필요합니다. `roles/resourcemanager.projectIamAdmin`은 이 값과 별개입니다(`GRANT_PROJECT_IAM_ADMIN`). |
+| `GRANT_PROJECT_IAM_ADMIN` | `auto` | `true`일 때만 런타임 서비스 계정에 `roles/resourcemanager.projectIamAdmin`을 부여합니다. 용도는 두 가지뿐입니다: 이전 릴리스가 남긴 마커 역할 정리, Antigravity > Caps API 온보딩의 '적용' 버튼(없으면 그 화면이 관리자가 실행할 gcloud 명령을 대신 보여 줍니다). `auto`/`false`는 새로 부여하지 않고, 이전 설치에서 받은 바인딩은 회수하지 않은 채 제거 명령을 안내합니다. `--read-only`이면 `true`여도 부여하지 않습니다. |
 | `MAINTENANCE_SCHEDULE` | `*/15 * * * *` | 유지관리 작업(`SERVICE_NAME-maintenance`) 주기(cron, UTC). 실행마다 텔레메트리 BigQuery 라우팅의 일일 GiB 한도를 점검·재개하고, 하루 한 번 `PRICING_SYNC_TIME`에 공식 단가·다중 통화 환율을 동기화하며, 이전 릴리스가 남긴 마커 역할을 정리합니다. `--maintenance-schedule CRON`으로 바꾸고, `off`(또는 `--no-maintenance-schedule`)면 만들지 않으며 이전 배포의 작업도 지웁니다(예전 변수 `PRICING_SYNC_SCHEDULE="off"`도 같음). IAP 방식에서는 만들지 않고 인스턴스가 떠 있는 동안 내부에서 실행합니다. |
 | `PRICING_SYNC_TIME` | 비어 있음(`00:00`) | 공식 단가·환율 일일 동기화 시각(`HH:MM`, `WORKSPACE_TIMEZONE` 기준). 설정 > 데이터 수집 및 비용에서도 바꿉니다. |
 | `PRICING_CURRENCY` | 비어 있음(Antigravity 비용 한도 통화, 없으면 `USD`) | 토큰 기반 추정 비용의 표시 통화(ISO 4217 코드, 예: `KRW`) |
@@ -639,7 +640,7 @@ sequenceDiagram
 - 도메인 제한 공유가 있으면 조직 기본 도메인, `ADMIN_EMAILS`·`ALLOWED_USERS`의 도메인, 프로젝트 IAM 구성원의 도메인, Gemini Enterprise 라이선스 사용자의 도메인을 `domain:`으로 허용합니다(공용 메일 도메인과 google.com 제외).
 - `ADMIN_EMAILS`·`ALLOWED_USERS`는 `user:`로도 허용합니다.
 - 거부된 항목을 숨기지 않습니다. 배포 마지막의 **Google 로그인(IAP) 점검**에 통과 가능한 도메인·계정, 거부된 항목과 이유, OAuth 클라이언트 종류가 나옵니다.
-- 대시보드 서비스 계정에 `roles/iap.admin`을 줍니다. 이후 화면에서 승인한 계정도 IAP에 자동으로 추가됩니다.
+- 대시보드 서비스 계정에 `roles/iap.admin`을 **그 Cloud Run 서비스의 IAP 리소스에만** 줍니다(프로젝트 수준이 아님). 이후 화면에서 승인한 계정도 IAP에 자동으로 추가됩니다. 이전 설치에서 프로젝트 수준으로 받은 바인딩은 회수하지 않고 제거 명령을 안내합니다.
 
 화면(설정 > 접근 제어 > **Google 로그인 (Identity-Aware Proxy)**):
 
@@ -789,14 +790,14 @@ Antigravity 사용자별 토큰 사용량은 Antigravity for organizations가 �
 | `roles/storage.objectAdmin` (설정 버킷에만) | 화면 설정, 예산, 조직 트리, 사람별 위젯 배치 저장 |
 | `roles/secretmanager.secretAccessor` (시크릿에만) | 세션 서명 키, 관리자 초기 비밀번호, OAuth 클라이언트 보안 비밀, Caps API 키(`SERVICE_NAME-caps-api-key`, 그 시크릿에만). 화면에서 연결하는 OAuth 클라이언트의 시크릿에는 `roles/secretmanager.secretVersionManager`도 받습니다. |
 | `roles/run.invoker` (대시보드 서비스에만) | 유지관리 스케줄러가 런타임 서비스 계정의 OIDC 토큰으로 대시보드를 호출 |
-| `roles/iap.admin` | 화면에서 승인한 계정을 IAP 허용 목록에 추가(`google`, `iap` 방식) |
+| `roles/iap.admin` (IAP가 켜진 Cloud Run 서비스의 IAP 리소스에만) | 화면에서 승인한 계정을 IAP 허용 목록에 추가(`google`, `iap` 방식) |
 | 선택: `roles/modelarmor.viewer`, `roles/cloudtrace.user`, `roles/networkservices.viewer`, `roles/networksecurity.viewer` | Model Armor, 에이전트 트레이스·토폴로지, Agent Gateway 조회. 부여하지 못해도 배포는 계속됩니다. |
 
 **통제 기능 (`ENABLE_GOVERNANCE_ACTIONS=true`일 때만)**
 
 | 역할 | 용도 |
 |---|---|
-| `roles/resourcemanager.projectIamAdmin` | **이번 릴리스까지만**: 이전 허용 정책 교체 방식(`iam_allow_swap`)이 남긴 마커 역할 해제와, 예전 '전체 AI 접근 차단'으로 뺀 역할 돌려주기(etag 기반 `setIamPolicy`). 다음 릴리스에서 제거합니다. |
+| `roles/resourcemanager.projectIamAdmin` | **기본으로 부여하지 않음**(`GRANT_PROJECT_IAM_ADMIN=true`일 때만). 이전 허용 정책 교체 방식(`iam_allow_swap`)이 남긴 마커 역할 해제와 예전 '전체 AI 접근 차단'으로 뺀 역할 돌려주기, Caps API 온보딩의 '적용'(Caps API 서비스 계정에 역할 부여, 워크스페이스 프로젝트와 조직에 한함)에 쓰입니다(etag 기반 `setIamPolicy`). |
 | `CustomAiControlPlaneGatewayManager` | Agent Gateway 생성·수정·삭제와 액세스 인가 전환([7.4](#74-agent-gateway)) |
 | `CustomAiControlPlaneGeFeatureManager` | Gemini Enterprise 앱 기능 스위치·모델 선택 변경 및 AI 개발자 도구 조회(`discoveryengine.engines.get/list/update`, `widgetConfigs.get`, `devToolsConfigs.get`, [7.2](#72-gemini-enterprise)). 연동 프로젝트에도 부여 |
 
@@ -1114,10 +1115,11 @@ Caps API 프로젝트 하드 캡은 그 프로젝트의 모든 주체(서비스 
 | `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET` | Google 로그인(OAuth 클라이언트 방식). 보안 비밀은 Secret Manager로 주입 |
 | `GOOGLE_OAUTH_REDIRECT_URI`, `GOOGLE_OAUTH_START_URL` | OAuth 리디렉션 URI와 인가 시작 주소 재정의(고급) |
 | `OAUTH_CONNECT_SECRET` | 화면에서 연결하는 OAuth 클라이언트 보안 비밀을 담을 Secret Manager 시크릿(`projects/PROJECT_ID/secrets/NAME`) |
-| `ADMIN_INITIAL_PASSWORD` | 기본 `admin` 계정의 초기 비밀번호(Secret Manager로 주입). 없으면 화면에서 정할 때까지 비밀번호로 로그인할 수 없습니다. |
+| `ADMIN_INITIAL_PASSWORD` | 기본 `admin` 계정의 초기 비밀번호(Secret Manager로 주입). 없으면 이 계정은 비밀번호로 로그인할 수 없습니다(Cloud Run에는 기본 비밀번호가 없습니다). `acp-init-`으로 시작하는 값(설치기가 만든 값)이나 `admin`은 첫 로그인 때 변경을 강제합니다. |
+| `ALLOW_DEFAULT_ADMIN_PASSWORD` | 로컬 개발 전용. `true`이고 `ADMIN_INITIAL_PASSWORD`가 없을 때만 `admin`/`admin` 첫 로그인을 허용합니다(변경 강제). Cloud Run(`K_SERVICE`)에서는 무시됩니다. |
 | `PUBLIC_BASE_URL`, `SESSION_HOURS`, `SESSION_SECRET` | 대시보드 공개 주소, 세션 시간, 세션 서명 키(Secret Manager로 주입, 32자 이상) |
 | `SIGN_IN_BRIDGE_URL`, `BRIDGE_RETURN_URL` | 로그인 브리지 주소(대시보드 쪽), 돌아갈 대시보드 주소(브리지 쪽) |
-| `IAP_AUDIENCE` | IAP 서명 헤더의 audience |
+| `IAP_AUDIENCE` | IAP 서명 헤더의 audience. `AUTH_MODE=iap`에서 필수입니다: 없으면 Cloud Run에서는 기동하지 않고, 그 밖에서는 모든 IAP 로그인을 거부합니다. |
 | `IAP_ACCESS_RESOURCE`, `IAP_ORG_DOMAIN`, `IAP_OAUTH_CLIENT` | 화면에서 관리하는 IAP 리소스(로그인 브리지), 조직 기본 도메인, IAP OAuth 클라이언트 종류(배포가 설정) |
 | `GUEST_ACCESS`, `GUEST_REDACT_TERMS` | `security.guest_access`, `security.guest_redact_terms` |
 | `SETTINGS_BUCKET` | `storage.gcs_bucket` |
@@ -1179,7 +1181,8 @@ terraform apply
 | `auth_mode`, `enable_iap`, `iap_members`, `iap_audience` | `iap`(`iap` 또는 `auto`만 허용), `true`, `[]`, 자동 계산 | 인증 |
 | `admin_emails` | `[]` | 관리자 |
 | `ai_default_model`, `ai_location` | `gemini-3.8-flash`, `global` | AI 엔진 |
-| `enable_governance_actions` | `false` | 통제 기능 쓰기 역할 |
+| `grant_project_iam_admin` | `false` | 런타임 서비스 계정에 `roles/resourcemanager.projectIamAdmin` 부여(스크립트의 `GRANT_PROJECT_IAM_ADMIN`과 같은 기본값) |
+| `enable_governance_actions` | `false` | `grant_project_iam_admin`의 이전 이름. `true`이면 계속 같은 역할을 부여합니다 |
 | `caps_api_base_url` | - | 먼저 설치한 Caps API 주소(`CAPS_API_BASE_URL`) |
 | `caps_api_key_secret` | - | Caps API 키를 담은 Secret Manager 시크릿 이름. 런타임 서비스 계정이 이 시크릿만 읽고 `CAPS_API_KEY`로 마운트됩니다. |
 | `public_base_url` | `""`(run.app 주소) | 부하 분산기 주소 등 대시보드 공개 주소. 지정하면 `PUBLIC_BASE_URL`로 설정됩니다. |
@@ -1228,9 +1231,9 @@ docker run --rm -p 127.0.0.1:8080:8080 -e PROJECT_ID=my-project -e AUTH_MODE=loc
 - **브라우저 보호**: nonce 기반 Content-Security-Policy(인라인 스크립트와 스타일 금지), `frame-ancestors 'none'`, `nosniff`, `Referrer-Policy`, `Permissions-Policy`, HTTPS에서 HSTS.
 - **개인정보 최소화**: viewer에게 이메일을 서버에서 마스킹하고, Model Armor 원문과 업로드 파일명을 주지 않습니다. 호출자 IP의 마지막 옥텟을 가립니다. 로그에는 토큰, 쿠키, CSRF 값, 프롬프트 원문을 남기지 않고, 상위 서비스 오류 메시지는 따옴표 안의 값과 이메일 주소를 지운 뒤에만 기록합니다. viewer는 설정을 읽기 전용으로 보며 배포 식별자는 보이지 않습니다. viewer와 게스트는 집행 상태에서 프로젝트 하드 캡의 켜짐 여부만 보고, 프로젝트별 한도와 계획은 관리자만 봅니다. 사용자 상세의 조치 정보(`iam.actions`)도 viewer에게 주지 않습니다.
 - **쿼리 안전성**: BigQuery 값은 모두 매개변수로 전달하고, 테이블과 컬럼 식별자는 정규식 검증 후에만 씁니다. 쿼리마다 `maximum_bytes_billed`를 적용합니다.
-- **속도 제한**: 사용자별 일반 요청 분당 240회, AI 요청 분당 20회, 거버넌스 쓰기 분당 10회, 데이터 소스 강제 재점검 분당 6회, 로그인 시도 IP별 분당 120회, 게스트 전체 AI 요청 분당 30회. 모든 사용자가 Caps API 키 하나를 함께 쓰므로 Caps API 읽기는 캐시하고, 쓰기는 자동으로 재시도하지 않습니다.
+- **속도 제한**: 일반 요청은 로그인한 세션별 분당 600회(한 계정의 모든 세션 합계 분당 1,800회), AI 요청 분당 20회, 거버넌스 쓰기 분당 10회, 데이터 소스 강제 재점검 분당 6회, 로그인 시도 클라이언트별 분당 120회, 게스트 전체 AI 요청 분당 30회. ID/비밀번호 로그인은 계정별로 실패 횟수도 제한합니다(한 클라이언트에서 15분에 10회, 전체 1시간에 100회). 통제 항목 전체와 알려진 한계는 [docs/security.md](docs/security.md)에 있습니다. 모든 사용자가 Caps API 키 하나를 함께 쓰므로 Caps API 읽기는 캐시하고, 쓰기는 자동으로 재시도하지 않습니다.
 - **에이전트 상세**: 프로젝트, 리전, 엔진 ID는 형식을 검증한 뒤 워크스페이스가 나열한 엔진과 대조하므로, 대시보드의 서비스 계정으로 목록에 없는 프로젝트나 엔진을 조회할 수 없습니다. 트레이스는 허용 목록에 있는 속성만 반환하고(프롬프트, 응답, 도구 인자·결과 제외), 다른 워크로드의 트레이스 ID는 "찾을 수 없음"으로 답합니다. 플레이그라운드는 관리자 전용이며 호출마다 감사 로그를 남깁니다.
-- **IAM Deny 권한 없음**: 런타임 서비스 계정은 IAM Deny 역할과 `roles/iam.roleAdmin`이 없습니다. 차단(IAM 거부 정책)과 안전 게이트는 Caps API 한 곳에 있고, 거부 정책 쓰기 권한은 Caps API 집행 작업만 갖습니다([8장](#8-antigravity-사용자별-한도와-정지)). `roles/resourcemanager.projectIamAdmin`은 이전 릴리스 정리용으로 이번 릴리스까지만 유지합니다([6.6](#66-런타임-서비스-계정-권한)).
+- **IAM Deny 권한 없음**: 런타임 서비스 계정은 IAM Deny 역할과 `roles/iam.roleAdmin`이 없습니다. 차단(IAM 거부 정책)과 안전 게이트는 Caps API 한 곳에 있고, 거부 정책 쓰기 권한은 Caps API 집행 작업만 갖습니다([8장](#8-antigravity-사용자별-한도와-정지)). `roles/resourcemanager.projectIamAdmin`은 기본으로 부여하지 않습니다(`GRANT_PROJECT_IAM_ADMIN=true`일 때만, [6.6](#66-런타임-서비스-계정-권한)).
 - **Caps API 키**: 범위를 제한한 키(`usage:read`, `caps:read`, `caps:write`, `users:write`, `models:read`, `admin` 없음)를 Secret Manager 시크릿 `SERVICE_NAME-caps-api-key`에 두고, 런타임 서비스 계정만 그 시크릿을 읽습니다. 키는 설정 파일, 설정 버킷, 화면 설정에 두지 않고 환경 변수 `CAPS_API_KEY`로만 읽으며, 배포가 발급할 때도 화면에 출력하지 않습니다. `Authorization` 헤더는 로그에 남기지 않고, Caps API 클라이언트는 TLS 1.2 이상과 https만 쓰며 리디렉션을 따르지 않습니다. 브라우저는 Caps API를 호출하지 않습니다.
 - **비밀 정보**: 서비스 계정 키를 쓰지 않습니다. 세션 서명 키, 관리자 초기 비밀번호, OAuth 보안 비밀, Caps API 키는 Secret Manager에 있고, 고객 값은 `deploy.env`, `config.local.yaml`(둘 다 Git 제외) 또는 환경 변수에 둡니다. 컨테이너는 비루트 사용자(UID 10001)로 실행됩니다.
 
@@ -1343,7 +1346,7 @@ Cloud Shell에서 설치 명령 한 줄(`bash <(curl -fsSL https://github.com/ld
    - 서비스 계정 `ai-control-plane-enforcer@`(대표·연동 프로젝트의 읽기 역할, 결제 데이터셋 읽기, 설정 버킷 권한 포함)와, 집행에만 쓰던 `ai-control-plane-scheduler@`
    - Pub/Sub 토픽 `ai-control-plane-agy-usage`, 구독 `ai-control-plane-agy-usage-push`, 싱크 작성자의 `roles/pubsub.publisher`, Pub/Sub 서비스 에이전트가 런타임 서비스 계정에 받은 `roles/iam.serviceAccountTokenCreator`
    - 조직 역할: 집행 작업 서비스 계정의 `roles/iam.denyAdmin`, 런타임 서비스 계정의 `roles/iam.denyReviewer`
-   - 런타임 서비스 계정의 `roles/iam.roleAdmin`. `roles/resourcemanager.projectIamAdmin`은 이번 릴리스의 유지관리가 남은 마커 역할을 정리하도록 다음 릴리스까지 둡니다.
+   - 런타임 서비스 계정의 `roles/iam.roleAdmin`. 이전 설치에서 받은 `roles/resourcemanager.projectIamAdmin`은 유지관리가 남은 마커 역할을 정리한 뒤(상태 화면에 마커 보유자가 없을 때) 설치 요약이 보여 주는 명령으로 제거합니다.
    - 마커 역할 `CustomAntigravityCapBlocked`, `CustomAntigravityAdminBlocked`(아무 바인딩도 없을 때)
 
    ```bash

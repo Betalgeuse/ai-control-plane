@@ -57,7 +57,7 @@ Antigravity 사용자별 사용량, 한도, 차단, 집행은 **Caps API**(`gcp-
 배포가 끝나면 터미널 하단의 요약을 확인합니다.
 
 - `Dashboard URL :` 줄의 `https://ai-control-plane-...run.app/login` 주소를 열어 Google 계정으로 로그인합니다.
-- 조직 정책 때문에 Google 로그인(IAP)을 쓸 수 없는 프로젝트에서는 ID/비밀번호 로그인으로 자동 전환됩니다. `Admin password:` 줄의 명령으로 기본 계정 `admin`의 초기 비밀번호를 확인하고, 로그인 후 설정 > 접근 제어에서 바꾸세요.
+- 조직 정책 때문에 Google 로그인(IAP)을 쓸 수 없는 프로젝트에서는 ID/비밀번호 로그인으로 자동 전환됩니다. `Initial login :` 줄의 명령으로 기본 계정 `admin`의 무작위 일회용 초기 비밀번호를 확인해 로그인하세요. 로그인하면 바로 비밀번호 변경 화면이 나오고, 바꾸기 전에는 대시보드를 쓸 수 없습니다.
 - Antigravity 사용량을 사용자별로 집계하려면 Google Cloud 콘솔 > Gemini Enterprise > 설정 > AI developer tools > Compliance > **Metadata logging**을 켜야 합니다 (기본값은 꺼짐). 요약에 경고가 나오면 이 설정을 확인하세요.
 
 ---

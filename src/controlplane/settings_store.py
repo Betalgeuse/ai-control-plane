@@ -35,11 +35,11 @@ RELOAD_SECONDS = 30
 # auth change saved on another Cloud Run instance (account deleted, role changed, session revoked, module toggled)
 # applies here within a few seconds instead of up to RELOAD_SECONDS.
 GENERATION_PROBE_SECONDS = 3
-ACCOUNT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._@\-]{1,127}$")
+ACCOUNT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._@\-]{1,127}\Z")
 # OAuth client connected in Settings > Access control: Google web client ID and the Secret Manager version that holds
 # its client secret (the secret value never enters the settings store).
-OAUTH_CLIENT_ID_RE = re.compile(r"^[0-9]{6,32}-[a-z0-9]{8,64}\.apps\.googleusercontent\.com$")
-SECRET_VERSION_RE = re.compile(r"^projects/[A-Za-z0-9._:-]{1,64}/secrets/[A-Za-z0-9_-]{1,255}/versions/[0-9]{1,12}$")
+OAUTH_CLIENT_ID_RE = re.compile(r"^[0-9]{6,32}-[a-z0-9]{8,64}\.apps\.googleusercontent\.com\Z")
+SECRET_VERSION_RE = re.compile(r"^projects/[A-Za-z0-9._:-]{1,64}/secrets/[A-Za-z0-9_-]{1,255}/versions/[0-9]{1,12}\Z")
 EMPTY_AUTH = {"requests": [], "lastLogin": {}, "revoked": {}, "accounts": {}, "blocked": {}}
 EMPTY_GOVERNANCE = {"exceptions": [], "suspensions": [], "notified": {}, "lastRun": None, "lastScheduledRun": None}
 EMPTY_PRICING = {"syncedAt": None, "syncedBy": None, "trigger": None, "fx": None, "models": {}, "unitPrices": [],
@@ -299,7 +299,7 @@ def _sanitize_fx(fx_raw):
                              "source": fx_raw.get("source"), "asOf": fx_raw.get("asOf")}}
     rates = {}
     for cur, item in list(rates_raw.items())[:40]:
-        if not isinstance(cur, str) or not re.match(r"^[A-Z]{3}$", cur) or not isinstance(item, dict):
+        if not isinstance(cur, str) or not re.match(r"^[A-Z]{3}\Z", cur) or not isinstance(item, dict):
             continue
         rate = _opt_num(item.get("rate"), 1e-9, 1e9)
         if rate is None:
@@ -650,7 +650,7 @@ class AuxDocStore:
     <settings folder>/aux/<name>.json in the same bucket or directory, or process memory. Reads are cached for
     a few seconds per instance; writes use optimistic concurrency and retry on a concurrent change."""
 
-    NAME_RE = re.compile(r"^[a-z][a-z0-9_]{1,40}$")
+    NAME_RE = re.compile(r"^[a-z][a-z0-9_]{1,40}\Z")
     READ_TTL = 10.0
 
     def __init__(self, settings_store):

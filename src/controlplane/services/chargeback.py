@@ -612,7 +612,7 @@ def _copy_to_bigquery(ctx, dataset_ref, snapshot, facts, summary):
     project, _, dataset = dataset_ref.rpartition(".")
     project = project or ctx.project
     label = "bigquery:%s.%s" % (dataset, CLOSE_TABLE)
-    if not (config.valid_project(project) and re.match(r"^[A-Za-z0-9_]{1,1024}$", dataset or "")):
+    if not (config.valid_project(project) and re.match(r"^[A-Za-z0-9_]{1,1024}\Z", dataset or "")):
         ctx.warn(label, "not_configured", "The chargeback close dataset is not a valid identifier.")
         return None
     base = "%s/projects/%s/datasets/%s/tables" % (BQ_V2, project, dataset)

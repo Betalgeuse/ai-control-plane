@@ -746,7 +746,7 @@ def wanted_currencies(settings, extra=()):
     ag = ((settings or {}).get("governance") or {}).get("antigravity") or {}
     for cur in (p.get("currency"), ag.get("currency")) + tuple(extra):
         cur = (cur or "").strip().upper()
-        if re.match(r"^[A-Z]{3}$", cur) and cur != "USD" and cur not in out:
+        if re.match(r"^[A-Z]{3}\Z", cur) and cur != "USD" and cur not in out:
             out.append(cur)
     return out
 
@@ -986,7 +986,7 @@ def preferred_currency(ctx, explicit=None):
                 _pricing_settings(ctx.settings).get("currency"),
                 ((ctx.settings.get("governance") or {}).get("antigravity") or {}).get("currency")):
         cur = (raw or "").strip().upper()
-        if re.match(r"^[A-Z]{3}$", cur):
+        if re.match(r"^[A-Z]{3}\Z", cur):
             return cur
     return "USD"
 
@@ -1048,7 +1048,7 @@ def lookup_model_rate(rates, raw_model_id, aliases=None):
         return key, rates[target]
     best = None
     for cand in rates:
-        if key.startswith(cand + "-") and re.match(r"^[0-9][0-9\-]*$", key[len(cand) + 1:]):
+        if key.startswith(cand + "-") and re.match(r"^[0-9][0-9\-]*\Z", key[len(cand) + 1:]):
             if best is None or len(cand) > len(best):
                 best = cand
     return key, (rates[best] if best else None)
@@ -1078,7 +1078,7 @@ def format_pricing_response(state, settings, new_alerts_count=0, currency=None):
     p = _pricing_settings(settings)
     fx = state.get("fx") or {"base": "USD", "rates": {}}
     explicit_cur = (currency or "").strip().upper()
-    if not re.match(r"^[A-Z]{3}$", explicit_cur):
+    if not re.match(r"^[A-Z]{3}\Z", explicit_cur):
         explicit_cur = ""
     display = (explicit_cur or p.get("currency") or (((settings or {}).get("governance") or {}).get("antigravity") or {})
                .get("currency") or "USD").upper()

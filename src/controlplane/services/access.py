@@ -370,7 +370,7 @@ def sync_iap(ctx):
     return _refreshed_summary(ctx, _grant_iap(ctx, entries))
 
 
-_BARE_DOMAIN_RE = re.compile(r"^@?([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+)$")
+_BARE_DOMAIN_RE = re.compile(r"^@?([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+)\Z")
 
 
 def allow_iap(ctx):

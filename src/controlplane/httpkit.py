@@ -188,7 +188,7 @@ def request_is_https(headers):
 
 CSRF_HEADER = "X-CSRF-Token"
 CSRF_COOKIE_MAX_AGE = 86400
-_TOKEN_RE = re.compile(r"^[A-Za-z0-9_\-]{32,128}$")
+_TOKEN_RE = re.compile(r"^[A-Za-z0-9_\-]{32,128}\Z")
 
 
 def csrf_cookie_name(https):
@@ -259,6 +259,10 @@ def parse_json_object(raw):
         obj = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
         raise ApiError("bad_request", "Request body must be valid JSON.")
+    except RecursionError:
+        # Thousands of nested brackets fit in a small body; the parser gives up with RecursionError (not a
+        # ValueError), which used to surface as HTTP 500 with a stack trace in the log.
+        raise ApiError("bad_request", "Request body is nested too deeply.")
     if not isinstance(obj, dict):
         raise ApiError("bad_request", "Request body must be a JSON object.")
     return obj

@@ -55,9 +55,9 @@ ERROR_CODES = {"not_found": "not_found", "denied": "access_denied", "credentials
 TRANSIENT_ERRORS = frozenset({"credentials_unavailable", "timeout", "upstream_unavailable", "unexpected_error"})
 DISABLED_HINTS = ("has not been used", "SERVICE_DISABLED", "is disabled")
 
-_SCOPE_ID_RE = re.compile(r"^[0-9]{1,30}$")
-_FOLDER_RE = re.compile(r"^folders/[0-9]{1,30}$")
-_NUMBER_RE = re.compile(r"^projects/([0-9]{1,30})$")
+_SCOPE_ID_RE = re.compile(r"^[0-9]{1,30}\Z")
+_FOLDER_RE = re.compile(r"^folders/[0-9]{1,30}\Z")
+_NUMBER_RE = re.compile(r"^projects/([0-9]{1,30})\Z")
 _FLIGHTS = {}
 _FLIGHTS_LOCK = threading.Lock()
 

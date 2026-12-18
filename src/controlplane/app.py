@@ -17,8 +17,9 @@ from .gcp import Gcp, GcpError
 from .httpkit import MAX_DRAIN_BYTES, ApiError, BaseHandler, Router, Server, StaticSite, csrf_valid, envelope, \
     now_iso, parse_json_object, parse_query, read_cookie
 from .schema import SchemaRegistry
-from .security import GUEST_MODE, GUEST_READ_ONLY_MESSAGE, Identity, IapVerifier, RateLimiter, authenticate, \
-    guest_scrub, is_loopback_host, mask_for_viewer, resolve_auth_mode, scheduler_identity
+from .security import GUEST_MODE, GUEST_READ_ONLY_MESSAGE, Identity, IapVerifier, LoginThrottle, RateLimiter, \
+    anonymous_key, authenticate, guest_scrub, is_loopback_host, mask_billing_ids, mask_for_viewer, resolve_auth_mode, \
+    scheduler_identity
 from .settings_store import AuxDocStore, SettingsManager, UserDocStore, make_store
 from .services import base as svc_base
 from .services import route_snapshots
@@ -333,11 +334,14 @@ class App:
         base, self.loaded_files = config.load_base_settings(self.environ)
         resolve_auth_mode(base["security"]["auth_mode"], self.environ)  # validates early
         _refuse_unprotected_bind(base, self.environ)
+        _refuse_iap_without_audience(base, self.environ)
         self.gcp = Gcp()
         self.registry = SchemaRegistry(self.gcp)
         self.ai = AiEngine(self.gcp)
         self.cache = TTLCache(1024)
         self.limiter = RateLimiter()
+        # Failed password checks per account (sign-in and change-password), on top of the per-client buckets.
+        self.login_throttle = LoginThrottle()
         self.verifier = IapVerifier()
         self.site = StaticSite(WEB_ROOT, __version__)
         self.router = ROUTER
@@ -423,7 +427,8 @@ class ControlPlaneHandler(BaseHandler):
             identity = scheduler_identity(self.headers, settings, app.verifier, path)
         elif opts.get("public"):
             mode = resolve_auth_mode(settings["security"]["auth_mode"], app.environ)
-            identity = Identity("anonymous", "viewer", mode, "anon:%s" % self.client_ip())
+            identity = Identity("anonymous", "viewer", mode,
+                                "anon:%s" % anonymous_key(self.headers, self.client_ip(), app.environ))
         else:
             identity = authenticate(self.headers, self.client_ip(), settings, app.verifier, app.environ,
                                     sessions=app.auth, settings_mgr=app.settings)
@@ -529,6 +534,11 @@ class ControlPlaneHandler(BaseHandler):
         viewer_view = opts.get("viewer_view")
         if viewer_view is not None and identity.role != "admin":
             data = viewer_view(data)
+        if identity.role != "admin":
+            # The billing account ID is an administrator detail (bootstrap, settings view). The standard billing export
+            # table is named after it, and that name is part of the source labels and warnings of every cost answer.
+            sources = [mask_billing_ids(s) for s in sources]
+            warnings = [{k: mask_billing_ids(v) for k, v in w.items()} if isinstance(w, dict) else w for w in warnings]
         mask = opts.get("mask")
         if mask is not False and identity.role != "admin" and \
                 (guest or settings["security"].get("mask_pii_for_viewers", False)):
@@ -561,7 +571,8 @@ class ControlPlaneHandler(BaseHandler):
             self.send_template("login.html")
             return True
         if path.startswith("/auth/"):
-            allowed, _retry = app.limiter.allow("login:%s" % self.client_ip(), "login")
+            allowed, _retry = app.limiter.allow(
+                "login:%s" % anonymous_key(self.headers, self.client_ip(), app.environ), "login")
             if not allowed:
                 self.send_redirect("/login?error=rate_limited")
                 return True
@@ -609,6 +620,19 @@ class ControlPlaneHandler(BaseHandler):
         return True
 
 
+def _refuse_iap_without_audience(base, environ):
+    """auth_mode=iap needs the audience of this service's IAP resource (IAP_AUDIENCE). On Cloud Run a missing one is
+    a configuration error and the service does not start; elsewhere it starts and refuses every IAP sign-in
+    (security.authenticate), so nothing is ever accepted without the audience check."""
+    sec = base.get("security") or {}
+    if resolve_auth_mode(sec.get("auth_mode"), environ) != "iap" or str(sec.get("iap_audience") or "").strip():
+        return
+    if environ.get("K_SERVICE"):
+        raise ValueError("auth_mode=iap requires security.iap_audience (IAP_AUDIENCE): set it to "
+                         "/projects/PROJECT_NUMBER/locations/REGION/services/SERVICE_NAME (Cloud Run IAP) or "
+                         "/projects/PROJECT_NUMBER/global/backendServices/BACKEND_SERVICE_ID (load balancer)")
+
+
 def _refuse_unprotected_bind(base, environ):
     """auth_mode auto means local outside Cloud Run, which suits only a server that this computer alone
     can reach. A shared deployment elsewhere (a VM, GKE, a container bound to 0.0.0.0) must choose
@@ -653,8 +677,8 @@ def main():
         LOG.warning("auth_mode=local: development mode; only loopback clients are accepted (as administrators), "
                     "other clients and proxied requests are refused")
     if mode == "iap" and not settings["security"].get("iap_audience"):
-        LOG.warning("auth_mode=iap without security.iap_audience: signature, expiry and issuer are verified but "
-                    "the audience is not; set IAP_AUDIENCE")
+        LOG.error("auth_mode=iap without security.iap_audience: every IAP sign-in is refused until IAP_AUDIENCE is set "
+                  "(the audience of the signed header is always verified)")
     if mode == "google":
         LOG.info("auth_mode=google: sign-in page at /login; approved accounts only")
         if settings["security"].get("guest_access"):

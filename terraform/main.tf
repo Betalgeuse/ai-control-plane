@@ -5,8 +5,8 @@
 #   at var.caps_api_base_url with an API key read from the existing Secret Manager secret var.caps_api_key_secret
 #   (default SERVICE_NAME-caps-api-key, mounted as CAPS_API_KEY; scripts/deploy.sh issues and stores it). Only the
 #   runtime service account may read that secret.
-# - The governance write role (Project IAM Admin, for one more release: it releases marker roles left by the retired
-#   local enforcement engine) is optional and disabled by default (var.enable_governance_actions).
+# - Project IAM Admin is opt-in and off by default (var.grant_project_iam_admin; var.enable_governance_actions is its
+#   earlier name): marker-role clean-up of the retired local enforcement engine and "Apply" in Caps API onboarding.
 # - Settings edited in the UI are persisted to a private, versioned GCS bucket (SETTINGS_BUCKET).
 # - Identity-Aware Proxy is enabled directly on the Cloud Run service (no load balancer needed).
 #   The application verifies the signed IAP header (x-goog-iap-jwt-assertion) itself.
@@ -112,11 +112,13 @@ locals {
     "secretmanager.googleapis.com",
   ], var.enable_iap ? ["iap.googleapis.com"] : [], local.optional_apis)
 
-  # Optional governance write role, kept for ONE more release only (removed in a later release): Project IAM Admin
-  # releases the marker roles the retired local enforcement engine left on users. roles/iam.roleAdmin is no longer
-  # granted (marker roles are not created any more); applying this version removes that binding.
+  # Project IAM Admin is opt-in (var.grant_project_iam_admin, default false; the same default as scripts/deploy.sh,
+  # GRANT_PROJECT_IAM_ADMIN). The dashboard uses it only to release the marker roles the retired local enforcement
+  # engine left on users and for "Apply" in Caps API onboarding (without it that page shows the gcloud commands).
+  # var.enable_governance_actions is the earlier name of the same switch and still grants it when true.
+  # roles/iam.roleAdmin is no longer granted (marker roles are not created any more).
   governance_roles = [
-    "roles/resourcemanager.projectIamAdmin", # atomic etag-guarded setIamPolicy (marker role release)
+    "roles/resourcemanager.projectIamAdmin", # etag-guarded setIamPolicy (marker release, Caps onboarding apply)
   ]
 
   # Caps API key: an existing Secret Manager secret (this module never manages secret values).
@@ -205,7 +207,7 @@ moved {
 
 # 3. Optional governance write roles (disabled by default).
 resource "google_project_iam_member" "governance" {
-  for_each = var.enable_governance_actions ? toset(local.governance_roles) : toset([])
+  for_each = (var.grant_project_iam_admin || var.enable_governance_actions) ? toset(local.governance_roles) : toset([])
   project  = var.project_id
   role     = each.value
   member   = local.sa_member

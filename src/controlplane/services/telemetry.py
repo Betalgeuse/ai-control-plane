@@ -41,12 +41,12 @@ LOGGING_V2 = "https://logging.googleapis.com/v2"
 MAPPING_KEYS = ("time", "user", "model", "tokens", "operation", "status")
 MAX_LOG_ENTRIES = config.DEFAULTS["telemetry"]["discovery"]["max_log_entries"]
 MESSAGE_CHARS = 300
-CONNECTOR_ID_RE = re.compile(r"^conn_[0-9a-f]{8}$")
-SOURCE_KEY_RE = re.compile(r"^(log|bq|wl):[A-Za-z0-9_.:%/@\-]{1,600}$")
+CONNECTOR_ID_RE = re.compile(r"^conn_[0-9a-f]{8}\Z")
+SOURCE_KEY_RE = re.compile(r"^(log|bq|wl):[A-Za-z0-9_.:%/@\-]{1,600}\Z")
 HEALTH_TTL = 300
 DISCOVERY_REFRESH_SECONDS = 900
 LOG_ENTRY_METRIC = "logging.googleapis.com/log_entry_count"
-ENGINE_ID_RE = re.compile(r"(?:reasoningEngines/)?([0-9]{6,})$")
+ENGINE_ID_RE = re.compile(r"(?:reasoningEngines/)?([0-9]{6,})\Z")
 NAMES_TTL = 600
 NUMERIC_TYPES = profile.NUMERIC
 PROFILES_DOC = "telemetry_profiles"
@@ -470,7 +470,7 @@ def _workload_streams(ctx, entries, descriptors, activity_days):
             continue
         label = _workload_label(rtype, rl, descriptors, distinct)
         svc = (rl.get(label) or "").strip() if label else ""
-        if not svc or not re.match(r"^[A-Za-z0-9_\-]{2,64}$", svc) or (own and svc == own):
+        if not svc or not re.match(r"^[A-Za-z0-9_\-]{2,64}\Z", svc) or (own and svc == own):
             continue  # the control plane's own Cloud Run service is not a telemetry source
         ln = entry.get("logName") or ""
         short = urllib.parse.unquote(ln.split("/logs/", 1)[1]) if "/logs/" in ln else ""

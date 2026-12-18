@@ -509,7 +509,7 @@ class CapsClient:
                             str(info.get("type") or "api_error"))
 
 
-_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._:\-]{1,80}$")
+_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._:\-]{1,80}\Z")
 
 
 def _request_id(headers):

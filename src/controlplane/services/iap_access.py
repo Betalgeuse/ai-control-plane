@@ -39,11 +39,11 @@ PUBLIC_EMAIL_DOMAINS = frozenset({
     "gmail.com", "googlemail.com", "yahoo.com", "hotmail.com", "outlook.com", "live.com", "icloud.com", "me.com",
     "aol.com", "proton.me", "protonmail.com", "naver.com", "daum.net", "hanmail.net", "kakao.com", "nate.com",
 })
-_RESOURCE_RE = re.compile(r"^projects/([0-9]+)/iap_web/cloud_run-([a-z0-9-]+)/services/([a-z0-9-]+)$")
-_AUDIENCE_RE = re.compile(r"^/projects/([0-9]+)/locations/([a-z0-9-]+)/services/([a-z0-9-]+)$")
+_RESOURCE_RE = re.compile(r"^projects/([0-9]+)/iap_web/cloud_run-([a-z0-9-]+)/services/([a-z0-9-]+)\Z")
+_AUDIENCE_RE = re.compile(r"^/projects/([0-9]+)/locations/([a-z0-9-]+)/services/([a-z0-9-]+)\Z")
 _RUN_APP_RE = re.compile(r"^https://([a-z0-9-]+)-([0-9]+)\.([a-z0-9-]+)\.run\.app(?:[:/]|$)")
-_DOMAIN_RE = re.compile(r"^(?=.{4,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$")
-_EMAIL_RE = re.compile(r"^[a-z0-9._%+'\-]+@[a-z0-9.-]+\.[a-z]{2,}$")
+_DOMAIN_RE = re.compile(r"^(?=.{4,253}\Z)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\Z")
+_EMAIL_RE = re.compile(r"^[a-z0-9._%+'\-]+@[a-z0-9.-]+\.[a-z]{2,}\Z")
 # Domain restricted sharing refusals: "One or more users named in the policy do not belong to a permitted customer,
 # perhaps due to an organization policy."
 _POLICY_RE = re.compile(r"permitted customer|allowedPolicyMemberDomains|allowedPolicyMembers|organization polic", re.I)

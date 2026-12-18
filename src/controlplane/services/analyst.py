@@ -134,135 +134,160 @@ def _resolve(tok, idents):
     return value
 
 
-def _skip_parens(toks, j):
-    depth = 0
-    while j < len(toks):
-        if toks[j] == ("P", "("):
-            depth += 1
-        elif toks[j] == ("P", ")"):
-            depth -= 1
-            if depth == 0:
-                return j + 1
-        j += 1
-    raise GuardError("unbalanced parentheses")
-
-
+# Keywords that end a FROM clause at the parenthesis level where it started. ON and USING are not among them: a
+# join condition is followed by more FROM items ("FROM a JOIN b ON a.x = b.x, c" is a comma cross join with c).
 _FROM_CLAUSE_END = frozenset({
     "WHERE", "GROUP", "HAVING", "QUALIFY", "WINDOW", "ORDER", "LIMIT",
-    "UNION", "EXCEPT", "INTERSECT", "JOIN", "INNER", "LEFT", "RIGHT",
-    "FULL", "CROSS", "ON", "USING", "SET", "VALUES", "SELECT",
+    "UNION", "EXCEPT", "INTERSECT", "SELECT",
 })
+# Namespaces of built-in functions written with a dot (SAFE.DIVIDE, NET.HOST, ...). Any other dotted name before
+# "(" is a user-defined or remote function: it runs code, or sends rows to an endpoint, outside the allowed datasets.
+BUILTIN_FUNCTION_NAMESPACES = frozenset({"SAFE", "NET", "HLL_COUNT", "KLL_QUANTILES", "KEYS", "AEAD"})
 
 
-def _skip_optional_alias(toks, j):
-    if j < len(toks) and toks[j][0] == "WORD" and toks[j][1].upper() == "AS":
-        j += 1
-    if j < len(toks) and toks[j][0] in ("WORD", "ID") and toks[j][1].upper() not in CLAUSE_END:
-        j += 1
-    return j
+def _path(toks, j, idents):
+    """Reads the dotted name that starts at toks[j] (a WORD or a backtick identifier). Returns (parts, next index)."""
+    parts = [_resolve(toks[j], idents)]
+    j += 1
+    while j + 1 < len(toks) and toks[j] == ("P", ".") and toks[j + 1][0] in ("ID", "WORD"):
+        parts.append(_resolve(toks[j + 1], idents))
+        j += 2
+    return parts, j
 
 
-def _skip_from_modifiers(toks, j):
-    """Advances past BigQuery FROM-item modifiers (WITH OFFSET, TABLESAMPLE, FOR SYSTEM_TIME, PIVOT/UNPIVOT)."""
-    while j < len(toks):
-        tok = toks[j]
-        if tok == ("P", ",") or tok == ("P", ")"):
-            break
-        if tok[0] == "WORD":
-            w = tok[1].upper()
-            if w in _FROM_CLAUSE_END:
-                break
-            if w == "WITH" and j + 1 < len(toks) and toks[j + 1][0] == "WORD" and toks[j + 1][1].upper() == "OFFSET":
-                j = _skip_optional_alias(toks, j + 2)
-                continue
-            if w in ("PIVOT", "UNPIVOT") and j + 1 < len(toks) and toks[j + 1] == ("P", "("):
-                j = _skip_optional_alias(toks, _skip_parens(toks, j + 1))
-                continue
-            if w == "TABLESAMPLE":
-                j += 1
-                while j < len(toks) and toks[j] != ("P", "(") and toks[j] != ("P", ",") and toks[j] != ("P", ")"):
-                    if toks[j][0] == "WORD" and toks[j][1].upper() in _FROM_CLAUSE_END:
-                        break
-                    j += 1
-                if j < len(toks) and toks[j] == ("P", "("):
-                    j = _skip_parens(toks, j)
-                continue
-            if w == "FOR":
-                j += 1
-                while j < len(toks) and toks[j] != ("P", ",") and toks[j] != ("P", ")"):
-                    if toks[j][0] == "WORD" and toks[j][1].upper() in _FROM_CLAUSE_END:
-                        break
-                    if toks[j] == ("P", "("):
-                        j = _skip_parens(toks, j)
-                    else:
-                        j += 1
-                continue
-        if tok == ("P", "("):
-            j = _skip_parens(toks, j)
-            continue
-        j += 1
-    return j
-
-
-def _parse_item(toks, j, idents, refs):
-    if j >= len(toks):
-        return j
-    tok = toks[j]
-    if tok == ("P", "("):
-        end = _skip_parens(toks, j)
-        # Subqueries ((SELECT ...) / (WITH ...)) are walked by the outer table_refs loop.
-        # Any other parenthesized FROM/JOIN item is a parenthesized table expression or join
-        # (e.g. FROM (proj.ds.tbl CROSS JOIN UNNEST([1]))), so inspect its leading item(s) directly.
-        if not (j + 1 < end - 1 and toks[j + 1][0] == "WORD" and toks[j + 1][1].upper() in ("SELECT", "WITH")):
-            k = _parse_item(toks, j + 1, idents, refs)
-            while k < end - 1 and toks[k] == ("P", ","):
-                k = _parse_item(toks, k + 1, idents, refs)
-        j = end
-    elif tok[0] == "WORD" and tok[1].upper() == "UNNEST" and j + 1 < len(toks) and toks[j + 1] == ("P", "("):
-        j = _skip_parens(toks, j + 1)
-    elif tok[0] in ("ID", "WORD"):
-        parts = [_resolve(tok, idents)]
-        j += 1
-        while j + 1 < len(toks) and toks[j] == ("P", ".") and toks[j + 1][0] in ("ID", "WORD"):
-            parts.append(_resolve(toks[j + 1], idents))
-            j += 2
-        if j < len(toks) and toks[j] == ("P", "("):
-            raise GuardError("table functions are not allowed")
-        refs.append(".".join(parts))
-    else:
-        return j
-    j = _skip_optional_alias(toks, j)
-    return _skip_from_modifiers(toks, j)
+def _is_word(tok, *words):
+    return tok is not None and tok[0] == "WORD" and tok[1].upper() in words
 
 
 def table_refs(text, idents):
-    """Collects table references in FROM/JOIN positions, including comma-separated FROM lists.
+    """Collects every table reference of the query: each item of every FROM clause (the first one, the ones after a
+    comma and the ones after JOIN, at any nesting depth, including parenthesized joins) and each TABLE argument.
 
-    FROM inside EXTRACT(part FROM expr) and in IS [NOT] DISTINCT FROM is not a table position."""
+    The walk keeps one frame per open parenthesis or bracket. A frame is "in FROM" from its FROM keyword until a
+    keyword that ends the clause (_FROM_CLAUSE_END) or a pipe operator; while it is, every comma and every JOIN is
+    followed by a FROM item. When in doubt the walk reads a name as a table (and the allowlist then refuses it), so
+    a query the walk misreads is rejected rather than run.
+
+    FROM inside EXTRACT(part FROM expr) and in IS [NOT] DISTINCT FROM is not a table position. Raises GuardError for
+    a function call in a FROM item (table functions) and for unbalanced parentheses."""
     toks = _tokens(text)
     refs = []
-    stack = []
-    for i, tok in enumerate(toks):
+    # frame: [kind, in_from, expect_item]; kind is "top", "paren", "extract" or "bracket"
+    stack = [["top", False, False]]
+    i = 0
+    n = len(toks)
+    while i < n:
+        tok = toks[i]
+        frame = stack[-1]
+        prev = toks[i - 1] if i > 0 else None
+        nxt = toks[i + 1] if i + 1 < n else None
         if tok == ("P", "("):
-            prev = toks[i - 1] if i > 0 else None
-            stack.append("extract" if prev and prev[0] == "WORD" and prev[1].upper() == "EXTRACT" else "paren")
+            if frame[2]:
+                # A parenthesized FROM item: a subquery ((SELECT ...), (WITH ...), (FROM ... |> ...)) or a parenthesized
+                # join such as (a JOIN b ON ...), whose first token is itself a FROM item.
+                frame[2] = False
+                subquery = _is_word(nxt, "SELECT", "WITH", "FROM")
+                stack.append(["paren", not subquery, not subquery])
+            else:
+                stack.append(["extract" if _is_word(prev, "EXTRACT") else "paren", False, False])
+            i += 1
             continue
-        if tok == ("P", ")"):
-            if stack:
-                stack.pop()
+        if tok == ("P", "["):
+            if frame[2]:
+                raise GuardError("unexpected token in a FROM clause")
+            stack.append(["bracket", False, False])
+            i += 1
             continue
-        if tok[0] != "WORD" or tok[1].upper() not in ("FROM", "JOIN"):
+        if tok in (("P", ")"), ("P", "]")):
+            if len(stack) == 1:
+                raise GuardError("unbalanced parentheses")
+            stack.pop()
+            i += 1
             continue
-        if tok[1].upper() == "FROM":
-            if stack and stack[-1] == "extract":
+        if tok == ("P", ","):
+            frame[2] = frame[1]
+            i += 1
+            continue
+        if tok == ("P", "|") and nxt == ("P", ">"):
+            frame[1] = frame[2] = False      # pipe operator: the FROM clause before it has ended
+            i += 2
+            continue
+        # A word right after the dot of a path is a field name, whatever it spells: a.limit, payload.from and
+        # t.join are fields (JSON columns have any field), not the keywords that begin or end a FROM clause.
+        field = (prev == ("P", ".") and i >= 2
+                 and (toks[i - 2][0] in ("ID", "WORD") or toks[i - 2] in (("P", ")"), ("P", "]"))))
+        if tok[0] == "WORD" and not field:
+            word = tok[1].upper()
+            if word == "FROM":
+                if frame[0] == "extract" or (_is_word(prev, "DISTINCT") and i >= 2
+                                             and _is_word(toks[i - 2], "IS", "NOT")):
+                    i += 1
+                    continue
+                frame[1] = frame[2] = True
+                i += 1
                 continue
-            prev = toks[i - 1] if i > 0 else None
-            if prev and prev[0] == "WORD" and prev[1].upper() == "DISTINCT":
+            if word == "JOIN":
+                frame[1] = frame[2] = True
+                i += 1
                 continue
-        j = _parse_item(toks, i + 1, idents, refs)
-        while j < len(toks) and toks[j] == ("P", ","):
-            j = _parse_item(toks, j + 1, idents, refs)
+            if word == "WITH" and _is_word(nxt, "OFFSET"):
+                frame[2] = False
+                i += 2
+                continue
+            if word in _FROM_CLAUSE_END:
+                frame[1] = frame[2] = False
+                i += 1
+                continue
+            if word == "TABLE" and nxt is not None and (
+                    nxt[0] == "ID" or (nxt[0] == "WORD" and i + 2 < n and toks[i + 2] == ("P", "."))):
+                parts, i = _path(toks, i + 1, idents)   # TABLE project.dataset.table (argument of a function)
+                refs.append(".".join(parts))
+                continue
+            if frame[2] and word == "UNNEST" and nxt == ("P", "("):
+                frame[2] = False
+                i += 1
+                continue
+        if frame[2] and tok[0] in ("ID", "WORD") and not field:
+            frame[2] = False
+            parts, i = _path(toks, i, idents)
+            if i < n and toks[i] == ("P", "("):
+                raise GuardError("table functions are not allowed")
+            if i + 1 < n and toks[i][0] in ("ID", "WORD") and toks[i + 1] == ("P", "."):
+                # "name other.dotted.name": the first name was not the table (for example GRAPH project.dataset.graph).
+                raise GuardError("unexpected name after a table reference")
+            refs.append(".".join(parts))
+            continue
+        if frame[2] and not (tok[0] == "WORD" and not field):
+            # After FROM, JOIN or a comma of a FROM clause comes a name, "(" or UNNEST(. Anything else is not read
+            # as "no table here": the query is refused.
+            raise GuardError("unexpected token in a FROM clause")
+        frame[2] = False
+        i += 1
+    if len(stack) != 1:
+        raise GuardError("unbalanced parentheses")
     return refs
+
+
+def check_routines(text, idents):
+    """Refuses calls of functions with a dotted name (dataset.fn(...), project.dataset.fn(...)): user-defined and
+    remote functions. Built-in namespaces (BUILTIN_FUNCTION_NAMESPACES, optionally behind SAFE.) are allowed."""
+    toks = _tokens(text)
+    i = 0
+    n = len(toks)
+    while i < n:
+        tok = toks[i]
+        if tok[0] not in ("ID", "WORD") or (i > 0 and toks[i - 1] == ("P", ".")):
+            i += 1
+            continue
+        parts, j = _path(toks, i, idents)
+        if j < n and toks[j] == ("P", "("):
+            # A backtick identifier can hold the whole dotted name (`project.dataset.fn`), so split the joined text.
+            names = [p.upper() for p in ".".join(parts).split(".") if p]
+            if names and names[0] == "SAFE":
+                names = names[1:]
+            if len(names) > 2 or (len(names) == 2 and names[0] not in BUILTIN_FUNCTION_NAMESPACES):
+                raise GuardError("user-defined and remote functions are not allowed")
+        i = max(j, i + 1)
 
 
 def check_ref(ref, allowlist, default_project):
@@ -293,6 +318,11 @@ def guard_sql(sql, allowlist, default_project):
     if len(sql) > 20000:
         raise GuardError("query too long")
     text, idents = strip_sql(sql)
+    # Outside string literals, comments and backtick identifiers GoogleSQL is plain ASCII. Other characters (no-break
+    # or zero-width spaces, control characters) could separate tokens for BigQuery but not for this guard, or the
+    # reverse.
+    if re.search(r"[^\x09\x0a\x0d\x20-\x7e]", text):
+        raise GuardError("unsupported character outside string literals")
     body = text.strip()
     while body.endswith(";"):
         body = body[:-1].rstrip()
@@ -312,10 +342,85 @@ def guard_sql(sql, allowlist, default_project):
         raise GuardError("region-qualified INFORMATION_SCHEMA is not allowed")
     for ref in table_refs(text, idents):
         check_ref(ref, allow, default_project)
+    check_routines(text, idents)
+    # Escape sequences in a backtick identifier can spell the dots of a table path (`project\x2edataset\x2etable`),
+    # which the checks above read as one name.
+    if any("\\" in ident for ident in idents):
+        raise GuardError("escape sequences in identifiers are not allowed")
     cleaned = sql.strip()
     while cleaned.endswith(";"):
         cleaned = cleaned[:-1].rstrip()
     return cleaned
+
+
+# ---------------------------------------------------------------------------
+# Second control: what BigQuery itself resolves (dry run)
+# ---------------------------------------------------------------------------
+
+_SAFE_REF = re.compile(r"\A[A-Za-z0-9_\-]+(\.[A-Za-z0-9_\-*]+){1,2}\Z")
+# BigQuery lists at most this many referenced tables for one statement; a longer list may be incomplete.
+DRY_RUN_TABLE_LIST_LIMIT = 50
+
+
+def direct_refs(sql, default_project):
+    """(project, dataset, table) of every table the statement names itself, as guard_sql reads it (CTE names and
+    INFORMATION_SCHEMA views are not tables of a dataset and are left out)."""
+    text, idents = strip_sql(sql)
+    out = []
+    for ref in table_refs(text, idents):
+        parts = [p for p in ref.split(".") if p]
+        if "information_schema" in [p.lower() for p in parts]:
+            continue
+        if len(parts) == 2:
+            parts = [default_project] + parts
+        if len(parts) == 3 and tuple(parts) not in out:
+            out.append(tuple(parts))
+    return out
+
+
+def verify_dry_run(ctx, sql, allowlist, max_bytes):
+    """Runs the statement as a BigQuery dry run (nothing is read or billed) and checks what BigQuery resolved, not
+    what the text looks like: the statement is a single SELECT, every table and routine it reads is in an allowed
+    dataset, and it stays under the byte limit. Raises GuardError when a rule is broken and GcpError when the dry
+    run itself fails (the statement is then not run either).
+
+    A view in an allowed dataset may read tables elsewhere: an administrator made that view part of the allowed
+    data. Such a table is accepted only when a dry run of the allowed view alone names it too, so a table the
+    statement reaches by any other way is refused."""
+    plan = ctx.gcp.dry_run_query(sql, quota_project=ctx.quota_project, module="analyst")
+    if plan.get("statementType") != "SELECT":
+        raise GuardError("BigQuery reads the statement as %s, not SELECT" % (plan.get("statementType") or "unknown"))
+    allow = {(p.lower(), d) for p, d in allowlist}
+
+    def outside(items):
+        return [item for item in items if (item[0].lower(), item[1]) not in allow]
+
+    tables, routines = outside(plan.get("tables") or []), outside(plan.get("routines") or [])
+    if tables or routines:
+        seen_tables, seen_routines = set(), set()
+        for ref in direct_refs(sql, ctx.quota_project):
+            if (ref[0].lower(), ref[1]) not in allow or not _SAFE_REF.match(".".join(ref)):
+                continue
+            try:
+                own = ctx.gcp.dry_run_query("SELECT 1 FROM `%s` LIMIT 0" % ".".join(ref),
+                                            quota_project=ctx.quota_project, module="analyst")
+            except GcpError:
+                continue
+            seen_tables.update(own.get("tables") or [])
+            seen_routines.update(own.get("routines") or [])
+        tables = [t for t in tables if t not in seen_tables]
+        routines = [r for r in routines if r not in seen_routines]
+    if tables:
+        raise GuardError("BigQuery resolves table %s outside the allowed datasets" % ".".join(tables[0]))
+    if routines:
+        raise GuardError("BigQuery resolves routine %s outside the allowed datasets" % ".".join(routines[0]))
+    if len(plan.get("tables") or []) >= DRY_RUN_TABLE_LIST_LIMIT:
+        # A list this long may be cut short by BigQuery, so "everything is allowed" cannot be concluded from it.
+        raise GuardError("the statement reads too many tables to verify")
+    if int(plan.get("bytes") or 0) > int(max_bytes):
+        raise GcpError("cost_limit", message="the query would process %d bytes (limit %d)" % (
+            int(plan.get("bytes") or 0), int(max_bytes)))
+    return plan
 
 
 # ---------------------------------------------------------------------------
@@ -647,10 +752,17 @@ def chat(ctx):
             result["durationMs"] = int((time.monotonic() - started) * 1000)
             return result
         try:
+            # Second control after the text guard: BigQuery's own reading of the statement (dry run, nothing read).
+            verify_dry_run(ctx, sql, allow, int(analyst_cfg["max_bytes_billed"]))
             res = ctx.gcp.query(sql, {}, quota_project=ctx.quota_project, module="analyst",
                                 max_bytes=int(analyst_cfg["max_bytes_billed"]), max_rows=max_rows + 1)
             last_error = None
             break
+        except GuardError as err:
+            LOG.warning("analyst dry run rejected query reason=%s", err)
+            result.update({"answer": msgs["guard"], "sql": "", "chart": None})
+            result["durationMs"] = int((time.monotonic() - started) * 1000)
+            return result
         except GcpError as err:
             last_error = err
             LOG.info("analyst query attempt=%d failed kind=%s", attempt, err.kind)

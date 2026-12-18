@@ -2419,7 +2419,7 @@ export function accessMembers(ctx = {}, editable = true) {
       tone: 'warning',
       title: t('IAP access could not be read'),
       text: g.error === 'denied'
-        ? t('The dashboard service account needs IAP Policy Admin (roles/iap.admin) on this project. Deploy again or grant the role.')
+        ? t('The dashboard service account needs IAP Policy Admin (roles/iap.admin) on the IAP-protected service. Deploy again or grant the role.')
         : t('Try again in a moment.'),
     }) : null;
     const detail = h('div', { class: 'access-method-detail', hidden: !wasOpen && !g.error },

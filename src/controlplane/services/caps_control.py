@@ -25,7 +25,7 @@ import re
 from .. import caps_client, config, timeutil
 from ..caps_client import CapsApiError, CapsClient
 from ..httpkit import ApiError
-from . import caps_governance, caps_groups, caps_usage, governance
+from . import caps_governance, caps_groups, caps_usage, governance, pricing_sync
 from .base import parse_rfc3339, to_int
 
 LOG = logging.getLogger("controlplane.caps_control")
@@ -69,10 +69,10 @@ ENDPOINTS = (
 
 VALID_SERVICES = frozenset(("antigravity", "gemini_platform", "gemini_enterprise"))
 VALID_CAP_ACTIONS = frozenset(("hard_cap", "notify"))
-CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
-GROUP_ID_RE = re.compile(r"^[a-z][a-z0-9-]{1,62}$")
-MODEL_REF_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._@\-/*?:]{0,199}$")
-POLICY_VALUE_RE = re.compile(r"^publishers/[^/]+/models/([^/:]+)(?::[a-z]+)?$", re.IGNORECASE)
+CURRENCY_RE = re.compile(r"^[A-Z]{3}\Z")
+GROUP_ID_RE = re.compile(r"^[a-z][a-z0-9-]{1,62}\Z")
+MODEL_REF_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._@\-/*?:]{0,199}\Z")
+POLICY_VALUE_RE = re.compile(r"^publishers/[^/]+/models/([^/:]+)(?::[a-z]+)?\Z", re.IGNORECASE)
 MAX_CAP_AMOUNT = 1e9
 MAX_RULE_MODELS = 200
 WARNING_THRESHOLD_PCT = 80.0
@@ -389,6 +389,174 @@ def _build_project_drilldown(pid, drill_entry, all_groups, user_groups_map):
         "users": proj_users,
         "groups": proj_groups,
     }
+
+
+def _fx_rate_from_usd(ctx, currency):
+    """Returns USD -> currency exchange rate (> 0), 1.0 for USD, or None when unknown."""
+    cur = str(currency or "USD").strip().upper()
+    if cur == "USD":
+        return 1.0
+    try:
+        info = pricing_sync.fx_rate(ctx, cur)
+    except Exception:  # pylint: disable=broad-except
+        return None
+    if isinstance(info, dict):
+        rate = _float_or_none(info.get("rate"))
+        if rate is not None and rate > 0:
+            return rate
+    return None
+
+
+def _convert_currency(amount, from_ccy, to_ccy, rate_map):
+    """Converts `amount` from `from_ccy` to `to_ccy` via USD rates in `rate_map`, or returns None if unavailable."""
+    if amount is None:
+        return None
+    src = str(from_ccy or "USD").strip().upper()
+    dst = str(to_ccy or "USD").strip().upper()
+    if src == dst:
+        return float(amount)
+    r_src = rate_map.get(src)
+    r_dst = rate_map.get(dst)
+    if r_src is None or r_dst is None or r_src <= 0 or r_dst <= 0:
+        return None
+    return (float(amount) / r_src) * r_dst
+
+
+def _project_spend_currency(raw_row, row, facts_currency, is_custom_range):
+    """Determines the currency of `row['spent']` and any direct USD spend from `iam_deny_cap.current_spend_usd`."""
+    if is_custom_range:
+        return facts_currency, None
+    raw = raw_row if isinstance(raw_row, dict) else {}
+    iam = raw.get("iam_deny_cap") if isinstance(raw.get("iam_deny_cap"), dict) else None
+    configured = raw.get("configured") if isinstance(raw.get("configured"), dict) else None
+    if iam is not None:
+        spend_usd = _float_or_none(iam.get("current_spend_usd"))
+        if _float_or_none(iam.get("current_spend")) is not None:
+            iam_cur = iam.get("currency") or (configured or {}).get("currency") or row.get("currency") or facts_currency
+            return str(iam_cur).strip().upper(), spend_usd
+        if spend_usd is not None:
+            return "USD", spend_usd
+    return facts_currency, None
+
+
+def _summarize_project_currencies(ctx, projects, by_pid, projects_data, policy_data, is_custom_range):
+    """Resolves response summary currency and computes FX-normalized or currency-separated totals (DEF-01).
+
+    Never raw-sums mixed currencies (e.g. USD + KRW) under an arbitrary currency symbol.
+    """
+    billing_ccy = str(projects_data.get("billing_currency") or "").strip().upper() or None
+    policy_ccy = str(policy_data.get("currency") or "").strip().upper() or None
+    facts_ccy = billing_ccy or policy_ccy or "USD"
+
+    row_meta = []
+    cap_ccys = set()
+    spend_ccys = set()
+    explicit_ccys = set()
+    for p in projects:
+        raw = by_pid.get(p["projectId"])
+        p_cur = str(p["currency"]).strip().upper() if p.get("currency") else None
+        if p_cur:
+            explicit_ccys.add(p_cur)
+        cap_ccy = p_cur or facts_ccy
+        spent_ccy, spent_usd = _project_spend_currency(raw, p, facts_ccy, is_custom_range)
+        if p["hasCap"] and p["amount"] is not None:
+            cap_ccys.add(cap_ccy)
+        if p["spent"] is not None and p["spent"] > 0:
+            spend_ccys.add(spent_ccy)
+        if is_custom_range and p_cur and spent_ccy != p_cur:
+            p["spentCurrency"] = spent_ccy
+        row_meta.append((p, cap_ccy, spent_ccy, spent_usd))
+
+    active_ccys = cap_ccys | spend_ccys
+    multi_currency = len(active_ccys) > 1
+
+    if billing_ccy:
+        currency = billing_ccy
+    elif len(active_ccys) == 1:
+        currency = next(iter(active_ccys))
+    elif not active_ccys:
+        if len(explicit_ccys) == 1:
+            currency = next(iter(explicit_ccys))
+        else:
+            currency = policy_ccy or "USD"
+    else:
+        currency = policy_ccy or "USD"
+
+    totals_by_currency = {}
+    for c in sorted(active_ccys):
+        totals_by_currency[c] = {
+            "budget": round(sum(p["amount"] for p, cc, _, _ in row_meta
+                                if p["hasCap"] and p["amount"] is not None and cc == c), 2),
+            "spent": round(sum(p["spent"] for p, _, sc, _ in row_meta
+                               if p["spent"] is not None and sc == c), 2),
+            "cappedSpent": round(sum(p["spent"] for p, _, sc, _ in row_meta
+                                     if p["hasCap"] and p["spent"] is not None and sc == c), 2),
+            "capped": sum(1 for p, cc, _, _ in row_meta if p["hasCap"] and p["amount"] is not None and cc == c),
+        }
+
+    fx_converted = False
+    fx_rates = None
+    if not multi_currency:
+        total_budget = round(sum(p["amount"] for p in projects if p["hasCap"] and p["amount"] is not None), 2)
+        total_spent = round(sum(p["spent"] for p in projects if p["spent"] is not None), 2)
+        capped_spent = round(sum(p["spent"] for p in projects if p["hasCap"] and p["spent"] is not None), 2)
+    else:
+        needed = active_ccys | {currency}
+        rate_map = {c: _fx_rate_from_usd(ctx, c) for c in sorted(needed)}
+        missing = sorted(c for c in needed if rate_map.get(c) is None)
+
+        def _conv_spend(p, sc, spent_usd):
+            val = p["spent"]
+            if val is None:
+                return 0.0
+            if val == 0:
+                return 0.0
+            conv = _convert_currency(val, sc, currency, rate_map)
+            if conv is not None:
+                return conv
+            if currency == "USD" and spent_usd is not None:
+                return spent_usd
+            return None
+
+        budget_vals = [
+            _convert_currency(p["amount"], cc, currency, rate_map)
+            for p, cc, _, _ in row_meta if p["hasCap"] and p["amount"] is not None
+        ]
+        spent_vals = [_conv_spend(p, sc, su) for p, _, sc, su in row_meta if p["spent"] is not None]
+        capped_spent_vals = [
+            _conv_spend(p, sc, su) for p, _, sc, su in row_meta if p["hasCap"] and p["spent"] is not None
+        ]
+
+        budget_ok = all(v is not None for v in budget_vals)
+        spent_ok = all(v is not None for v in spent_vals)
+        capped_spent_ok = budget_ok and all(v is not None for v in capped_spent_vals)
+
+        total_budget = round(sum(budget_vals), 2) if budget_ok else None
+        total_spent = round(sum(spent_vals), 2) if spent_ok else None
+        capped_spent = round(sum(capped_spent_vals), 2) if capped_spent_ok else None
+
+        if not missing:
+            fx_converted = True
+            fx_rates = {c: rate_map[c] for c in sorted(rate_map) if c != "USD" and rate_map[c] is not None}
+        else:
+            ctx.warn(
+                "pricing:fx",
+                "fx_unavailable",
+                "Project caps span multiple currencies (%s) without exchange rates for %s; totals are separated by currency."
+                % (", ".join(sorted(active_ccys)), ", ".join(missing)),
+            )
+
+    summary_extra = {
+        "totalBudget": total_budget,
+        "totalSpent": total_spent,
+        "cappedSpent": capped_spent,
+        "multiCurrency": multi_currency,
+        "fxConverted": fx_converted,
+        "totalsByCurrency": totals_by_currency,
+    }
+    if fx_rates:
+        summary_extra["fxRates"] = fx_rates
+    return currency, summary_extra
 
 
 def _project_cap_row(pid, raw_row, hub_project, drilldown=None, is_custom_range=False):
@@ -867,24 +1035,18 @@ def project_caps(ctx):
         for pid in ordered_pids
     ]
 
-    currency = str(
-        projects_data.get("billing_currency")
-        or next(
-            (
-                (r.get("configured") or {}).get("currency") or (r.get("iam_deny_cap") or {}).get("currency")
-                for r in by_pid.values()
-                if isinstance(r, dict)
-                and ((r.get("configured") or {}).get("currency") or (r.get("iam_deny_cap") or {}).get("currency"))
-            ),
-            None,
-        )
-        or policy_data.get("currency")
-        or "USD"
-    ).strip().upper()
-
-    total_budget = round(sum(p["amount"] for p in projects if p["hasCap"] and p["amount"] is not None), 2)
-    total_spent = round(sum(p["spent"] for p in projects if p["spent"] is not None), 2)
+    currency, currency_summary = _summarize_project_currencies(
+        ctx, projects, by_pid, projects_data, policy_data, has_custom,
+    )
     trends = _build_governance_trends(facts_rows, start_date, end_date, zone, project_rows=projects)
+
+    summary = {
+        "total": len(projects),
+        "capped": sum(1 for p in projects if p["hasCap"]),
+        "paused": sum(1 for p in projects if p["paused"]),
+        "warning": sum(1 for p in projects if p["state"] == "warning"),
+    }
+    summary.update(currency_summary)
 
     return {
         "currency": currency,
@@ -897,14 +1059,7 @@ def project_caps(ctx):
         },
         "projects": projects,
         "trends": trends,
-        "summary": {
-            "total": len(projects),
-            "capped": sum(1 for p in projects if p["hasCap"]),
-            "paused": sum(1 for p in projects if p["paused"]),
-            "warning": sum(1 for p in projects if p["state"] == "warning"),
-            "totalBudget": total_budget,
-            "totalSpent": total_spent,
-        },
+        "summary": summary,
     }
 
 
