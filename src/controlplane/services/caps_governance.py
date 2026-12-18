@@ -764,13 +764,39 @@ def is_service_account(email):
     return isinstance(email, str) and email.endswith(".gserviceaccount.com") and "@" in email
 
 
+def _all_blocked_services(row):
+    """Union of global blocked_services, project-scoped blocked_projects values, and effective_blocked_services."""
+    seen = []
+    for s in (row.get("blocked_services") or ()):
+        if isinstance(s, str) and s not in seen:
+            seen.append(s)
+    bp = row.get("blocked_projects")
+    if isinstance(bp, dict):
+        for proj in sorted(bp):
+            for s in (bp.get(proj) or ()):
+                if isinstance(s, str) and s not in seen:
+                    seen.append(s)
+    for s in (row.get("effective_blocked_services") or ()):
+        if isinstance(s, str) and s not in seen:
+            seen.append(s)
+    return seen
+
+
 def caps_row_view(row):
     """The Caps state of one /v1/caps/users row for the Users pages: {"state", "capsStatus", "restoreAt",
-    "blockedServices", "enforcementStatus"}; state follows caps_state (no row: allowed, nothing caps the person)."""
+    "blockedServices", "blockedProjects", "enforcementStatus"}; state follows caps_state (no row: allowed, nothing
+    caps the person)."""
     row = row if isinstance(row, dict) else {}
+    bp = row.get("blocked_projects")
+    blocked_projects = {
+        str(p): [s for s in svcs if isinstance(s, str)]
+        for p, svcs in bp.items()
+        if isinstance(p, str) and isinstance(svcs, list) and any(isinstance(s, str) for s in svcs)
+    } if isinstance(bp, dict) else {}
     return {"state": caps_state(row) if row else EA, "capsStatus": row.get("status") or ("active" if not row else None),
             "restoreAt": row.get("restore_at"),
-            "blockedServices": [s for s in row.get("blocked_services") or [] if isinstance(s, str)],
+            "blockedServices": _all_blocked_services(row),
+            "blockedProjects": blocked_projects,
             "enforcementStatus": row.get("enforcement_status"), "restorePropagation": _restore_propagation(row)}
 
 
@@ -3075,12 +3101,34 @@ _CAPS_ACTIONS = {"suspend": "block", "block": "disallow", "restore": "restore"}
 
 
 def _uids(emails):
-    return [uid_for(str(e).lower()) for e in emails or [] if isinstance(e, str)]
+    """Converts person emails / workforce principals to control-plane UIDs, excluding service accounts (DEF-04)."""
+    out = []
+    for e in emails or []:
+        if not isinstance(e, str):
+            continue
+        key = identity.person_key(e)
+        if key is not None:
+            out.append(uid_for(key))
+    return out
 
 
 def map_enforce_result(data, trigger, audit_logged):
-    """A Caps EnforceResult in the shape of the local enforce endpoint (plan lists hold uids)."""
+    """A Caps EnforceResult in the shape of the local enforce endpoint (plan lists hold person uids)."""
     plan = data.get("plan") if isinstance(data.get("plan"), dict) else {}
+    changes = []
+    for c in data.get("changes") or []:
+        if not isinstance(c, dict):
+            continue
+        key = identity.person_key(c.get("email"))
+        if key is None:
+            continue
+        changes.append({
+            "email": key,
+            "uid": uid_for(key),
+            "action": _CAPS_ACTIONS.get(c.get("action"), c.get("action")),
+            "status": c.get("status"),
+            "message": c.get("message") or "",
+        })
     out = {"mode": data.get("mode") or "apply", "executed": bool(data.get("executed")),
            "result": data.get("result"), "trigger": trigger, "backend": data.get("backend"),
            "plan": {"aborted": bool(plan.get("aborted")), "abortReason": plan.get("abort_reason"),
@@ -3090,9 +3138,7 @@ def map_enforce_result(data, trigger, audit_logged):
                     "deferredBlocks": _uids(plan.get("deferred")), "capacityHeld": _uids(plan.get("capacity_held")),
                     "changeBudget": plan.get("change_budget")},
            "gates": [g for g in data.get("gates") or [] if isinstance(g, dict)],
-           "changes": [{"email": c.get("email"), "uid": uid_for(str(c.get("email") or "").lower()),
-                        "action": _CAPS_ACTIONS.get(c.get("action"), c.get("action")), "status": c.get("status"),
-                        "message": c.get("message") or ""} for c in data.get("changes") or [] if isinstance(c, dict)],
+           "changes": changes,
            "auditLogged": audit_logged, "webhookSent": False, "via": SOURCE}
     if data.get("result") == "job_started":
         job = data.get("job") if isinstance(data.get("job"), dict) else {}

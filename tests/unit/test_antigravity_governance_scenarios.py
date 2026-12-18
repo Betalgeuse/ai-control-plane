@@ -905,9 +905,9 @@ class DrillDownCustomRangeAndPerfScenarioTest(ScenarioBase):
             overlapped["yes"] = True
             return {"checked": True, "missingLocations": [], "enabledLocations": ["global"]}
 
-        def signaling_compute(ctx):
+        def signaling_compute(ctx, *args, **kwargs):
             started.set()
-            return orig_compute(ctx)
+            return orig_compute(ctx, *args, **kwargs)
 
         with mock.patch.object(caps_governance, "compute_status", side_effect=signaling_compute), \
              mock.patch.object(governance, "dev_tools_logging_status", side_effect=slow_meta):

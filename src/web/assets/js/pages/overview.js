@@ -464,35 +464,57 @@ function governanceCenter(ctx, nav) {
     });
     if (isNum(totals.estimatedCost) && totals.estimatedCost > totalUserSpent) totalUserSpent = Number(totals.estimatedCost);
 
-    const projBudget = cappedProjects.reduce((acc, p) => acc + Number(p.amount || 0), 0);
-    const projSpent = cappedProjects.reduce((acc, p) => acc + (isNum(p.spent) ? Number(p.spent) : 0), 0);
+    const projMultiUnconverted = Boolean(projSummary.multiCurrency && !projSummary.fxConverted);
+    const projByCcy = projSummary.totalsByCurrency && typeof projSummary.totalsByCurrency === 'object' ? projSummary.totalsByCurrency : null;
+    const projBudget = isNum(projSummary.totalBudget) ? Number(projSummary.totalBudget)
+      : (projMultiUnconverted ? 0 : cappedProjects.reduce((acc, p) => acc + Number(p.amount || 0), 0));
+    const projSpent = isNum(projSummary.cappedSpent) ? Number(projSummary.cappedSpent)
+      : (projMultiUnconverted ? 0 : cappedProjects.reduce((acc, p) => acc + (isNum(p.spent) ? Number(p.spent) : 0), 0));
     const projPaused = Number(projSummary.paused || 0);
     const projTotal = Number(projSummary.total || projects.length || 0);
 
     // ---- Panel A: budget gauges
-    const gaugeBlock = ({ title, ico, pct, over, remaining, spent, cap, caption, unlimited, unlimitedText, cta }) => {
+    const gaugeBlock = ({
+      title, ico, pct, over, remaining, spent, cap, caption, unlimited, unlimitedText, cta, multiCcyCaps,
+    }) => {
       const tone = toneOf(pct, over);
-      return h('div', { class: ['gv-gauge', unlimited ? 'is-unlimited' : `tone-${tone}`] },
+      return h('div', { class: ['gv-gauge', unlimited || multiCcyCaps ? 'is-unlimited' : `tone-${tone}`] },
         h('div', { class: 'gv-gauge-head' }, icon(ico, { size: 14 }), h('span', null, title)),
         ringGauge({
-          pct: unlimited ? 0 : pct,
-          tone,
-          unlimited,
-          center: unlimited ? t('Unlimited') : pctText(pct),
-          centerSub: unlimited ? t('No cap set') : (over ? t('over cap') : t('used')),
+          pct: unlimited || multiCcyCaps ? 0 : pct,
+          tone: multiCcyCaps ? 'neutral' : tone,
+          unlimited: unlimited || Boolean(multiCcyCaps),
+          center: multiCcyCaps ? t('Multi') : (unlimited ? t('Unlimited') : pctText(pct)),
+          centerSub: multiCcyCaps ? t('by currency') : (unlimited ? t('No cap set') : (over ? t('over cap') : t('used'))),
         }),
-        unlimited
+        multiCcyCaps
           ? h('div', { class: 'gv-gauge-facts' },
-            h('div', { class: 'gv-gauge-main' }, h('span', { class: 'gv-gauge-k' }, t('Current spend')), moneyCount(fmt.currency(spent, ccy), 'gv-gauge-v')),
-            h('div', { class: 'gv-gauge-cap' }, unlimitedText),
-            cta || null)
-          : h('div', { class: 'gv-gauge-facts' },
-            h('div', { class: 'gv-gauge-main' },
-              h('span', { class: 'gv-gauge-k' }, over ? t('Over by') : t('Remaining')),
-              moneyCount(fmt.currency(Math.abs(remaining), ccy), ['gv-gauge-v', over ? 'is-danger' : ''])),
-            h('div', { class: 'gv-gauge-cap tabular' }, `${fmt.currency(spent, ccy)} / ${fmt.currency(cap, ccy)}`),
-            h('div', { class: 'gv-gauge-caption' }, caption)));
+            h('div', { class: 'gv-gauge-main' }, h('span', { class: 'gv-gauge-k' }, t('Current spend')),
+              moneyCount(multiCcyCaps.spentText, 'gv-gauge-v')),
+            h('div', { class: 'gv-gauge-cap tabular' }, multiCcyCaps.capsText),
+            h('div', { class: 'gv-gauge-caption' }, caption))
+          : (unlimited
+            ? h('div', { class: 'gv-gauge-facts' },
+              h('div', { class: 'gv-gauge-main' }, h('span', { class: 'gv-gauge-k' }, t('Current spend')), moneyCount(fmt.currency(spent, ccy), 'gv-gauge-v')),
+              h('div', { class: 'gv-gauge-cap' }, unlimitedText),
+              cta || null)
+            : h('div', { class: 'gv-gauge-facts' },
+              h('div', { class: 'gv-gauge-main' },
+                h('span', { class: 'gv-gauge-k' }, over ? t('Over by') : t('Remaining')),
+                moneyCount(fmt.currency(Math.abs(remaining), ccy), ['gv-gauge-v', over ? 'is-danger' : ''])),
+              h('div', { class: 'gv-gauge-cap tabular' }, `${fmt.currency(spent, ccy)} / ${fmt.currency(cap, ccy)}`),
+              h('div', { class: 'gv-gauge-caption' }, caption))));
     };
+
+    const projMultiCcyCaps = projMultiUnconverted && projByCcy ? (() => {
+      const entries = Object.entries(projByCcy).sort(([a], [b]) => (a === ccy ? -1 : (b === ccy ? 1 : a.localeCompare(b))));
+      const caps = entries.filter(([, v]) => v && isNum(v.budget) && v.budget > 0).map(([k, v]) => fmt.currency(v.budget, k));
+      const spends = entries.filter(([, v]) => v && isNum(v.spent) && (v.spent > 0 || (isNum(v.capped) && v.capped > 0))).map(([k, v]) => fmt.currency(v.spent, k));
+      return {
+        spentText: isNum(projSummary.totalSpent) ? fmt.currency(projSummary.totalSpent, ccy) : (spends.join(' \u00b7 ') || DASH),
+        capsText: caps.length ? t('Multi-currency caps: {caps}', { caps: caps.join(' + ') }) : t('Multi-currency workspace (FX rate unavailable)'),
+      };
+    })() : null;
 
     const userPct = totalUserBudget > 0 ? (totalUserSpent / totalUserBudget) * 100 : 0;
     const projPct = projBudget > 0 ? (projSpent / projBudget) * 100 : 0;
@@ -519,6 +541,7 @@ function governanceCenter(ctx, nav) {
           remaining: projBudget - projSpent,
           spent: projBudget > 0 ? projSpent : (trends ? Number(trends.totals.cost || 0) : Number(projSummary.totalSpent || 0)),
           cap: projBudget,
+          multiCcyCaps: projMultiCcyCaps,
           caption: cappedProjects.length <= 2
             ? cappedProjects.map((p) => p.projectId).join(', ')
             : t('{capped} of {total} projects capped', { capped: fmt.int(cappedProjects.length), total: fmt.int(projTotal) }),

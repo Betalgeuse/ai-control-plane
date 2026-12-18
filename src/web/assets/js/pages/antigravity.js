@@ -3540,10 +3540,25 @@ function scopeToolbar(...children) {
   return h('div', { class: 'row wrap' }, ...children);
 }
 
+function createScopedReloadSignal(parentSignal) {
+  let current = null;
+  return () => {
+    if (current) current.abort();
+    const ac = new AbortController();
+    current = ac;
+    if (parentSignal) {
+      if (parentSignal.aborted) ac.abort();
+      else parentSignal.addEventListener('abort', () => ac.abort(), { once: true });
+    }
+    return ac.signal;
+  };
+}
+
 function policyUsersPanel(ctx, policy) {
   const ccy = ccyOf(policy);
   const list = h('div');
   let status = null;
+  const nextSignal = createScopedReloadSignal(ctx.signal);
   const subCtx = { ...ctx, rerender: () => { rerenderFresh(ctx); reload(true); } };
   const emailIn = textInput({ type: 'email', placeholder: 'name@example.com', attrs: { 'aria-label': t('Email') } });
   const openFor = (email) => {
@@ -3561,7 +3576,8 @@ function policyUsersPanel(ctx, policy) {
     },
   });
   function reload(fresh = false) {
-    load(list, () => api.get('/api/v1/governance/antigravity/status', fresh ? { refresh: '1', fresh: '1' } : null, { signal: ctx.signal }), (res) => {
+    const sig = nextSignal();
+    load(list, () => api.get('/api/v1/governance/antigravity/status', fresh ? { refresh: '1', fresh: '1' } : null, { signal: sig }), (res) => {
       status = res.data || {};
       const users = (status.users || []).filter((u) => u && u.email);
       const capText = (u) => {
@@ -3586,7 +3602,7 @@ function policyUsersPanel(ctx, policy) {
         rows: users, pageSize: 8, searchKeys: ['email'], initialSort: { key: 'estimatedCost', dir: 'desc' },
         emptyText: t('No usage this period yet. Add a person above to set an individual cap.'),
       }));
-    });
+    }, { signal: sig });
   }
   reload();
   return h('div', { class: 'stack' },
@@ -3600,16 +3616,18 @@ function policyGroupsPanel(ctx, policy) {
   const list = h('div');
   let data = null;
   let status = null;
+  const nextSignal = createScopedReloadSignal(ctx.signal);
   const ctxForGroup = () => ({ ...(status || {}), policy: (data && data.policy) || policy });
   const open = (existing) => openGroupModal(ctx, ctxForGroup(), {
     existing, policy: (data && data.policy) || policy, iamGroups: (data && data.iamGroups) || [], onSaved: () => reload(),
   });
   const addBtn = button({ label: t('Add group cap'), icon: 'plus', variant: 'primary', onClick: () => open(null) });
   function reload() {
+    const sig = nextSignal();
     load(list, async () => {
       const [g, st] = await Promise.all([
-        api.get('/api/v1/governance/antigravity/groups', null, { signal: ctx.signal }),
-        status ? Promise.resolve(null) : api.get('/api/v1/governance/antigravity/status', null, { signal: ctx.signal }).catch(() => null),
+        api.get('/api/v1/governance/antigravity/groups', null, { signal: sig }),
+        status ? Promise.resolve(null) : api.get('/api/v1/governance/antigravity/status', null, { signal: sig }).catch(() => null),
       ]);
       if (st) status = st.data || {};
       return g;
@@ -3626,7 +3644,7 @@ function policyGroupsPanel(ctx, policy) {
         rows: groups, pageSize: 8, searchKeys: ['name', 'id'],
         emptyText: t('No group caps yet. Add a group to give a team a shared cap or a cap per member.'),
       }));
-    });
+    }, { signal: sig });
   }
   reload();
   return h('div', { class: 'stack' },
@@ -3638,9 +3656,11 @@ function policyGroupsPanel(ctx, policy) {
 function policyProjectsPanel(ctx, policy) {
   const ccy = ccyOf(policy);
   const list = h('div');
+  const nextSignal = createScopedReloadSignal(ctx.signal);
   const addBtn = button({ label: t('Add project hard cap'), icon: 'plus', variant: 'primary', onClick: () => openProjectCapModal(ctx, null, ccy, () => reload()) });
   function reload() {
-    load(list, () => api.get('/api/v1/governance/antigravity/project-caps', null, { signal: ctx.signal }), (res) => {
+    const sig = nextSignal();
+    load(list, () => api.get('/api/v1/governance/antigravity/project-caps', null, { signal: sig }), (res) => {
       const d = res.data || {};
       const pccy = d.currency || ccy;
       const items = (Array.isArray(d.projects) ? d.projects : []).map((x) => normalizeProjectCapItem(x, pccy)).filter((x) => x.projectId);
@@ -3648,14 +3668,14 @@ function policyProjectsPanel(ctx, policy) {
         columns: [
           { key: 'projectId', label: t('Project'), render: (p) => h('span', { class: 'cell-mono' }, p.projectId) },
           { key: 'amount', label: t('Hard cap'), align: 'num', render: (p) => (p.hasCap ? fmt.currency(p.amount, p.currency) : h('span', { class: 'muted' }, t('No cap'))), value: (p) => p.amount },
-          { key: 'spent', label: t('Spent this month'), align: 'num', render: (p) => fmt.currency(p.spent, p.currency), value: (p) => p.spent },
+          { key: 'spent', label: t('Spent this month'), align: 'num', render: (p) => fmt.currency(p.spent, p.spentCurrency || p.currency), value: (p) => p.spent },
           { key: 'state', label: t('Status'), render: (p) => projectCapStatusPill(p), value: (p) => p.state },
           { key: 'edit', label: '', render: (p) => button({ label: p.hasCap ? t('Edit') : t('Set cap'), size: 'sm', onClick: () => openProjectCapModal(ctx, p, pccy, () => reload()) }) },
         ],
         rows: items, pageSize: 8, searchKeys: ['projectId'],
         emptyText: t('No managed projects found.'),
       }));
-    });
+    }, { signal: sig });
   }
   reload();
   return h('div', { class: 'stack' },
@@ -4016,6 +4036,9 @@ async function editPolicy(ctx, policy) {
     h('div', { class: 'ag-pol-sec-body' }, ...children));
 
   /* ---- Scope tabs: default policy | per person | per group | per project ---- */
+  // Modal owns its own AbortController so background page rerenders never abort in-modal list reloads (DEF-02).
+  const modalAbort = new AbortController();
+  const modalCtx = { ...ctx, signal: modalAbort.signal };
   const scopePanels = { default: null, users: null, groups: null, projects: null };
   const scopeHost = h('div', { class: 'stack' });
   const basicPanel = h('div', { class: 'stack' });
@@ -4026,8 +4049,8 @@ async function editPolicy(ctx, policy) {
       scopeNote.textContent = t('Default caps apply to everyone without a group or individual cap. The reset schedule set here applies to every cap.');
     } else {
       if (!scopePanels[key]) {
-        scopePanels[key] = key === 'users' ? policyUsersPanel(ctx, policy)
-          : key === 'groups' ? policyGroupsPanel(ctx, policy) : policyProjectsPanel(ctx, policy);
+        scopePanels[key] = key === 'users' ? policyUsersPanel(modalCtx, policy)
+          : key === 'groups' ? policyGroupsPanel(modalCtx, policy) : policyProjectsPanel(modalCtx, policy);
       }
       mount(scopeHost, scopePanels[key]);
       scopeNote.textContent = t('Changes in this tab are saved from each row. They reset on the schedule of the default policy: {reset}', { reset: resetText(policy) });
@@ -4050,6 +4073,7 @@ async function editPolicy(ctx, policy) {
     onClose: () => {
       clearTimeout(previewTimer);
       if (previewAbort) previewAbort.abort();
+      modalAbort.abort();
     },
   });
   append(basicPanel, [
@@ -6310,6 +6334,7 @@ function normalizeProjectCapItem(raw, defaultCcy) {
     releasing,
     action: hasCap ? (p.action || 'hard_cap') : null,
     currency: p.currency || defaultCcy || 'USD',
+    spentCurrency: p.spentCurrency || null,
     services,
     topModels,
     users,
@@ -6739,11 +6764,52 @@ function projectCapsTabSection(ctx, s) {
     const totalCount = isNum(sum.total) ? sum.total : items.length;
     const cappedCount = isNum(sum.capped) ? sum.capped : items.filter((x) => x.hasCap).length;
     const pausedCount = isNum(sum.paused) ? sum.paused : items.filter((x) => x.paused || x.state === 'paused').length;
-    const totalBudget = isNum(sum.totalBudget) ? sum.totalBudget : items.reduce((acc, x) => acc + (x.hasCap && isNum(x.amount) ? x.amount : 0), 0);
-    const totalSpent = isNum(sum.totalSpent) ? sum.totalSpent : items.reduce((acc, x) => acc + (isNum(x.spent) ? x.spent : 0), 0);
-    const cappedSpent = items.reduce((acc, x) => acc + (x.hasCap && isNum(x.spent) ? x.spent : 0), 0);
-    const budgetPct = totalBudget > 0 ? (cappedSpent / totalBudget) * 100 : null;
+    const multiCcy = Boolean(sum.multiCurrency);
+    const fxConv = Boolean(sum.fxConverted);
+    const byCcy = sum.totalsByCurrency && typeof sum.totalsByCurrency === 'object' ? sum.totalsByCurrency : null;
+    const mixedUnconverted = multiCcy && !fxConv;
+    const totalBudget = isNum(sum.totalBudget) ? sum.totalBudget
+      : (mixedUnconverted ? null : items.reduce((acc, x) => acc + (x.hasCap && isNum(x.amount) ? x.amount : 0), 0));
+    const totalSpent = isNum(sum.totalSpent) ? sum.totalSpent
+      : (mixedUnconverted ? null : items.reduce((acc, x) => acc + (isNum(x.spent) ? x.spent : 0), 0));
+    const cappedSpent = isNum(sum.cappedSpent) ? sum.cappedSpent
+      : (mixedUnconverted ? null : items.reduce((acc, x) => acc + (x.hasCap && isNum(x.spent) ? x.spent : 0), 0));
+    const budgetPct = !mixedUnconverted && isNum(totalBudget) && totalBudget > 0 && isNum(cappedSpent)
+      ? (cappedSpent / totalBudget) * 100 : null;
     const budgetTone = budgetPct === null ? 'neutral' : (budgetPct >= 100 ? 'danger' : (budgetPct >= 80 ? 'warn' : 'emerald'));
+
+    let budgetKpiVal;
+    let budgetKpiSub;
+    if (mixedUnconverted && byCcy) {
+      const entries = Object.entries(byCcy).sort(([a], [b]) => (a === ccy ? -1 : (b === ccy ? 1 : a.localeCompare(b))));
+      const spentParts = entries
+        .filter(([, v]) => v && isNum(v.spent) && (v.spent > 0 || (isNum(v.capped) && v.capped > 0)))
+        .map(([k, v]) => fmt.currency(v.spent, k));
+      const budgetParts = entries
+        .filter(([, v]) => v && isNum(v.budget) && v.budget > 0)
+        .map(([k, v]) => fmt.currency(v.budget, k));
+      budgetKpiVal = isNum(totalSpent) ? fmt.currency(totalSpent, ccy) : (spentParts.join(' \u00b7 ') || DASH);
+      budgetKpiSub = activeRng
+        ? `${activeRng.start} ~ ${activeRng.end}`
+        : (budgetParts.length
+          ? t('Multi-currency caps: {caps}', { caps: budgetParts.join(' + ') })
+          : t('Multi-currency workspace (FX rate unavailable)'));
+    } else {
+      const shownBudget = isNum(totalBudget) ? totalBudget : 0;
+      const shownSpent = isNum(totalSpent) ? totalSpent : 0;
+      const shownCappedSpent = isNum(cappedSpent) ? cappedSpent : 0;
+      budgetKpiVal = fmt.currency(shownBudget > 0 && !activeRng ? shownCappedSpent : shownSpent, ccy);
+      if (activeRng) {
+        budgetKpiSub = `${activeRng.start} ~ ${activeRng.end}`;
+      } else if (shownBudget > 0) {
+        const baseSub = t('of {cap} hard cap \u00b7 all projects {total}', {
+          cap: fmt.currency(shownBudget, ccy), total: fmt.currency(shownSpent, ccy),
+        });
+        budgetKpiSub = fxConv ? `${baseSub} \u00b7 ${t('FX converted to {currency}', { currency: ccy })}` : baseSub;
+      } else {
+        budgetKpiSub = t('No monthly hard cap budget set');
+      }
+    }
 
     const kpis = h('div', { class: 'ag-kpi-grid' },
       agKpi({
@@ -6764,12 +6830,8 @@ function projectCapsTabSection(ctx, s) {
       agKpi({
         index: 3, iconName: 'dollar', tone: budgetTone === 'neutral' ? 'violet' : budgetTone,
         label: activeRng ? t('Spend in selected range') : t('Monthly spend vs budget'),
-        value: fmt.currency(totalBudget > 0 && !activeRng ? cappedSpent : totalSpent, ccy),
-        sub: activeRng
-          ? `${activeRng.start} ~ ${activeRng.end}`
-          : (totalBudget > 0
-            ? t('of {cap} hard cap \u00b7 all projects {total}', { cap: fmt.currency(totalBudget, ccy), total: fmt.currency(totalSpent, ccy) })
-            : t('No monthly hard cap budget set')),
+        value: budgetKpiVal,
+        sub: budgetKpiSub,
         extra: !activeRng && budgetPct !== null ? agRing(budgetPct, budgetTone, agPctText(budgetPct), 'sm') : null,
       }));
 
@@ -6795,6 +6857,7 @@ function projectCapsTabSection(ctx, s) {
       const sorted = [...items].sort((a, b) => (((a.state in order) ? order[a.state] : 5) - ((b.state in order) ? order[b.state] : 5)) || (b.utilizationPct - a.utilizationPct));
       gridEl = h('div', { class: 'ag-pcard-grid' }, sorted.map((p, i) => {
         const pCcy = p.currency || ccy;
+        const pSpentCcy = p.spentCurrency || pCcy;
         const isPaused = p.paused || p.state === 'paused';
         const isProv = p.state === 'provisioning';
         const pct = p.hasCap && isNum(p.amount) ? p.utilizationPct : 0;
@@ -6869,7 +6932,7 @@ function projectCapsTabSection(ctx, s) {
             h('div', { class: 'ag-pcard-stats' },
               h('div', { class: 'ag-pcard-stat' },
                 h('span', { class: 'ag-pcard-stat-label' }, activeRng ? t('Spend in range') : t('Spent this month')),
-                h('span', { class: 'ag-pcard-stat-val' }, fmt.currency(p.spent, pCcy))),
+                h('span', { class: 'ag-pcard-stat-val' }, fmt.currency(p.spent, pSpentCcy))),
               h('div', { class: 'ag-pcard-stat' },
                 h('span', { class: 'ag-pcard-stat-label' }, p.hasCap ? t('Monthly hard cap') : t('Hard cap')),
                 h('span', { class: ['ag-pcard-stat-val', p.hasCap ? '' : 'muted'] }, p.hasCap && isNum(p.amount) ? fmt.currency(p.amount, pCcy) : t('Uncapped'))),

@@ -29,9 +29,16 @@ function utilTone(pct) {
   return 'success';
 }
 
-function untilText(iso) {
+export function untilText(iso, refIso = null) {
   if (!iso) return DASH;
-  const ms = new Date(iso).getTime() - Date.now();
+  const targetMs = new Date(iso).getTime();
+  if (!Number.isFinite(targetMs)) return DASH;
+  let refMs = Date.now();
+  if (refIso !== null && refIso !== undefined && refIso !== '') {
+    const parsedRef = typeof refIso === 'number' ? refIso : new Date(refIso).getTime();
+    if (Number.isFinite(parsedRef)) refMs = parsedRef;
+  }
+  const ms = targetMs - refMs;
   if (!Number.isFinite(ms)) return DASH;
   if (ms <= 0) return t('now');
   const hrs = Math.floor(ms / 3600000);
@@ -111,6 +118,8 @@ function renderPage(ctx, body, d, asOf) {
   const nextRefill = pools.map((p) => p.next_reset).filter(Boolean).sort()[0] || null;
   const maxUtil = pools.reduce((m, p) => (isNum(p.utilization_pct) && p.utilization_pct > m ? p.utilization_pct : m), 0);
 
+  const refTime = asOf || d.asOf || null;
+
   if (asOf) {
     body.append(banner({ tone: 'info', iconName: 'clock', title: t('Point-in-time view: {time}', { time: fmt.dateTime(asOf) }), text: t('Pool usage and refill clocks as they were at that moment. Press Now to return to live data.') }));
   }
@@ -118,7 +127,7 @@ function renderPage(ctx, body, d, asOf) {
   body.append(h('div', { class: 'kpi-grid' },
     kpi({ label: t('Highest pool usage'), value: pools.length ? `${fmt.num(maxUtil, 2)}%` : DASH, tip: t('Highest utilization among all pools (usage of the active windows / weekly limit).'), icon: 'gauge', tone: utilTone(maxUtil) === 'success' ? null : utilTone(maxUtil) }),
     kpi({ label: t('Active pools'), value: fmt.int(active.length), meta: t('{n} pools in {p} projects', { n: pools.length, p: projects.length }), icon: 'layers' }),
-    kpi({ label: t('Next refill'), value: nextRefill ? untilText(nextRefill) : DASH, meta: nextRefill ? fmt.dateTime(nextRefill) : t('No active window'), icon: 'clock' }),
+    kpi({ label: t('Next refill'), value: nextRefill ? untilText(nextRefill, refTime) : DASH, meta: nextRefill ? fmt.dateTime(nextRefill) : t('No active window'), icon: 'clock' }),
     kpi({ label: t('Pools at risk'), value: fmt.int(s.at_risk_pools || 0), tip: t('Pools that will run out before their next refill at the current burn rate.'), icon: 'alert-triangle', tone: (s.at_risk_pools || 0) > 0 ? 'danger' : null })));
 
   body.append(policyCard(d.policy));
@@ -127,9 +136,9 @@ function renderPage(ctx, body, d, asOf) {
     body.append(card({ body: emptyState({ icon: 'gauge', title: t('No WTU pool found'), body: t('No managed project publishes Gemini Enterprise WTU quota metrics yet. They appear after developers use Antigravity with a Gemini Enterprise license.') }) }));
   } else {
     const grid = h('div', { class: 'grid' });
-    pools.forEach((p) => { const c = poolCard(p); c.classList.add('span-6'); grid.append(c); });
+    pools.forEach((p) => { const c = poolCard(p, refTime); c.classList.add('span-6'); grid.append(c); });
     body.append(grid);
-    body.append(refillCard(pools));
+    body.append(refillCard(pools, refTime));
   }
 
   if ((s.unreadable_projects || []).length) {
@@ -173,7 +182,7 @@ function policyCard(pol) {
   });
 }
 
-function poolCard(p) {
+function poolCard(p, refTime = null) {
   const pct = p.utilization_pct;
   const tone = utilTone(pct);
   const title = h('div', { class: 'row wrap' },
@@ -188,7 +197,7 @@ function poolCard(p) {
       h('span', { class: 'muted' }, `${fmt.compact(p.usage_wtu)} / ${fmt.compact(p.limit_wtu)} WTU`)),
     progress(isNum(pct) ? pct / 100 : 0, tone === 'success' ? 'success' : tone));
   const details = kv([
-    [t('Next refill'), p.next_reset ? `${fmt.dateTime(p.next_reset)} (${untilText(p.next_reset)})` : (p.last_window_ended_at ? t('Fully refilled since {time}', { time: fmt.dateTime(p.last_window_ended_at) }) : DASH)],
+    [t('Next refill'), p.next_reset ? `${fmt.dateTime(p.next_reset)} (${untilText(p.next_reset, refTime)})` : (p.last_window_ended_at ? t('Fully refilled since {time}', { time: fmt.dateTime(p.last_window_ended_at) }) : DASH)],
     [t('Fully refilled at'), p.full_refill_at ? fmt.dateTime(p.full_refill_at) : DASH],
     [t('Burn rate'), isNum(p.burn_rate_wtu_per_hour) ? t('{n} WTU / hour', { n: fmt.compact(p.burn_rate_wtu_per_hour) }) : DASH],
     [t('Runs out at'), p.projected_exhaustion_at ? fmt.dateTime(p.projected_exhaustion_at) : t('Not within 2 weeks')],
@@ -198,7 +207,7 @@ function poolCard(p) {
   return card({ title, body: h('div', { class: 'stack' }, bar, details), source: `discoveryengine.googleapis.com/quota/ratev2/${p.tier_metric || ''}` });
 }
 
-function refillCard(pools) {
+function refillCard(pools, refTime = null) {
   // Tiny entries (a few dozen WTU) come from the short helper call Antigravity makes when a session starts; they are left
   // out so the schedule shows the amounts that matter.
   const rows = pools.flatMap((p) => (p.refill_schedule || []).filter((r) => r.wtu >= 1000).map((r) => ({ ...r, project: p.project, location: p.location, edition: p.edition })));
@@ -208,7 +217,7 @@ function refillCard(pools) {
     body: dataTable({
       columns: [
         { key: 'at', label: t('Refill at'), render: (r) => fmt.dateTime(r.at), value: (r) => r.at },
-        { key: 'in', label: t('In'), render: (r) => untilText(r.at), value: (r) => r.at },
+        { key: 'in', label: t('In'), render: (r) => untilText(r.at, refTime), value: (r) => r.at },
         { key: 'wtu', label: t('WTU returned'), align: 'num', format: fmt.int },
         { key: 'project', label: t('Project'), render: (r) => h('span', { class: 'cell-mono' }, r.project) },
         { key: 'location', label: t('Location') },

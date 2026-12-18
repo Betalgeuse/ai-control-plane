@@ -627,6 +627,7 @@ export function skeleton(kind = 'block', height) {
 
 /** Render async content into a target with skeleton + structured error handling. */
 export async function load(target, fetcher, render, { skeletonKind = 'block', height, signal } = {}) {
+  if (signal && signal.aborted) return null;
   mount(target, skeleton(skeletonKind, height));
   try {
     const res = await fetcher();
