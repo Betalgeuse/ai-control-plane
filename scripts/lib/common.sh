@@ -967,12 +967,15 @@ preflight_project_state() {
 # and any other one is reported as "could not be verified".
 preflight_region() {
   local project="$1" region="$2" list="" count nearest=""
-  list="$(gcloud run regions list --project "$project" --format='value(locationId)' 2>/dev/null \
+  # Prompts off and stdin closed. Live finding: on a project where run.googleapis.com is not enabled this command asks
+  # "Would you like to enable and retry? (y/N)" and waits; with stderr discarded the question would be invisible.
+  list="$(CLOUDSDK_CORE_DISABLE_PROMPTS=1 gcloud run regions list --project "$project" --format='value(locationId)' 2>/dev/null </dev/null \
     | tr -d '\r' | grep -E '^[a-z]+-[a-z]+[0-9]+$' || true)"
   count="$(printf '%s\n' "$list" | sed '/^$/d' | wc -l | tr -d '[:space:]')"
   if [[ "$count" -ge 5 ]]; then
     if printf '%s\n' "$list" | grep -qx "$region"; then
       info "[OK]   리전 ${region}: Cloud Run 사용 가능"
+      REGION_VERIFIED=1
       return 0
     fi
     nearest="$(python3 -c '
@@ -991,6 +994,41 @@ print(", ".join(difflib.get_close_matches(sys.argv[1], sys.argv[2].split(), n=3,
   guide_unverified "리전 '${region}' 이(가) Cloud Run 리전인지 확인하지 못했습니다(리전 목록 조회 실패, 이 릴리스가 아는 목록에도 없음). 오타라면 2단계(버킷 생성)에서 멈춥니다." \
     "gcloud run regions list --project ${project} --format='value(locationId)'"
   return 0
+}
+
+# confirm_region_after_enable PROJECT REGION: a real install only, right after the APIs were enabled. A region the
+# read-only check could not confirm (new project: Cloud Run API was still off, and the name is not in the list this
+# release knows) is checked against the live list before the first regional resource (the settings bucket) is created.
+# Live finding: the list keeps answering "API not enabled" for a while after the API is enabled, so it is read for up
+# to ~90 seconds. Still unreadable: the install goes on (never blocked from a list that may be out of date).
+REGION_VERIFIED=0
+confirm_region_after_enable() {
+  local project="$1" region="$2" list="" count=0 nearest="" try
+  [[ "${DRY_RUN:-0}" == "1" || "$REGION_VERIFIED" == "1" ]] && return 0
+  [[ " ${ACP_KNOWN_RUN_REGIONS} " == *" ${region} "* ]] && return 0
+  for try in 1 2 3 4 5 6 7 8 9; do
+    list="$(CLOUDSDK_CORE_DISABLE_PROMPTS=1 gcloud run regions list --project "$project" --format='value(locationId)' 2>/dev/null </dev/null \
+      | tr -d '\r' | grep -E '^[a-z]+-[a-z]+[0-9]+$' || true)"
+    count="$(printf '%s\n' "$list" | sed '/^$/d' | wc -l | tr -d '[:space:]')"
+    [[ "$count" -ge 5 ]] && break
+    sleep 10
+  done
+  if [[ "$count" -lt 5 ]]; then
+    warn "region '${region}' could not be confirmed (the Cloud Run region list is still unreadable); continuing [한국어] 리전 '${region}' 을(를) 확인하지 못했습니다(Cloud Run 리전 목록을 아직 읽을 수 없음). 오타라면 다음 단계(버킷 생성)에서 멈춥니다."
+    return 0
+  fi
+  if printf '%s\n' "$list" | grep -qx "$region"; then
+    REGION_VERIFIED=1
+    return 0
+  fi
+  nearest="$(python3 -c '
+import difflib, sys
+print(", ".join(difflib.get_close_matches(sys.argv[1], sys.argv[2].split(), n=3, cutoff=0.6)))' "$region" "$(printf '%s ' $list)" 2>/dev/null || true)"
+  guide_block region_unavailable "region ${region} is not offered by Cloud Run in ${project}" "project=${project}" \
+    "region=${region}" "nearest=${nearest}" "suggest_region=${nearest%%,*}"
+  guide_stopped_by_blockers
+  die "region '${region}' is not a Cloud Run region of project ${project}${nearest:+ (closest: ${nearest})}. No regional resource was created; re-run with a region of: gcloud run regions list --project ${project}
+   [한국어 안내] '${region}' 은(는) 이 프로젝트에서 Cloud Run 을 쓸 수 있는 리전이 아닙니다(오타 또는 미지원 리전)${nearest:+. 비슷한 리전: ${nearest}}. 리전 리소스는 아직 만들지 않았습니다. 같은 명령의 --region 값을 고쳐 다시 실행하세요. 사용 가능한 리전: gcloud run regions list --project ${project}"
 }
 
 # preflight_linked_projects HUB_PROJECT ACCOUNT RUNTIME_SA LINKED_CSV
@@ -3280,11 +3318,15 @@ ensure_ai_log_sink() {
         --description "AI audit logs routed for AI Control Plane" "${project}:${dataset}"
     elif ! bq --project_id "$project" --location "$location" mk --dataset \
         --description "AI audit logs routed for AI Control Plane" "${project}:${dataset}" 2>"$mk_err"; then
-      cat "$mk_err" >&2
-      rm -f "$mk_err"
-      die "could not create the BigQuery dataset ${project}:${dataset} in ${location} (see the error above). Nothing was created in another location. If ${location} is not a BigQuery location or an organization policy refuses it, re-run with --dataset-location <allowed BigQuery location>.
+      if grep -qi "already exists" "$mk_err"; then
+        info "dataset ${project}:${dataset} already exists (reusing)"
+      else
+        cat "$mk_err" >&2
+        rm -f "$mk_err"
+        die "could not create the BigQuery dataset ${project}:${dataset} in ${location} (see the error above). Nothing was created in another location. If ${location} is not a BigQuery location or an organization policy refuses it, re-run with --dataset-location <allowed BigQuery location>.
   [한국어 안내] BigQuery 데이터세트 ${project}:${dataset} 를 ${location} 에 만들지 못했습니다(위 오류 참고). 다른 위치(US 등)에 대신 만들지 않았습니다. ${location} 이(가) BigQuery 위치가 아니거나 조직 정책(gcp.resourceLocations)이 막는다면 --dataset-location <허용된 BigQuery 위치> 를 붙여 다시 실행하세요.
    확인: bq --project_id ${project} --location ${location} mk --dataset ${project}:${dataset}_probe (만든 뒤 bq rm -d 로 삭제) / gcloud org-policies describe gcp.resourceLocations --project ${project} --effective"
+      fi
     fi
     rm -f "$mk_err"
   fi

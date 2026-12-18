@@ -968,7 +968,8 @@ class EndToEndPreflightTest(Harness):
 
     def preflight(self, *args, **extra):
         self.write_bin("bq", '#!/bin/sh\necho "bq $*" >> "$FAKE_GCLOUD_LOG"\nexit 1\n')
-        env = self.env(CAPS_ALLOW_LOOPBACK_HTTP="1", ACP_RETRY_SLEEP="0", PROJECT_NUMBER=None, **extra)
+        env = self.env(CAPS_ALLOW_LOOPBACK_HTTP="1", CAPS_API_KEY="gcpai_test_preflight_key",
+                       ACP_RETRY_SLEEP="0", PROJECT_NUMBER=None, **extra)
         for old in os.listdir(self.tmp.name):
             if old.startswith("install-report-"):
                 os.remove(os.path.join(self.tmp.name, old))

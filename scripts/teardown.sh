@@ -36,6 +36,7 @@
 #   -y, --yes               do not ask for the project id (required when there is no terminal: CI, pipes)
 #   -h, --help              show this help
 set -euo pipefail
+export CLOUDSDK_CORE_DISABLE_PROMPTS=1
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=lib/common.sh

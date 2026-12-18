@@ -26,6 +26,7 @@
 #   --service-name NAME     dashboard service name; the sink is NAME-ai-logs (default: ai-control-plane)
 #   --dry-run               print what would change and change nothing
 set -euo pipefail
+export CLOUDSDK_CORE_DISABLE_PROMPTS=1
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export INSTALL_GUIDE_REPORT_DIR="${INSTALL_GUIDE_REPORT_DIR:-$PWD}"
@@ -62,7 +63,7 @@ while [[ $# -gt 0 ]]; do
     --log-prompts) LOG_PROMPTS=true; shift ;;
     --no-log-prompts) LOG_PROMPTS=false; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
-    -h|--help) usage 0 ;;
+    -h|--help) GUIDE_SKIP_REPORT=1; usage 0 ;;
     *) echo "unknown argument: $1" >&2; usage 2 ;;
   esac
 done

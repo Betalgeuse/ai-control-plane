@@ -30,6 +30,7 @@
 # deploy.PROJECT_ID.env next to the scripts; a later run (or scripts/deploy.sh --project PROJECT_ID) keeps them
 # unless a flag gives a new value. Run with --help for every option.
 set -euo pipefail
+export CLOUDSDK_CORE_DISABLE_PROMPTS=1
 # The install report (install-report-YYYYMMDD-HHMM.md) goes to the directory this command was started from.
 export INSTALL_GUIDE_REPORT_DIR="${INSTALL_GUIDE_REPORT_DIR:-$PWD}"
 

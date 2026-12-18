@@ -154,7 +154,12 @@ CATALOG = {
         "impact": ("해당 API 없이 설치할 수 없습니다.", "The product cannot be installed without these APIs."),
         "owner": "org_policy_admin",
         "actions": [
-            "# 조직 정책 관리자: 이 프로젝트에서만 아래 API 를 허용 (기존 허용 목록은 상속)",
+            "# 방법 A (조직 정책이 금지 목록(deniedValues)이거나 이 프로젝트 전체 예외, 권장):",
+            "cat > services-exception.yaml <<'YAML'\nname: projects/{project}/policies/{api_constraint}\nspec:\n"
+            "  rules:\n  - allowAll: true\nYAML\n"
+            "gcloud org-policies set-policy services-exception.yaml",
+            "# 방법 B (상위 조직이 허용 목록(allowedValues) 방식일 때만 — 기존 허용 목록 상속 + 아래 API 추가. "
+            "주의(실환경 확인): 금지 목록 정책에 쓰면 아래 API 외 모든 API 가 차단됩니다):",
             "cat > services-exception.yaml <<'YAML'\nname: projects/{project}/policies/{api_constraint}\nspec:\n"
             "  inheritFromParent: true\n  rules:\n  - values:\n      allowedValues:\n{apis_yaml}\nYAML\n"
             "gcloud org-policies set-policy services-exception.yaml",
@@ -281,6 +286,39 @@ CATALOG = {
         "verify": ["# 재실행 출력에 'Caps API key accepted (GET /v1/caps/policy: HTTP 200)' 가 보이면 OK"],
         "rerun_extra": ["--rotate-caps-api-key"],
     },
+    "caps_api_key_missing": {
+        "title": ("Caps API 키 없음", "No Caps API key"),
+        "cause": ("대시보드가 Caps API 를 호출할 키가 없습니다: Secret Manager '{secret}' 에 키가 없고, --caps-api-project 도 "
+                  "CAPS_API_KEY 도 주지 않았습니다.",
+                  "The dashboard has no Caps API key: the secret '{secret}' holds none and neither --caps-api-project nor "
+                  "CAPS_API_KEY was given."),
+        "impact": ("설치가 'Caps API key' 단계에서 멈춥니다.", "The install stops at the 'Caps API key' step."),
+        "owner": "installer",
+        "actions": [
+            "# 재실행 명령에 --caps-api-project <Caps API 를 설치한 프로젝트 ID> 를 붙이세요 (설치가 키를 발급해 저장합니다)",
+            "# 그 프로젝트의 gcp-ai-usage-caps-api-bootstrap-key 시크릿 읽기 권한(roles/secretmanager.secretAccessor)이 필요합니다",
+            "# 또는 이미 발급받은 키가 있으면: export CAPS_API_KEY=<키> 후 같은 명령을 다시 실행",
+        ],
+        "verify": ["gcloud secrets versions list {secret} --project {project} --filter='state=ENABLED' --format='value(name)'"
+                   "   # 설치 후 버전이 하나 이상 보이면 OK"],
+        "rerun_extra": ["--caps-api-project", "<CAPS_PROJECT>"],
+    },
+    "caps_bootstrap_unreadable": {
+        "title": ("Caps API 부트스트랩 키를 읽을 수 없음", "Caps API bootstrap key is not readable"),
+        "cause": ("설치 계정이 Caps API 프로젝트 '{caps_project}' 의 시크릿 '{secret}' 을 읽을 수 없어 대시보드용 키를 발급할 수 "
+                  "없습니다.",
+                  "The installer account cannot read the secret '{secret}' of the Caps API project '{caps_project}', so "
+                  "the dashboard's key cannot be issued."),
+        "impact": ("설치가 'Caps API key' 단계에서 멈춥니다.", "The install stops at the 'Caps API key' step."),
+        "owner": "project_owner",
+        "actions": [
+            "# Caps API 프로젝트 '{caps_project}' 의 소유자가 실행",
+            "gcloud secrets add-iam-policy-binding {secret} --project {caps_project} --member=\"{member}\" "
+            "--role=\"roles/secretmanager.secretAccessor\"",
+            "# 또는 이미 발급받은 키가 있으면: export CAPS_API_KEY=<키> 후 같은 명령을 다시 실행",
+        ],
+        "verify": ["gcloud secrets versions access latest --secret {secret} --project {caps_project} >/dev/null && echo OK"],
+    },
     "billing_disabled": {
         "title": ("결제 계정 미연결", "Billing is not enabled"),
         "cause": ("프로젝트 '{project}' 에 활성 결제 계정이 연결되어 있지 않습니다.",
@@ -392,7 +430,9 @@ CATALOG = {
             "# 방법 A (조직 정책 관리자): 설치 기간 동안 이 프로젝트만 예외 (설치 후 delete-policy 로 원복 가능)",
             "cat > sa-create-exception.yaml <<'YAML'\nname: projects/{project}/policies/iam.disableServiceAccountCreation\n"
             "spec:\n  rules:\n  - enforce: false\nYAML\ngcloud org-policies set-policy sa-create-exception.yaml",
-            "# 방법 B (서비스 계정을 만들 수 있는 관리자): 아래 계정을 같은 이름으로 미리 만들어 두면 설치가 그대로 재사용합니다",
+            "# 방법 B: 아래 계정이 같은 이름으로 이미 있으면 설치가 그대로 재사용합니다. 주의(실환경 확인): 이 정책이 강제된 동안에는 "
+            "프로젝트 소유자도 계정을 만들 수 없습니다(FAILED_PRECONDITION). 방법 A 로 예외를 둔 동안, 또는 정책이 태그 조건으로 "
+            "예외를 허용하는 경우에만 아래 명령이 성공합니다",
             "{sa_create_cmds}",
         ],
         "verify": ["gcloud org-policies describe iam.disableServiceAccountCreation --project {project} --effective",
@@ -715,6 +755,8 @@ _BUILD_URL_RE = re.compile(r"https://console\.cloud\.google\.com/cloud-build/bui
 
 RULES = [
     ("caps_api_key_rejected", re.compile(r"Caps API refused the key|invalid_api_key", re.I)),
+    ("caps_api_key_missing", re.compile(r"no Caps API key:", re.I)),
+    ("caps_bootstrap_unreadable", re.compile(r"cannot read gcp-ai-usage-caps-api-bootstrap-key in |cannot read \S+bootstrap\S* in \S+ as ", re.I)),
     ("caps_api_url_missing", re.compile(r"CAPS_API_BASE_URL is required", re.I)),
     ("existing_deployment_conflict", re.compile(r"already runs in .* and this run would change", re.I)),
     ("caps_api_unhealthy", re.compile(r"Caps API .*(not reachable|not healthy|reports status)", re.I)),
@@ -827,6 +869,11 @@ class _Fill(dict):
 
 def _derived(values: dict, gid: str = "") -> dict:
     v = dict(values)
+    if gid == "caps_api_key_missing":
+        v.setdefault("secret", "ai-control-plane-caps-api-key")
+    if gid == "caps_bootstrap_unreadable":
+        v.setdefault("secret", "gcp-ai-usage-caps-api-bootstrap-key")
+        v.setdefault("caps_project", "<CAPS_PROJECT>")
     v["id_hint"] = gid
     if v.get("account") and not v.get("member"):
         acct = v["account"]

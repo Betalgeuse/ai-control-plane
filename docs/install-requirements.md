@@ -312,18 +312,37 @@ ACP_REF=<릴리스 태그> bash <(curl -fsSL https://github.com/ldu1225/ai-contr
 
 ---
 
-## 12. 실환경 검증이 남은 항목
+## 12. 실환경 검증
+
+2026-12-18 임시 조직 프로젝트(검증 후 전부 삭제)에서 사전 점검과 실제 설치·재실행·삭제를 대조했습니다.
+
+### 실환경에서 확인한 항목
+
+| 시나리오 | 사전 점검 판정 | 실제 설치 결과 | 비고 |
+|---|---|---|---|
+| 기본 환경(DRS 활성) | 준비 완료 / DRS 자동 대응 | 성공(재실행 포함) | `allUsers` 바인딩 없음, `--no-invoker-iam-check` 적용 |
+| `gcp.resourceLocations` (`in:asia-northeast3-locations`) | 허용 밖 리전(`us-central1`) 및 `US` 데이터세트 중단(exit 2) | `--skip-preflight-blockers` 강행 시 실패, `asia-northeast3` 설치 성공 | 허용 밖 위치로 대체 생성 없음 |
+| `iam.disableServiceAccountCreation` | 계정 부재 시 중단(exit 2) | 강행 시 `FAILED_PRECONDITION` 실패; 방법 A 예외 YAML 적용 후 설치 성공 | 강제 중에는 프로젝트 소유자도 SA 생성 불가 확인(안내 문구 반영) |
+| `gcp.restrictServiceUsage` (`run.googleapis.com` 금지) | 중단(exit 2) | 강행 시 Cloud Run 배포 실패 | 금지 목록 정책에는 `allowAll: true`(방법 A) 사용 필요 실증·반영 |
+| `run.allowedIngress` (`internal` 전용) | 미지원 중단(exit 2) | 강행 시 7단계 Cloud Run 배포 `FAILED_PRECONDITION` 실패; 안내된 예외 YAML 적용 후 부분 실패 재실행 성공 | 멱등 재실행 확인 |
+| `gcp.restrictNonCmekServices` (CMEK 강제) | 미지원 중단(exit 2) | 강행 시 2단계 버킷 생성 `HTTPError 412` 실패; 안내된 예외 YAML 적용 후 사전 점검 통과 | 5개 서비스(AR·BQ·Run·Secret·Storage) 정확 감지 |
+| 결제 계정 미연결 | 사전 점검 중단(exit 2) | 설치 실행 시 결제 관리 권한이 있으면 활성 결제 계정 자동 연결 | 읽기 전용 사전 점검은 연결하지 않음 |
+| 없는 리전(`asia-northeast33`) | Run API 활성 시 즉시 중단(exit 2); 새 프로젝트(API 미활성)는 `[확인 불가]` 후 API 활성화 직후 `confirm_region_after_enable` 가 중단 | 리전 리소스(버킷) 0개 생성 상태에서 중단 | 유사 리전(`asia-northeast3` 등) 제시 |
+| 새 프로젝트 가상 터미널(PTY, 무입력) | 프롬프트 대기 0건, 읽기 전용 유지(`run`/`secretmanager` API 미활성 상태 유지) | 전체 설치 성공 | `CLOUDSDK_CORE_DISABLE_PROMPTS=1` 전역 적용으로 `gcloud run regions list`·`gcloud secrets describe` 행 제거 |
+| 최소 권한 SA 사칭 + `--grant-org-roles` | `--grant-org-roles` 무시 경고(한국어 병기), 설치 성공 | 성공 | ACP 는 조직 역할 불필요 |
+| `teardown.sh` 비대화형 가드 | `--dry-run` 성공, `--yes` 없이 비대화형 중단(exit 1), `--yes` 삭제 성공 | 일치 | |
+| Caps API 자동 업그레이드 소스 고정 | 고정 태그·커밋(`CAPS_UPGRADE_TAG`/`CAPS_UPGRADE_COMMIT`) 단위 테스트 고정 | — | `refs/heads/main` 제거 |
+
+### 실환경 검증이 남은 항목
 
 아래는 코드와 가짜 `gcloud` 단위 테스트로만 확인했고, 실제 제약 프로젝트에서의 확인이 남아 있습니다.
 
 - 조직에 속하지 않은 프로젝트에서 유효 조직 정책 조회가 빈 정책으로 응답하는지(오류면 `[확인 불가]` 로 보고됨)
-- `gcp.restrictServiceUsage`, `iam.managed.disableServiceAccountCreation`, `cloudbuild.disableCreateDefaultServiceAccount` 의
-  유효 정책 응답 형식
-- 커스텀 조직 정책·`iam.disableServiceAccountCreation` 거부 시 실제 오류 문구가 분류 규칙과 맞는지
-- dry-run 경계의 `spec`/`useExplicitDryRunSpec` 응답 형식
-- 서비스 계정 사칭 실행 시 `bq` 호출이 사칭 설정을 따르는지
+- 커스텀 조직 정책 위반 시 실제 오류 문구가 분류 규칙과 맞는지
+- VPC Service Controls 강제·dry-run 경계(`spec`/`useExplicitDryRunSpec`) 및 경계 간 로그 싱크 작성자 통과(조직 수준 경계 생성이 필요해 범위 밖)
 - 다른 조직의 연결 프로젝트에 도메인 제한 공유가 걸려 있을 때 바인딩 거부 문구
 - EU 멀티 리전 데이터세트가 `in:europe-locations` 에 포함되는지(현재는 `[주의]` 로 보고)
+- macOS bash 3.2 실기 검증(정적 테스트로 bash 4 전용 문법 부재만 확인)
 
 ---
 

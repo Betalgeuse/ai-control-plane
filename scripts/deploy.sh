@@ -93,6 +93,8 @@
 # viewers, linked projects, billing export, Caps API URL, ...) > defaults. A machine without the saved snapshot
 # therefore updates the existing dashboard in place instead of installing a second one.
 set -euo pipefail
+# Never let gcloud block on an invisible "(y/N)" prompt (e.g. "API not enabled, would you like to enable and retry?").
+export CLOUDSDK_CORE_DISABLE_PROMPTS=1
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # The install report goes to the directory the command was started from (install.sh passes it on).
@@ -202,7 +204,7 @@ while [[ $# -gt 0 ]]; do
     --preflight-only) PREFLIGHT_ONLY=1; DRY_RUN=1; shift ;;
     --report-format|--lang) need_arg "$@"; shift 2 ;;
     -y|--yes) shift ;;
-    -h|--help) usage 0 ;;
+    -h|--help) GUIDE_SKIP_REPORT=1; usage 0 ;;
     *) echo "unknown argument: $1" >&2; usage 2 ;;
   esac
 done
@@ -490,6 +492,10 @@ CAPS_API_BASE_URL="${CAPS_API_BASE_URL%/}"
 CAPS_API_PROJECT="$(normalize_project_id "${CAPS_API_PROJECT:-}")"
 CAPS_API_SERVICE="$(trim_ws "${CAPS_API_SERVICE:-gcp-ai-usage-caps-api}")"
 AUTO_UPGRADE_CAPS_API="$(trim_ws "${AUTO_UPGRADE_CAPS_API:-true}" | tr '[:upper:]' '[:lower:]')"
+# The Caps API release the hub auto-upgrade (maybe_upgrade_hub_caps_api) builds: a release tag AND the commit that tag
+# must be. Both are fixed in this file on purpose (no environment override): updating them is a reviewed change.
+readonly CAPS_UPGRADE_TAG="v1.6.3"
+readonly CAPS_UPGRADE_COMMIT="491bbfc6371ed86220d411fd56ce933eb64246e0"
 case "$(trim_ws "${ROTATE_CAPS_API_KEY:-0}" | tr '[:upper:]' '[:lower:]')" in
   1|true|yes) ROTATE_CAPS_API_KEY=1 ;;
   *) ROTATE_CAPS_API_KEY=0 ;;
@@ -681,7 +687,7 @@ valid_caps_api_url "$CAPS_API_BASE_URL" \
 [[ "$CAPS_API_SERVICE" =~ ^[a-z][a-z0-9-]{1,61}[a-z0-9]$ ]] \
   || die "CAPS_API_SERVICE '${CAPS_API_SERVICE}' must be the Cloud Run service name of the Caps API (default gcp-ai-usage-caps-api)"
 if [[ ${#IGNORED_FLAGS[@]} -gt 0 ]]; then
-  warn "ignored: ${IGNORED_FLAGS[*]} (enforcement runs in the Caps API: manage caps, enforcement mode and schedules there or on this dashboard's caps pages)"
+  warn "ignored: ${IGNORED_FLAGS[*]} (enforcement runs in the Caps API: manage caps, enforcement mode and schedules there or on this dashboard's caps pages) [한국어] 무시한 옵션: ${IGNORED_FLAGS[*]}. 집행(차단)은 Caps API 가 맡으므로 이 설치에는 필요 없습니다. 조직 역할이 필요하면 Caps API 설치 명령에 --grant-org-roles 를 붙이세요. 조치할 것은 없습니다."
 fi
 if [[ ${#LEGACY_ENFORCEMENT_KEYS[@]} -gt 0 ]]; then
   warn "ignored settings of the retired local enforcement engine: ${LEGACY_ENFORCEMENT_KEYS[*]} (enforcement runs in the Caps API; remove them from deploy.env or deploy.${PROJECT_ID}.env)"
@@ -945,12 +951,32 @@ fi
 if [[ "$PREFLIGHT_ONLY" == "1" ]]; then
   # Read-only check of Caps API key readiness when --caps-api-project is given and no stored key exists yet.
   if [[ -n "$CAPS_API_PROJECT" && "$CAPS_KEY_SOURCE" != "env" ]]; then
-    if gcloud secrets describe "$CAPS_KEY_SECRET_NAME" --project "$PROJECT_ID" >/dev/null 2>&1; then
+    if CLOUDSDK_CORE_DISABLE_PROMPTS=1 gcloud secrets describe "$CAPS_KEY_SECRET_NAME" --project "$PROJECT_ID" >/dev/null 2>&1 </dev/null; then
       info "Caps API key secret ${CAPS_KEY_SECRET_NAME} already exists in ${PROJECT_ID} (will be reused)"
-    elif gcloud secrets versions access latest --secret "$CAPS_BOOTSTRAP_SECRET" --project "$CAPS_API_PROJECT" >/dev/null 2>"$GCLOUD_ERR"; then
+    elif CLOUDSDK_CORE_DISABLE_PROMPTS=1 gcloud secrets versions access latest --secret "$CAPS_BOOTSTRAP_SECRET" --project "$CAPS_API_PROJECT" >/dev/null 2>"$GCLOUD_ERR" </dev/null; then
       info "Caps API bootstrap key (${CAPS_BOOTSTRAP_SECRET} in ${CAPS_API_PROJECT}) is readable; ready to issue ai-control-plane@${PROJECT_ID}"
     else
-      warn "cannot read ${CAPS_BOOTSTRAP_SECRET} in ${CAPS_API_PROJECT} as ${ACCOUNT}: grant roles/secretmanager.secretAccessor on that secret (or export CAPS_API_KEY) before installing"
+      # The install stops at exactly this read ("cannot read ... as ..."), so the read-only check reports a blocker,
+      # not a warning (live finding: the check said "ready" and the install then stopped at the key step).
+      guide_block caps_bootstrap_unreadable "cannot read ${CAPS_BOOTSTRAP_SECRET} in ${CAPS_API_PROJECT} as ${ACCOUNT}: $(tail -n 1 "$GCLOUD_ERR" 2>/dev/null | cut -c1-200)" \
+        "project=${PROJECT_ID}" "caps_project=${CAPS_API_PROJECT}" "secret=${CAPS_BOOTSTRAP_SECRET}" "member=$(caller_iam_member "$(caller_effective_account "$ACCOUNT")")"
+      preflight_stop "cannot read ${CAPS_BOOTSTRAP_SECRET} in ${CAPS_API_PROJECT} as ${ACCOUNT}: the install could not issue the dashboard's Caps API key
+   [한국어 안내] Caps API 프로젝트(${CAPS_API_PROJECT})의 부트스트랩 키 시크릿(${CAPS_BOOTSTRAP_SECRET})을 읽을 수 없어 대시보드용 Caps API 키를 발급할 수 없습니다. 그 프로젝트 소유자에게 아래 권한을 요청하거나, 이미 발급받은 키가 있으면 CAPS_API_KEY 환경 변수로 넘기세요.
+     gcloud secrets add-iam-policy-binding ${CAPS_BOOTSTRAP_SECRET} --project ${CAPS_API_PROJECT} --member=\"$(caller_iam_member "$(caller_effective_account "$ACCOUNT")")\" --role=\"roles/secretmanager.secretAccessor\"
+     확인: gcloud secrets versions access latest --secret ${CAPS_BOOTSTRAP_SECRET} --project ${CAPS_API_PROJECT} >/dev/null && echo OK"
+    fi
+  elif [[ -z "$CAPS_API_PROJECT" && "$CAPS_KEY_SOURCE" != "env" ]]; then
+    # No --caps-api-project and no CAPS_API_KEY: the install can only reuse a key already stored in this project.
+    if (umask 077; gcloud secrets versions access latest --secret "$CAPS_KEY_SECRET_NAME" --project "$PROJECT_ID" 2>/dev/null </dev/null | grep -q '^gcpai_'); then
+      info "Caps API key secret ${CAPS_KEY_SECRET_NAME} holds a key (will be reused)"
+    else
+      guide_block caps_api_key_missing "no Caps API key: ${CAPS_KEY_SECRET_NAME} holds none and neither --caps-api-project nor CAPS_API_KEY was given" \
+        "project=${PROJECT_ID}" "secret=${CAPS_KEY_SECRET_NAME}"
+      preflight_stop "no Caps API key: ${CAPS_KEY_SECRET_NAME} holds none yet and neither --caps-api-project nor CAPS_API_KEY was given, so the install would stop at the key step
+   [한국어 안내] 대시보드가 Caps API 를 호출할 키가 없습니다(Secret Manager ${CAPS_KEY_SECRET_NAME} 에 키 없음). 설치 명령에 Caps API 를 설치한 프로젝트를 알려 주면 설치가 키를 발급해 저장합니다.
+     - 조치: 같은 명령에 --caps-api-project <Caps API 를 설치한 프로젝트 ID> 를 붙여 다시 실행 (그 프로젝트의 ${CAPS_BOOTSTRAP_SECRET} 시크릿 읽기 권한 roles/secretmanager.secretAccessor 필요)
+     - 또는: 이미 발급받은 키가 있으면 export CAPS_API_KEY=<키> 후 다시 실행
+     - Caps API 프로젝트 확인: Caps API 설치 결과 리포트의 '프로젝트' 값"
     fi
   fi
   log "Preflight finished for ${PROJECT_ID} (사전 점검 완료: 아무것도 만들거나 바꾸지 않았습니다)"
@@ -960,6 +986,8 @@ fi
 # ------------------------------------------------------------------------------- 1. APIs & Service Agents
 log "1/8 Enabling all required AI, governance and platform APIs"
 enable_project_apis "$PROJECT_ID" "$NEED_IAP" "$NEED_SCHED" 0
+# A region the read-only check could not confirm is checked against the live list now that Cloud Run is enabled.
+[[ "$EXISTING_IN_REGION" == "1" ]] || confirm_region_after_enable "$PROJECT_ID" "$REGION"
 if [[ -n "$VPC_NETWORK" ]]; then
   if [[ "$DRY_RUN" == "1" ]]; then
     run gcloud services enable compute.googleapis.com --project "$PROJECT_ID" --quiet
@@ -1702,6 +1730,14 @@ PYVER
 
   local caps_region="" caps_img="" caps_tmp="" caps_cfg="" caps_src="" caps_repo="https://github.com/ldu1225/gcp-ai-usage-caps-api"
   local caps_uploaded="0" build_ok="0" org_id="" caps_env="" new_code="" new_ver=""
+  # Supply chain: the upgrade builds ONE verified Caps API release, never a moving branch. The release tag and the
+  # commit it must resolve to are pinned here (CAPS_UPGRADE_TAG / CAPS_UPGRADE_COMMIT at the top of this file); a tag
+  # that was moved to another commit fails the build instead of deploying unreviewed code.
+  local caps_tag="$CAPS_UPGRADE_TAG" caps_commit="$CAPS_UPGRADE_COMMIT" caps_ver="${CAPS_UPGRADE_TAG#v}" got_commit=""
+  if [[ ! "$caps_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ || ! "$caps_commit" =~ ^[0-9a-f]{40}$ ]]; then
+    warn "Caps API auto-upgrade skipped: the pinned release (${caps_tag} @ ${caps_commit}) is not a release tag plus a full commit id [한국어] Caps API 자동 업그레이드를 건너뜁니다: 고정된 릴리스 값이 올바르지 않습니다."
+    return 1
+  fi
   if [[ "$CAPS_API_BASE_URL" =~ \.([a-z]+-[a-z]+[0-9]+)\.run\.app ]]; then
     caps_region="${BASH_REMATCH[1]}"
   fi
@@ -1714,8 +1750,9 @@ PYVER
     return 0
   fi
 
-  info "Caps API ${CAPS_API_SERVICE} is running v${CAPS_HEALTH_VERSION} (< v${min_ver}); upgrading hub service & enforcer to v${min_ver} (org-scale protection + DENY_ATTACHMENT=auto + ${WORKSPACE_TIMEZONE})..."
-  info "[한국어 안내] 허브의 Caps API(${CAPS_API_SERVICE})가 구버전(v${CAPS_HEALTH_VERSION})입니다. 대규모 조직(50~500개 프로젝트) 보호 및 한국시간(${WORKSPACE_TIMEZONE}) 적용을 위해 최신 v${min_ver}으로 자동 업그레이드합니다..."
+  info "Caps API ${CAPS_API_SERVICE} is running v${CAPS_HEALTH_VERSION} (< v${min_ver}); upgrading hub service & enforcer to release ${caps_tag} (org-scale protection + DENY_ATTACHMENT=auto + ${WORKSPACE_TIMEZONE})..."
+  info "[한국어 안내] 허브의 Caps API(${CAPS_API_SERVICE})가 구버전(v${CAPS_HEALTH_VERSION})입니다. 대규모 조직(50~500개 프로젝트) 보호 및 한국시간(${WORKSPACE_TIMEZONE}) 적용을 위해 검증된 릴리스 ${caps_tag} 로 자동 업그레이드합니다."
+  info "Caps API source: ${caps_repo} tag ${caps_tag}, commit ${caps_commit} (pinned; verified before the image is built) [한국어] 받는 소스: 릴리스 태그 ${caps_tag} (커밋 ${caps_commit:0:12}). 태그가 이 커밋이 아니면 빌드하지 않습니다. 끄려면 AUTO_UPGRADE_CAPS_API=false"
 
   # Ensure Artifact Registry repository and build SA permissions exist even when --image skipped step 4.
   if ! gcloud artifacts repositories describe "$AR_REPOSITORY" --location "$REGION" --project "$PROJECT_ID" >/dev/null 2>&1; then
@@ -1728,15 +1765,21 @@ PYVER
     --member "serviceAccount:${BUILD_SA}" --role roles/artifactregistry.writer --quiet >/dev/null 2>&1 || true
   grant_member "$PROJECT_ID" "serviceAccount:${BUILD_SA}" "roles/logging.logWriter" >/dev/null 2>&1 || true
 
-  caps_img="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPOSITORY}/${CAPS_API_SERVICE}:v${min_ver}-$(date -u +%Y%m%d-%H%M%S)"
+  caps_img="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPOSITORY}/${CAPS_API_SERVICE}:${caps_tag}-$(date -u +%Y%m%d-%H%M%S)"
   caps_tmp="$(mktemp -d)"
   caps_cfg="${caps_tmp}/cloudbuild-caps.yaml"
 
   if [[ -n "$CLOUD_BUILD_WORKER_POOL" ]]; then
     # Private pool inside VPC-SC: download source in Cloud Shell and stage in the hub settings bucket.
-    if curl -fsSL "${caps_repo}/archive/refs/heads/main.tar.gz" -o "${caps_tmp}/caps.tar.gz" \
-        && tar -xzf "${caps_tmp}/caps.tar.gz" -C "$caps_tmp"; then
-      caps_src="$(find "$caps_tmp" -mindepth 1 -maxdepth 1 -type d -name 'gcp-ai-usage-caps-api-*' | head -n 1 || true)"
+    # The archive of the pinned tag; `git get-tar-commit-id` reads the commit id GitHub records in the archive, so a
+    # moved tag (or a tampered download) is refused before anything is built.
+    if curl -fsSL "${caps_repo}/archive/refs/tags/${caps_tag}.tar.gz" -o "${caps_tmp}/caps.tar.gz"; then
+      got_commit="$(gzip -dc "${caps_tmp}/caps.tar.gz" 2>/dev/null | git get-tar-commit-id 2>/dev/null || true)"
+      if [[ "$got_commit" != "$caps_commit" ]]; then
+        warn "Caps API release archive ${caps_tag} is commit '${got_commit:-unknown}', expected ${caps_commit}; not using it [한국어] 받은 Caps API 소스가 고정된 커밋과 달라 사용하지 않습니다."
+      elif tar -xzf "${caps_tmp}/caps.tar.gz" -C "$caps_tmp"; then
+        caps_src="$(find "$caps_tmp" -mindepth 1 -maxdepth 1 -type d -name 'gcp-ai-usage-caps-api-*' | head -n 1 || true)"
+      fi
     fi
     if [[ -n "$caps_src" && -f "${caps_src}/Dockerfile" ]]; then
       cat >"$caps_cfg" <<YAML
@@ -1766,7 +1809,10 @@ YAML
     cat >"$caps_cfg" <<YAML
 steps:
 - name: 'gcr.io/cloud-builders/git'
-  args: ['clone', '--depth', '1', '${caps_repo}.git', 'src']
+  args: ['clone', '--depth', '1', '--branch', '${caps_tag}', '${caps_repo}.git', 'src']
+- name: 'gcr.io/cloud-builders/git'
+  entrypoint: 'bash'
+  args: ['-c', 'got="\$\$(git -C src rev-parse HEAD)"; echo "Caps API source: tag ${caps_tag} commit \$\$got"; [ "\$\$got" = "${caps_commit}" ] || { echo "tag ${caps_tag} is not the pinned commit ${caps_commit}" >&2; exit 1; }']
 - name: 'gcr.io/cloud-builders/docker'
   dir: 'src'
   args: ['build', '-t', '${caps_img}', '.']
@@ -1794,7 +1840,7 @@ YAML
   rm -rf "$caps_tmp"
 
   if [[ "$build_ok" != "1" ]]; then
-    warn "could not build upgraded Caps API v${min_ver} image; leaving existing ${CAPS_API_SERVICE} v${CAPS_HEALTH_VERSION} unchanged"
+    warn "could not build the Caps API ${caps_tag} image; leaving existing ${CAPS_API_SERVICE} v${CAPS_HEALTH_VERSION} unchanged [한국어] Caps API ${caps_tag} 이미지를 빌드하지 못해 기존 버전을 그대로 둡니다. 직접 올리려면 Caps API 저장소의 설치 명령을 CAPS_API_REF=${caps_tag} 로 다시 실행하세요."
     return 1
   fi
 
@@ -1825,7 +1871,7 @@ print(str(doc.get("version") or "")[:40] if isinstance(doc, dict) else "")
 PYVER2
 )"
   if [[ "$new_code" == "200" ]]; then
-    CAPS_HEALTH_VERSION="${new_ver:-$min_ver}"
+    CAPS_HEALTH_VERSION="${new_ver:-$caps_ver}"
     info "Caps API upgraded automatically: ${CAPS_API_SERVICE} v${CAPS_HEALTH_VERSION} (DENY_ATTACHMENT=auto, WORKSPACE_TIMEZONE=${WORKSPACE_TIMEZONE}${org_id:+, ORG_ID=${org_id}})"
   else
     warn "Caps API upgrade finished but GET /v1/health returned HTTP ${new_code}; continuing dashboard deployment"
@@ -2505,8 +2551,7 @@ if [[ ${#CLEAN_LINKED[@]} -eq 0 && ",$DISABLED_MODULES," != *",gemini_enterprise
     if [[ -n "$(ge_locations "$PROJECT_ID" || true)" ]]; then HUB_GE_FOUND=1; else HUB_GE_FOUND=0; fi
   fi
   if [[ "$HUB_GE_FOUND" == "0" ]]; then
-    warn "No Gemini Enterprise app or seats found in ${PROJECT_ID}. If Gemini Enterprise runs in another project, install into that project (recommended: governance acts on the primary project) or re-run with --link-projects <GE project>."
-    warn "[한국어 안내] ${PROJECT_ID}에서 Gemini Enterprise 앱이나 라이선스 좌석을 찾지 못했습니다. Gemini Enterprise가 다른 프로젝트에서 운영 중이면 그 프로젝트에 설치하거나(권장: 거버넌스는 대표 프로젝트를 기준으로 적용됩니다) --link-projects <GE 프로젝트>로 다시 실행하세요."
+    warn "No Gemini Enterprise app or seats found in ${PROJECT_ID}. If Gemini Enterprise runs in another project, install into that project (recommended: governance acts on the primary project) or re-run with --link-projects <GE project>. [한국어 안내] ${PROJECT_ID}에서 Gemini Enterprise 앱이나 라이선스 좌석을 찾지 못했습니다. Gemini Enterprise가 다른 프로젝트에서 운영 중이면 그 프로젝트에 설치하거나(권장: 거버넌스는 대표 프로젝트를 기준으로 적용됩니다) --link-projects <GE 프로젝트>로 다시 실행하세요."
   fi
 fi
 info "Caps API      : ${CAPS_API_BASE_URL} (usage, caps and enforcement; API key in Secret Manager ${CAPS_KEY_SECRET_NAME})"
