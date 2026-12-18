@@ -188,7 +188,7 @@ def request_is_https(headers):
 
 CSRF_HEADER = "X-CSRF-Token"
 CSRF_COOKIE_MAX_AGE = 86400
-_TOKEN_RE = re.compile(r"^[A-Za-z0-9_\-]{32,128}$")
+_TOKEN_RE = re.compile(r"^[A-Za-z0-9_\-]{32,128}\Z")
 
 
 def csrf_cookie_name(https):

@@ -8,7 +8,11 @@
 # Configuration is read from /app/config.yaml (placeholders) and overridden with environment
 # variables (PROJECT_ID, AUDIT_DATASET_ID, BILLING_*, AUTH_MODE, ADMIN_EMAILS, SETTINGS_BUCKET, ...).
 # Cloud Run injects PORT; the server binds HOST:PORT.
-FROM python:3.12-slim
+# Base image pinned by digest (python:3.12-slim, multi-architecture index) so a rebuild cannot silently pick up a
+# different image. To update: gcloud container images describe mirror.gcr.io/library/python:3.12-slim \
+#   --format='value(image_summary.digest)' (or docker buildx imagetools inspect python:3.12-slim), replace the digest,
+# rebuild and run the tests.
+FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \

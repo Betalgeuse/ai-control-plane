@@ -384,8 +384,11 @@ class GoogleSignInFlowTest(unittest.TestCase):
             return self.request("POST", "/api/v1/auth/login", cookies={"cp_csrf": csrf}, headers={"X-CSRF-Token": csrf},
                                 body={"username": user, "password": password, "next": "/"})
 
-        # 2. When ADMIN_INITIAL_PASSWORD is unset, admin/admin signs in for first login and forces a password change
-        first = login("admin", "admin")
+        # 2. Without ADMIN_INITIAL_PASSWORD there is no default password: admin/admin is refused. Only the explicit
+        #    local-development opt-in accepts it, and then forces a password change.
+        self.assertEqual(login("admin", "admin").status, 401)
+        with mock.patch.dict(self.app.auth.environ, {"ALLOW_DEFAULT_ADMIN_PASSWORD": "true"}):
+            first = login("admin", "admin")
         self.assertEqual(first.status, 200)
         self.assertTrue(first.json()["data"]["mustChangePassword"])
         self.assertEqual(first.json()["data"]["redirect"], "/login?change_password=1")
@@ -906,8 +909,19 @@ class FirstLoginPasswordChangeTest(unittest.TestCase):
     def test_fresh_deployment_with_env_admin_forces_password_change(self):
         self._run_fresh_first_login_lifecycle({"ADMIN_INITIAL_PASSWORD": "admin"})
 
-    def test_fresh_deployment_with_unset_env_forces_password_change(self):
-        self._run_fresh_first_login_lifecycle({})
+    def test_local_opt_in_to_the_default_admin_password_forces_password_change(self):
+        self._run_fresh_first_login_lifecycle({"ALLOW_DEFAULT_ADMIN_PASSWORD": "true"})
+
+    def test_unset_initial_password_has_no_default_admin_password(self):
+        app, port = self._start_app(extra_env={})
+        csrf = self._req(port, "GET", "/api/v1/auth/state").json()["data"]["csrfToken"]
+        res = self._req(
+            port, "POST", "/api/v1/auth/login",
+            cookies={"cp_csrf": csrf}, headers={"X-CSRF-Token": csrf},
+            body={"username": "admin", "password": "admin"},
+        )
+        self.assertEqual(res.status, 401)
+        self.assertFalse(app.auth.default_admin_password_active())
 
     def test_logout_allowed_while_password_change_required(self):
         _app, port = self._start_app(extra_env={"ADMIN_INITIAL_PASSWORD": "admin"})

@@ -69,10 +69,10 @@ ENDPOINTS = (
 
 VALID_SERVICES = frozenset(("antigravity", "gemini_platform", "gemini_enterprise"))
 VALID_CAP_ACTIONS = frozenset(("hard_cap", "notify"))
-CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
-GROUP_ID_RE = re.compile(r"^[a-z][a-z0-9-]{1,62}$")
-MODEL_REF_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._@\-/*?:]{0,199}$")
-POLICY_VALUE_RE = re.compile(r"^publishers/[^/]+/models/([^/:]+)(?::[a-z]+)?$", re.IGNORECASE)
+CURRENCY_RE = re.compile(r"^[A-Z]{3}\Z")
+GROUP_ID_RE = re.compile(r"^[a-z][a-z0-9-]{1,62}\Z")
+MODEL_REF_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._@\-/*?:]{0,199}\Z")
+POLICY_VALUE_RE = re.compile(r"^publishers/[^/]+/models/([^/:]+)(?::[a-z]+)?\Z", re.IGNORECASE)
 MAX_CAP_AMOUNT = 1e9
 MAX_RULE_MODELS = 200
 WARNING_THRESHOLD_PCT = 80.0

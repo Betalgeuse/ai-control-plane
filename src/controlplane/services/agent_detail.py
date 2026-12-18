@@ -33,9 +33,9 @@ from .monitoring import Distribution
 
 LOG = logging.getLogger("controlplane.agent_detail")
 
-ENGINE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_\-]{0,62}$")
-TRACE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
-SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_\-]{1,128}$")
+ENGINE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_\-]{0,62}\Z")
+TRACE_ID_RE = re.compile(r"^[0-9a-f]{32}\Z")
+SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_\-]{1,128}\Z")
 
 RUNTIME_PREFIX = "aiplatform.googleapis.com/reasoning_engine/"
 REQUEST_COUNT = RUNTIME_PREFIX + "request_count"

@@ -367,7 +367,8 @@ class PasswordSignInHttpTest(unittest.TestCase):
         cfg = os.path.join(cls.tmp.name, "config.yaml")
         with open(cfg, "w", encoding="utf-8") as fh:
             fh.write(CONFIG)
-        environ = dict(ENV, CONFIG_PATH=cfg)
+        # Local development opt-in: without it (and without ADMIN_INITIAL_PASSWORD) the built-in admin has no password.
+        environ = dict(ENV, CONFIG_PATH=cfg, ALLOW_DEFAULT_ADMIN_PASSWORD="true")
         with mock.patch.dict(os.environ, {"CONFIG_PATH": cfg}):
             cls.app = app_module.App(environ=environ)
         cls.server = app_module.make_server(cls.app, "127.0.0.1", 0)

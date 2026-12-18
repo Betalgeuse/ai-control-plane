@@ -16,9 +16,9 @@ from . import caps_usage, monitoring
 
 LOG = logging.getLogger("controlplane.activity_months")
 
-YM_COMPACT_RE = re.compile(r"^(20\d{2})(0[1-9]|1[0-2])$")
-YM_RE = re.compile(r"^(20\d{2})-(0[1-9]|1[0-2])$")
-SHARD_DATE_RE = re.compile(r"^(20\d{2})(0[1-9]|1[0-2])\d{2}$")
+YM_COMPACT_RE = re.compile(r"^(20\d{2})(0[1-9]|1[0-2])\Z")
+YM_RE = re.compile(r"^(20\d{2})-(0[1-9]|1[0-2])\Z")
+SHARD_DATE_RE = re.compile(r"^(20\d{2})(0[1-9]|1[0-2])\d{2}\Z")
 
 _AGY_PREFIXES = ("businessaicode_",)
 _MODEL_TABLE_PREFIXES = ("businessaicode_", "aiplatform_googleapis_com_inference")

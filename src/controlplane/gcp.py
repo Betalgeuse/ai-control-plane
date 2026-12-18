@@ -20,7 +20,7 @@ _PARAM_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _QUOTED_RE = re.compile(r"'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"")
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}")
 _PROJ_LOC_RE = re.compile(r"/projects/([^/]+)(?:/locations/([^/]+))?")
-_REGIONAL_HOST_RE = re.compile(r"^(?:(?:global|us|eu|[a-z]+-[a-z]+\d+)-)?([a-z0-9]+\.googleapis\.com)$")
+_REGIONAL_HOST_RE = re.compile(r"^(?:(?:global|us|eu|[a-z]+-[a-z]+\d+)-)?([a-z0-9]+\.googleapis\.com)\Z")
 
 
 def _base_service_host(host):
@@ -95,6 +95,23 @@ def sql_parameter_names(sql):
                 continue
         i += 1
     return names
+
+
+def require_google_api_url(url):
+    """The service account's access token is sent only to Google APIs over HTTPS: https://<name>.googleapis.com on
+    the default port, without user info. Every caller builds its URL from constants and validated identifiers; this
+    is the one central check behind them, so a mistake in a caller cannot send the token to another host."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        host = (parts.hostname or "").lower()
+        port = parts.port
+    except (ValueError, AttributeError, TypeError):
+        raise GcpError("invalid", message="malformed request URL")
+    if (parts.scheme != "https" or not host.endswith(".googleapis.com") or port not in (None, 443)
+            or parts.username is not None or parts.password is not None
+            or not re.fullmatch(r"[a-z0-9]([a-z0-9.-]*[a-z0-9])?", host)):
+        LOG.error("refused an authenticated request to a host that is not a Google API host=%s", log_safe(host)[:120])
+        raise GcpError("invalid", message="request URL is not a Google API endpoint")
 
 
 class GcpError(Exception):
@@ -276,6 +293,7 @@ class Gcp:
     def request(self, method, url, *, quota_project, params=None, json_body=None, data=None,
                 headers=None, timeout=30, expect_json=True, quiet_statuses=()):
         """Performs an authenticated REST call. Returns (payload, response_headers)."""
+        require_google_api_url(url)
         if method == "GET":
             neg = self._lookup_negative(url)
             if neg is not None:
@@ -360,6 +378,7 @@ class Gcp:
         Returns (lines, truncated): the non-empty lines received until the stream ended, the wall-clock deadline
         passed or `max_bytes` was reached; truncated is True in the last two cases. `timeout` bounds each read,
         so the call returns at most `timeout` seconds after the deadline. Raises GcpError like request()."""
+        require_google_api_url(url)
         import requests
         hdrs = self.auth_headers(quota_project)
         deadline = time.monotonic() + deadline_seconds
@@ -494,6 +513,35 @@ class Gcp:
                 raise GcpError("timeout", message=name)
             LOG.warning("query failure module=%s error=%s", module, name)
             raise GcpError("http", message=name)
+
+    def dry_run_query(self, sql, *, quota_project, module, timeout=30):
+        """BigQuery dry run of `sql`: the statement is planned, nothing is read, written or billed. Returns
+        {"statementType", "tables": [(project, dataset, table)], "routines": [(project, dataset, routine)], "bytes"}
+        as BigQuery itself resolved the statement (not as text). Raises GcpError (an invalid statement is "invalid")."""
+        body = {"configuration": {
+            "dryRun": True,
+            "labels": {"app": "control-plane", "module": re.sub(r"[^a-z0-9_\-]", "_", module.lower())[:63]},
+            "query": {"query": sql, "useLegacySql": False, "useQueryCache": False}}}
+        url = "https://bigquery.googleapis.com/bigquery/v2/projects/%s/jobs" % urllib.parse.quote(quota_project, safe="")
+        payload, _ = self.request("POST", url, quota_project=quota_project, json_body=body, timeout=timeout)
+        stats = (payload or {}).get("statistics") or {}
+        query = stats.get("query") or {}
+
+        def names(items, leaf):
+            out = []
+            for item in items or []:
+                if isinstance(item, dict):
+                    out.append((str(item.get("projectId") or ""), str(item.get("datasetId") or ""),
+                                str(item.get(leaf) or "")))
+            return out
+        try:
+            total = int(query.get("totalBytesProcessed") or stats.get("totalBytesProcessed") or 0)
+        except (TypeError, ValueError):
+            total = 0
+        return {"statementType": str(query.get("statementType") or ""),
+                "tables": names(query.get("referencedTables"), "tableId"),
+                "routines": names(query.get("referencedRoutines"), "routineId"),
+                "bytes": total}
 
     # -- concurrency --------------------------------------------------------------
     def run_parallel(self, tasks, pool=None):

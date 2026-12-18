@@ -33,9 +33,10 @@ admin_emails = ["admin@example.com"]
 ai_default_model = "gemini-3.8-flash"
 ai_location      = "global"
 
-# Grants roles/resourcemanager.projectIamAdmin for one more release (releases marker roles left by the retired local
-# enforcement engine; roles/logging.logWriter is always granted).
-enable_governance_actions = false
+# Opt-in: grants roles/resourcemanager.projectIamAdmin to the runtime service account (marker-role clean-up of the
+# retired local enforcement engine and "Apply" in Caps API onboarding; without it that page shows the gcloud commands).
+# enable_governance_actions is the earlier name of this switch and is still honored.
+grant_project_iam_admin = false
 
 # Optional: numeric organization id to detect inherited (folder/organization) grants.
 organization_id = ""

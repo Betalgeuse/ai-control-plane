@@ -152,7 +152,7 @@ def agent_label(agent_id, name=None, directory=None):
         return name
     if directory and directory.get(agent_id):
         return directory[agent_id]
-    if agent_id and re.match(r"^[a-z][a-z0-9_]*$", agent_id):
+    if agent_id and re.match(r"^[a-z][a-z0-9_]*\Z", agent_id):
         return agent_id.replace("_", " ").strip().capitalize()
     return agent_id
 

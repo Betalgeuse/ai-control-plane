@@ -24,7 +24,7 @@ PAGES = ("overview", "gemini-enterprise", "notebooklm", "gateway", "registry", "
 VIEWS = ("summary", "trend", "operations", "statuses", "recent")
 SIZES = ("s", "m", "l")
 MAX_WIDGETS = 24
-WIDGET_ID_RE = re.compile(r"^w_[0-9a-f]{8}$")
+WIDGET_ID_RE = re.compile(r"^w_[0-9a-f]{8}\Z")
 
 
 def _key(ctx):

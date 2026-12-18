@@ -152,10 +152,16 @@ variable "ai_location" {
   description = "Gemini Platform location for Gemini calls."
 }
 
+variable "grant_project_iam_admin" {
+  type        = bool
+  default     = false
+  description = "Opt-in: grant Project IAM Admin (roles/resourcemanager.projectIamAdmin) to the runtime service account. Needed only to release marker roles left by the retired local enforcement engine and for 'Apply' in Caps API onboarding; without it that page shows the gcloud commands for a project administrator. Same default as GRANT_PROJECT_IAM_ADMIN of scripts/deploy.sh."
+}
+
 variable "enable_governance_actions" {
   type        = bool
   default     = false
-  description = "Grant Project IAM Admin (roles/resourcemanager.projectIamAdmin) to the runtime service account, for one more release only: it releases marker roles left by the retired local enforcement engine. Caps and their enforcement run in the Caps API."
+  description = "Earlier name of grant_project_iam_admin, kept so existing configurations do not lose the binding: true still grants roles/resourcemanager.projectIamAdmin. Use grant_project_iam_admin in new configurations."
 }
 
 variable "organization_id" {

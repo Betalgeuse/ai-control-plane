@@ -29,7 +29,7 @@ NEGATIVE_SPOKE_TTL = 300
 MAX_REST_NEG_ENTRIES = 4096
 
 _PROJ_LOC_RE = re.compile(r"/projects/([^/]+)(?:/locations/([^/]+))?")
-_REGIONAL_HOST_RE = re.compile(r"^(?:(?:global|us|eu|[a-z]+-[a-z]+\d+)-)?([a-z0-9]+\.googleapis\.com)$")
+_REGIONAL_HOST_RE = re.compile(r"^(?:(?:global|us|eu|[a-z]+-[a-z]+\d+)-)?([a-z0-9]+\.googleapis\.com)\Z")
 _INVENTORY_NEG_SUFFIXES = (
     "/licenseConfigs",
     "/userLicenses",

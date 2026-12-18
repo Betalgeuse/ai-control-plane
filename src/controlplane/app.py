@@ -334,6 +334,7 @@ class App:
         base, self.loaded_files = config.load_base_settings(self.environ)
         resolve_auth_mode(base["security"]["auth_mode"], self.environ)  # validates early
         _refuse_unprotected_bind(base, self.environ)
+        _refuse_iap_without_audience(base, self.environ)
         self.gcp = Gcp()
         self.registry = SchemaRegistry(self.gcp)
         self.ai = AiEngine(self.gcp)
@@ -619,6 +620,19 @@ class ControlPlaneHandler(BaseHandler):
         return True
 
 
+def _refuse_iap_without_audience(base, environ):
+    """auth_mode=iap needs the audience of this service's IAP resource (IAP_AUDIENCE). On Cloud Run a missing one is
+    a configuration error and the service does not start; elsewhere it starts and refuses every IAP sign-in
+    (security.authenticate), so nothing is ever accepted without the audience check."""
+    sec = base.get("security") or {}
+    if resolve_auth_mode(sec.get("auth_mode"), environ) != "iap" or str(sec.get("iap_audience") or "").strip():
+        return
+    if environ.get("K_SERVICE"):
+        raise ValueError("auth_mode=iap requires security.iap_audience (IAP_AUDIENCE): set it to "
+                         "/projects/PROJECT_NUMBER/locations/REGION/services/SERVICE_NAME (Cloud Run IAP) or "
+                         "/projects/PROJECT_NUMBER/global/backendServices/BACKEND_SERVICE_ID (load balancer)")
+
+
 def _refuse_unprotected_bind(base, environ):
     """auth_mode auto means local outside Cloud Run, which suits only a server that this computer alone
     can reach. A shared deployment elsewhere (a VM, GKE, a container bound to 0.0.0.0) must choose
@@ -663,8 +677,8 @@ def main():
         LOG.warning("auth_mode=local: development mode; only loopback clients are accepted (as administrators), "
                     "other clients and proxied requests are refused")
     if mode == "iap" and not settings["security"].get("iap_audience"):
-        LOG.warning("auth_mode=iap without security.iap_audience: signature, expiry and issuer are verified but "
-                    "the audience is not; set IAP_AUDIENCE")
+        LOG.error("auth_mode=iap without security.iap_audience: every IAP sign-in is refused until IAP_AUDIENCE is set "
+                  "(the audience of the signed header is always verified)")
     if mode == "google":
         LOG.info("auth_mode=google: sign-in page at /login; approved accounts only")
         if settings["security"].get("guest_access"):

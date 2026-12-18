@@ -16,8 +16,8 @@ except ImportError:  # pragma: no cover
     ZoneInfoNotFoundError = Exception
 
 UTC = dt.timezone.utc
-TZ_RE = re.compile(r"^[A-Za-z_]+(?:/[A-Za-z0-9_+\-]+)*$")
-DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+TZ_RE = re.compile(r"^[A-Za-z_]+(?:/[A-Za-z0-9_+\-]+)*\Z")
+DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\Z")
 MAX_SPAN_DAYS = 400
 GRANULARITIES = ("day", "week")
 
@@ -202,7 +202,7 @@ PERIODS = ("daily", "weekly", "monthly", "custom", "all", "wtu_cycle")
 # predictions (prefetch ranges, previews without the Caps API) use a weekly calendar period as the approximation.
 WTU_CYCLE = "wtu_cycle"
 WINDOWS = ("calendar", "rolling")
-RESET_TIME_RE = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
+RESET_TIME_RE = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)\Z")
 CYCLE_DAYS_MAX = 92
 CYCLE_DAYS_DEFAULT = 30
 # Custom periods without a valid start date count from here, so their boundaries never move.

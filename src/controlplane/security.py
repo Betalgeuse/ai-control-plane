@@ -173,13 +173,18 @@ class IapVerifier:
 
     def verify(self, token, audience):
         """Returns the verified, lower-cased email claim or raises ValueError."""
+        # Without an expected audience an assertion IAP signed for any other application would pass (same issuer, same
+        # keys), so an unset audience refuses every assertion instead of skipping the check.
+        audience = str(audience or "").strip()
+        if not audience:
+            raise ValueError("IAP audience is not configured")
         if not token or len(token) > 8192 or token.count(".") != 2:
             raise ValueError("malformed assertion")
         # Hardcode the expected algorithm; never derive it from the unverified token.
         if _unverified_header(token).get("alg") != "ES256":
             raise ValueError("unexpected algorithm")
         from google.oauth2 import id_token  # lazy import
-        claims = id_token.verify_token(token, self._get_request(), audience=audience or None,
+        claims = id_token.verify_token(token, self._get_request(), audience=audience,
                                        certs_url=IAP_CERTS_URL, clock_skew_in_seconds=10)
         if claims.get("iss") != IAP_ISSUER:
             raise ValueError("unexpected issuer")
@@ -319,6 +324,10 @@ def authenticate(headers, peer, settings, verifier, environ=None, sessions=None,
                         picture=str(user.get("picture") or ""))
     if mode == "iap":
         token = headers.get(IAP_HEADER) or ""
+        if not str(sec.get("iap_audience") or "").strip():
+            # Fail closed whatever verifier is in use: no audience, no IAP sign-in (see IapVerifier.verify).
+            LOG.error("IAP sign-in refused: security.iap_audience (IAP_AUDIENCE) is not set")
+            raise ApiError("unauthenticated", "Authentication is required.")
         try:
             email = verifier.verify(token, sec.get("iap_audience") or "")
         except Exception as err:  # pylint: disable=broad-except

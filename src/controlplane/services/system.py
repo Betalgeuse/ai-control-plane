@@ -220,7 +220,7 @@ def _retire_initial_admin_secret(ctx):
         if not old_name or old_name.endswith("/latest"):
             return
         # Add a non-usable sentinel version first so Cloud Run's `:latest` secret mount never breaks on cold start
-        # and future deploy.sh runs see an ENABLED version and never re-add 'admin'.
+        # and future deploy.sh runs see an ENABLED version and never generate a new initial password.
         import base64
         sentinel_b64 = base64.b64encode(b"__RETIRED__").decode("ascii")
         gcp.request("POST", base + ":addVersion", quota_project=qp,

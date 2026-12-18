@@ -55,6 +55,14 @@ LOG = logging.getLogger("controlplane.auth")
 
 PBKDF2_ITERATIONS = 200_000
 DEFAULT_INITIAL_ADMIN_PASSWORD = "admin"
+# Initial passwords the installer generates (scripts/deploy.sh) start with this prefix. It tells the application that
+# the value is a one-time installer password: the first sign-in must replace it, like the old bootstrap password.
+GENERATED_INITIAL_PASSWORD_PREFIX = "acp-init-"
+# Written by the application over the initial password secret once the built-in admin has set a real password.
+RETIRED_INITIAL_PASSWORD = "__RETIRED__"
+# Local development only: accept the bootstrap password 'admin' when ADMIN_INITIAL_PASSWORD is unset. Ignored on
+# Cloud Run (K_SERVICE), where a deployment without an initial password has no usable built-in admin password.
+ALLOW_DEFAULT_ADMIN_PASSWORD_ENV = "ALLOW_DEFAULT_ADMIN_PASSWORD"
 MIN_CHANGED_PASSWORD_LENGTH = 8
 PASSWORD_CHANGE_REQUIRED_MESSAGE = "You must change the initial administrator password before continuing."
 CURRENT_PASSWORD_INCORRECT = "Current password is incorrect."
@@ -136,9 +144,9 @@ NOTICE_COOKIE = "cp_notice"
 TRANSACTION_TTL = 600
 NOTICE_TTL = 300
 MIN_SECRET_LENGTH = 32
-_TOKEN_RE = re.compile(r"^[A-Za-z0-9_\-]{8,3000}\.[A-Za-z0-9_\-]{43}$")
-_HOST_RE = re.compile(r"^[A-Za-z0-9.\-]{1,253}(:[0-9]{1,5})?$")
-_STATE_RE = re.compile(r"^[A-Za-z0-9_\-]{20,128}$")
+_TOKEN_RE = re.compile(r"^[A-Za-z0-9_\-]{8,3000}\.[A-Za-z0-9_\-]{43}\Z")
+_HOST_RE = re.compile(r"^[A-Za-z0-9.\-]{1,253}(:[0-9]{1,5})?\Z")
+_STATE_RE = re.compile(r"^[A-Za-z0-9_\-]{20,128}\Z")
 
 
 def _b64e(raw):
@@ -255,6 +263,12 @@ class GoogleSignIn:
         self.notices = Signer(secret, "notice")
         self.bridge = Signer(secret, "sign-in-bridge")
         self._verify_request = None
+        self._no_initial_warned = False
+        if environ.get("K_SERVICE") and str(environ.get("ADMIN_INITIAL_PASSWORD") or "").strip().lower() == \
+                DEFAULT_INITIAL_ADMIN_PASSWORD:
+            LOG.warning("built-in admin: the initial password secret still holds the well-known value 'admin'. "
+                        "Until the first sign-in replaces it, anyone who can reach this service can take the "
+                        "account. Sign in and change it now, or add a random version to the secret and redeploy.")
 
     # -- which identity provider signs users in ---------------------------------------
     def connected_oauth(self):
@@ -358,17 +372,48 @@ class GoogleSignIn:
         return (self.settings.auth_state() or {}).get("accounts") or {}
 
     def initial_admin_password(self):
-        """Initial password of the built-in 'admin' account.
+        """Initial password of the built-in 'admin' account, or '' when there is none.
 
-        Uses ADMIN_INITIAL_PASSWORD when configured (injected from Secret Manager on Cloud Run); falls back
-        to the bootstrap password 'admin' when unset so first sign-in always works on a fresh deployment.
-        Any weak/default initial password triggers mandatory replacement before dashboard access; once a
-        custom passwordHash is stored in the settings store, this initial value is never accepted again.
+        ADMIN_INITIAL_PASSWORD (injected from Secret Manager on Cloud Run) is the only source in production. When it
+        is unset, or holds the retired sentinel, the built-in admin has no initial password and password sign-in to
+        it is refused until an administrator stores one. The bootstrap password 'admin' is accepted only outside
+        Cloud Run and only with the explicit opt-in ALLOW_DEFAULT_ADMIN_PASSWORD=true (local development).
+        Once a custom passwordHash is stored in the settings store, this initial value is never accepted again.
         """
         configured = str(self.environ.get("ADMIN_INITIAL_PASSWORD") or "").strip()
-        if configured == "__RETIRED__":
+        if configured == RETIRED_INITIAL_PASSWORD:
             return ""
-        return configured if configured else DEFAULT_INITIAL_ADMIN_PASSWORD
+        if configured:
+            return configured
+        if self.default_admin_password_opt_in():
+            return DEFAULT_INITIAL_ADMIN_PASSWORD
+        return ""
+
+    def default_admin_password_opt_in(self):
+        """True when the bootstrap password 'admin' may stand in for a missing ADMIN_INITIAL_PASSWORD: never on
+        Cloud Run, elsewhere only with ALLOW_DEFAULT_ADMIN_PASSWORD set to a true value."""
+        if self.environ.get("K_SERVICE"):
+            return False
+        return str(self.environ.get(ALLOW_DEFAULT_ADMIN_PASSWORD_ENV) or "").strip().lower() in ("1", "true", "yes", "on")
+
+    def _warn_no_initial_admin_password(self):
+        """One clear log line (per process) when the built-in admin has neither a stored password nor an initial
+        one, so an operator who cannot sign in finds the reason and the fix in the service log."""
+        if getattr(self, "_no_initial_warned", False):
+            return
+        self._no_initial_warned = True
+        if str(self.environ.get("ADMIN_INITIAL_PASSWORD") or "").strip() == RETIRED_INITIAL_PASSWORD:
+            LOG.warning("built-in admin: the initial password is retired and no password is stored; password sign-in "
+                        "to 'admin' is refused. Add a new version to the initial password secret and redeploy, or "
+                        "sign in with another administrator account and reset it in Settings > Access control.")
+        elif self.environ.get("K_SERVICE"):
+            LOG.warning("built-in admin: ADMIN_INITIAL_PASSWORD is not set; password sign-in to 'admin' is refused "
+                        "(there is no default password on Cloud Run). Map a Secret Manager secret to "
+                        "ADMIN_INITIAL_PASSWORD (scripts/deploy.sh creates one with a random value).")
+        else:
+            LOG.warning("built-in admin: ADMIN_INITIAL_PASSWORD is not set; password sign-in to 'admin' is refused. "
+                        "Set ADMIN_INITIAL_PASSWORD, or for local development only %s=true (password 'admin').",
+                        ALLOW_DEFAULT_ADMIN_PASSWORD_ENV)
 
     def default_admin_password_active(self):
         """True while the built-in 'admin' account still uses the deployment's initial password."""
@@ -376,15 +421,17 @@ class GoogleSignIn:
         return not bool(admin_meta.get("passwordHash")) and bool(self.initial_admin_password())
 
     def must_change_password(self, email):
-        """True while the built-in 'admin' account still uses a weak/default initial password and must
-        change it before accessing the dashboard. Existing deployments with a strong random Secret Manager
-        initial password (>= 8 characters and not 'admin') are unaffected."""
+        """True while the built-in 'admin' account still uses an initial password that must be replaced before the
+        dashboard opens: the bootstrap password 'admin', one shorter than the password policy, or one the installer
+        generated (GENERATED_INITIAL_PASSWORD_PREFIX). A strong initial password an operator provisioned in Secret
+        Manager themselves is not forced to change."""
         if str(email or "").strip().lower() != "admin":
             return False
         if not self.default_admin_password_active():
             return False
         initial = self.initial_admin_password()
-        return initial.lower() == DEFAULT_INITIAL_ADMIN_PASSWORD or len(initial) < MIN_CHANGED_PASSWORD_LENGTH
+        return (initial.lower() == DEFAULT_INITIAL_ADMIN_PASSWORD or len(initial) < MIN_CHANGED_PASSWORD_LENGTH
+                or initial.startswith(GENERATED_INITIAL_PASSWORD_PREFIX))
 
     def _sync_auth_store(self):
         sync = getattr(self.settings, "sync_if_stale", None)
@@ -411,7 +458,11 @@ class GoogleSignIn:
             name = meta.get("name") or username
         elif username == "admin":
             initial = self.initial_admin_password()
-            verified = bool(initial) and hmac.compare_digest(password.encode("utf-8"), initial.encode("utf-8"))
+            if initial:
+                verified = hmac.compare_digest(password.encode("utf-8"), initial.encode("utf-8"))
+            else:
+                self._warn_no_initial_admin_password()
+                verify_password(password, _DUMMY_PASSWORD_HASH)   # same work as for any other refused sign-in
             role = "admin"
             name = "Administrator"
         else:

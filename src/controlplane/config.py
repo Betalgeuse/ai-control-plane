@@ -378,25 +378,25 @@ DEFAULTS = {
 # Identifier regexes
 # ---------------------------------------------------------------------------
 
-PROJECT_RE = re.compile(r"^[a-z][a-z0-9\-]{4,61}[a-z0-9]$")
-DOMAIN_PROJECT_RE = re.compile(r"^[a-z0-9\-\.:]+$")
-DATASET_RE = re.compile(r"^[A-Za-z0-9_]{1,1024}$")
-TABLE_RE = re.compile(r"^[A-Za-z0-9_\-]{1,1024}$")
-COLUMN_SEGMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+\-']+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$")
-ADMIN_PATTERN_RE = re.compile(r"^\*@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$")
-MODEL_ID_RE = re.compile(r"^[a-z0-9][a-z0-9.\-]{1,80}$")
-SERVICE_RE = re.compile(r"^[a-z0-9][a-z0-9.\-]{0,120}\.googleapis\.com$")
+PROJECT_RE = re.compile(r"^[a-z][a-z0-9\-]{4,61}[a-z0-9]\Z")
+DOMAIN_PROJECT_RE = re.compile(r"^[a-z0-9\-\.:]+\Z")
+DATASET_RE = re.compile(r"^[A-Za-z0-9_]{1,1024}\Z")
+TABLE_RE = re.compile(r"^[A-Za-z0-9_\-]{1,1024}\Z")
+COLUMN_SEGMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\Z")
+EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+\-']+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\Z")
+ADMIN_PATTERN_RE = re.compile(r"^\*@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\Z")
+MODEL_ID_RE = re.compile(r"^[a-z0-9][a-z0-9.\-]{1,80}\Z")
+SERVICE_RE = re.compile(r"^[a-z0-9][a-z0-9.\-]{0,120}\.googleapis\.com\Z")
 ROLE_RE = re.compile(r"^(roles/[A-Za-z0-9_.]{1,128}|projects/[a-z0-9\-:.]{6,63}/roles/[A-Za-z0-9_.]{3,64}"
                      r"|organizations/[0-9]{1,30}/roles/[A-Za-z0-9_.]{3,64})$")
-ROLE_ID_RE = re.compile(r"^[A-Za-z0-9_.]{3,64}$")
-LOG_NAME_RE = re.compile(r"^[A-Za-z0-9_.\-%/]{1,512}$")
-LOCATION_RE = re.compile(r"^[a-z][a-z0-9\-]{1,40}$")
-COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
-ASSET_PATH_RE = re.compile(r"^/assets/[A-Za-z0-9_\-/.]{1,200}$")
+ROLE_ID_RE = re.compile(r"^[A-Za-z0-9_.]{3,64}\Z")
+LOG_NAME_RE = re.compile(r"^[A-Za-z0-9_.\-%/]{1,512}\Z")
+LOCATION_RE = re.compile(r"^[a-z][a-z0-9\-]{1,40}\Z")
+COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}\Z")
+ASSET_PATH_RE = re.compile(r"^/assets/[A-Za-z0-9_\-/.]{1,200}\Z")
 CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 WEBHOOK_HOSTS = ("hooks.slack.com", "chat.googleapis.com")
-GOOGLE_CLIENT_ID_RE = re.compile(r"^([0-9]{6,30}-[a-z0-9]{8,64}\.apps\.googleusercontent\.com)?$")
+GOOGLE_CLIENT_ID_RE = re.compile(r"^([0-9]{6,30}-[a-z0-9]{8,64}\.apps\.googleusercontent\.com)?\Z")
 # Member lists edited additively from the UI (deployment-defined entries always remain).
 MEMBER_LIST_KEYS = ("security.admins", "security.allowed_users")
 
@@ -525,7 +525,7 @@ def _text(max_len, allow_empty=True):
     return check
 
 
-MODEL_PREFIX_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+MODEL_PREFIX_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}\Z")
 
 
 def _int(lo, hi):
@@ -648,11 +648,11 @@ def _sku_pattern(value):
     return _text(60, allow_empty=False)(value).lower()
 
 
-TIER_RE = re.compile(r"^SUBSCRIPTION_TIER_[A-Z0-9_]{1,60}$")
-SCOPE_ID_RE = re.compile(r"^[0-9]{1,30}$")
-LABEL_KEY_RE = re.compile(r"^([a-z][a-z0-9_\-]{0,62})?$")
+TIER_RE = re.compile(r"^SUBSCRIPTION_TIER_[A-Z0-9_]{1,60}\Z")
+SCOPE_ID_RE = re.compile(r"^[0-9]{1,30}\Z")
+LABEL_KEY_RE = re.compile(r"^([a-z][a-z0-9_\-]{0,62})?\Z")
 # Deny policy ids: lowercase letters, digits and hyphens, 63 characters at most, always with the control plane prefix.
-DENY_POLICY_ID_RE = re.compile(r"^ai-control-plane-[a-z0-9](?:[a-z0-9-]{0,44}[a-z0-9])?$")
+DENY_POLICY_ID_RE = re.compile(r"^ai-control-plane-[a-z0-9](?:[a-z0-9-]{0,44}[a-z0-9])?\Z")
 
 
 def _tier_amount(value):
@@ -691,8 +691,8 @@ def _dataset_ref_or_empty(value):
     return _dataset_ref(value)
 
 
-MODEL_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9.\-_]{0,120}$")
-CURRENCY_RE = re.compile(r"^([A-Z]{3})?$")
+MODEL_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9.\-_]{0,120}\Z")
+CURRENCY_RE = re.compile(r"^([A-Z]{3})?\Z")
 
 
 def _model_prices(value):
@@ -724,10 +724,10 @@ def _model_prices(value):
     return out
 
 
-HINT_RE = re.compile(r"^[a-z0-9_.\-]{1,40}$")
-TIME_OF_DAY_RE = re.compile(r"^([01][0-9]|2[0-3]):[0-5][0-9]$")
-SINK_PREFIX_RE = re.compile(r"^[a-z][a-z0-9_\-]{0,30}$")
-BQ_LOCATION_RE = re.compile(r"^([A-Za-z][A-Za-z0-9\-]{1,40})?$")
+HINT_RE = re.compile(r"^[a-z0-9_.\-]{1,40}\Z")
+TIME_OF_DAY_RE = re.compile(r"^([01][0-9]|2[0-3]):[0-5][0-9]\Z")
+SINK_PREFIX_RE = re.compile(r"^[a-z][a-z0-9_\-]{0,30}\Z")
+BQ_LOCATION_RE = re.compile(r"^([A-Za-z][A-Za-z0-9\-]{1,40})?\Z")
 SEVERITIES = ("", "DEFAULT", "DEBUG", "INFO", "NOTICE", "WARNING", "ERROR", "CRITICAL", "ALERT", "EMERGENCY")
 # Google documentation hosts accepted for price pages ("official Google pricing documentation only").
 OFFICIAL_DOC_SUFFIXES = (".google.com", ".google.dev")
@@ -791,7 +791,7 @@ def public_https_host(url):
     host = (parts.hostname or "").lower()
     if parts.scheme != "https" or not host or "." not in host or parts.username or parts.password:
         return None
-    if port not in (None, 443) or re.match(r"^[0-9.]+$", host) or ":" in host:
+    if port not in (None, 443) or re.match(r"^[0-9.]+\Z", host) or ":" in host:
         return None
     if host == "localhost" or host.endswith((".internal", ".local", ".localhost")):
         return None
@@ -836,7 +836,7 @@ def _model_or_empty(value):
     return _regex(MODEL_ID_RE, "model id")(value)
 
 
-DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\Z")
 
 
 def _date_or_empty(value):
@@ -863,7 +863,7 @@ VALIDATORS = {
     "branding.accent_color": _regex(COLOR_RE, "hex color (#RRGGBB)"),
     "branding.default_locale": _enum("en", "ko"),
     "branding.default_theme": _enum("system", "light", "dark"),
-    "server.host": _regex(re.compile(r"^[A-Za-z0-9.:\-]{1,253}$"), "host"),
+    "server.host": _regex(re.compile(r"^[A-Za-z0-9.:\-]{1,253}\Z"), "host"),
     "server.port": _int(1, 65535),
     "server.cache_ttl_seconds": _int(0, 86400),
     "workspace.project_id": _pred(valid_project, "project id", lower=True),
@@ -883,7 +883,7 @@ VALIDATORS = {
     "workspace.billing.project_id": _project_or_empty,
     "workspace.billing.dataset": _pred(valid_dataset, "dataset id"),
     "workspace.billing.table": _pred(valid_table, "table id"),
-    "workspace.billing.account_id": _regex(re.compile(r"^([0-9A-Fa-f]{6}-[0-9A-Fa-f]{6}-[0-9A-Fa-f]{6})?$"),
+    "workspace.billing.account_id": _regex(re.compile(r"^([0-9A-Fa-f]{6}-[0-9A-Fa-f]{6}-[0-9A-Fa-f]{6})?\Z"),
                                            "billing account id (XXXXXX-XXXXXX-XXXXXX)"),
     "workspace.discovery_engine_locations": _list(_regex(LOCATION_RE, "location"), 10),
     "workspace.agent_engine_regions": _list(_regex(LOCATION_RE, "region"), 20),
@@ -902,8 +902,8 @@ VALIDATORS = {
     "security.guest_redact_terms": _list(_text(100, allow_empty=False), 300),
     "storage.backend": _enum("auto", "file", "gcs", "memory"),
     "storage.file_path": _text(300, allow_empty=False),
-    "storage.gcs_bucket": _regex(re.compile(r"^([a-z0-9][a-z0-9_.\-]{1,220}[a-z0-9])?$"), "bucket name"),
-    "storage.gcs_object": _regex(re.compile(r"^[A-Za-z0-9_.\-/]{1,512}$"), "object name"),
+    "storage.gcs_bucket": _regex(re.compile(r"^([a-z0-9][a-z0-9_.\-]{1,220}[a-z0-9])?\Z"), "bucket name"),
+    "storage.gcs_object": _regex(re.compile(r"^[A-Za-z0-9_.\-/]{1,512}\Z"), "object name"),
     "bigquery.max_bytes_billed": _int(10000000, 10 ** 13),
     "ai_engine.location": _regex(LOCATION_RE, "location"),
     "ai_engine.default_model": _regex(MODEL_ID_RE, "model id"),
@@ -912,7 +912,7 @@ VALIDATORS = {
     "ai_engine.restrict_to_allowed": _bool,
     "ai_engine.fallback_models": _list(_regex(MODEL_ID_RE, "model id"), 10),
     "model_catalog.auto_enable_new_models": _bool,
-    "model_catalog.disabled_models": _list(_regex(re.compile(r"^[a-z0-9][a-z0-9.\-_]{0,120}$"), "model key"), 500),
+    "model_catalog.disabled_models": _list(_regex(re.compile(r"^[a-z0-9][a-z0-9.\-_]{0,120}\Z"), "model key"), 500),
     "model_catalog.excluded_sku_patterns": _list(_sku_pattern, 50),
     "model_catalog.ai_grouping": _bool,
     "gateway.services": _list(_regex(SERVICE_RE, "service name (*.googleapis.com)", lower=True), 50),

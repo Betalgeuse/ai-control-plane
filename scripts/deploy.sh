@@ -32,6 +32,7 @@
 #   --billing-account ID    Cloud Billing account ID to link if the project is unbilled
 #   --read-only             Skip IAM governance write roles (ENABLE_GOVERNANCE_ACTIONS=false)
 #   --no-read-only          Grant them again (ENABLE_GOVERNANCE_ACTIONS=true, the default)
+#                           Project IAM Admin is separate and opt-in: GRANT_PROJECT_IAM_ADMIN=true
 #   --caps-api-url URL      Caps API base URL (required, https). Install the Caps API first: per-user usage, caps
 #                           and their enforcement run there, and this dashboard reads and changes them through it
 #   --caps-api-project ID   Project of the Caps API. Used once to issue this dashboard's API key with the Caps
@@ -481,6 +482,11 @@ fi
 DISCOVERY_ENGINE_LOCATIONS="${DISCOVERY_ENGINE_LOCATIONS:-}"
 AGENT_ENGINE_REGIONS="${AGENT_ENGINE_REGIONS:-}"
 ENABLE_GOVERNANCE_ACTIONS="${ENABLE_GOVERNANCE_ACTIONS:-true}"
+# Project IAM Admin for the runtime service account is opt-in (true). auto (default): never granted by this installer,
+# an existing binding from an earlier install is kept and reported. false: same as auto on a new install.
+GRANT_PROJECT_IAM_ADMIN="$(printf '%s' "${GRANT_PROJECT_IAM_ADMIN:-auto}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+[[ "$GRANT_PROJECT_IAM_ADMIN" == "true" || "$GRANT_PROJECT_IAM_ADMIN" == "false" || "$GRANT_PROJECT_IAM_ADMIN" == "auto" ]] \
+  || die "GRANT_PROJECT_IAM_ADMIN must be true, false or auto"
 # Caps API (install it first; README): per-user Antigravity usage, caps and their enforcement (suspension, restore,
 # real-time usage events, schedules, deny policies) run in the Caps API. The dashboard calls it with an API key kept in
 # Secret Manager (SERVICE_NAME-caps-api-key, mounted as CAPS_API_KEY) and creates no enforcement resources itself.
@@ -1233,10 +1239,34 @@ OPTIONAL_RUNTIME_ROLES=(
   roles/networkservices.viewer
   roles/networksecurity.viewer
 )
-# Governance write role, for ONE more release only: the dashboard uses Project IAM Admin to release the marker roles
-# the retired local enforcement engine left on users (maintenance tick) and for the legacy "restore AI access" action.
-# Removed in a later release. roles/iam.roleAdmin is no longer granted: marker roles are not created any more.
+# Project IAM Admin (opt-in, GRANT_PROJECT_IAM_ADMIN=true): the dashboard uses it only (1) to release the marker roles
+# the retired local enforcement engine left on users (maintenance tick) and for the legacy "restore AI access" action,
+# and (2) for "Apply" in Antigravity > Caps API onboarding, which grants the Caps API service accounts their roles;
+# without it that page shows the gcloud commands for a project administrator instead. Caps and their enforcement run
+# in the Caps API. roles/iam.roleAdmin is no longer granted: marker roles are not created any more.
 GOVERNANCE_ROLES=(roles/resourcemanager.projectIamAdmin)
+# A custom role that cannot be created or bound is reported with its cause and the feature that stays off; the broader
+# predefined editor role is never granted in its place. A binding an earlier install made that way is kept and named.
+report_kept_fallback_role() {  # report_kept_fallback_role ROLE
+  has_project_role "serviceAccount:${SA_EMAIL}" "$1" \
+    && info "NOTE: ${SA_EMAIL} still has $1 from an earlier install's fallback (kept). Once the custom role is bound, remove it with: gcloud projects remove-iam-policy-binding ${PROJECT_ID} --member=serviceAccount:${SA_EMAIL} --role=$1" || true
+}
+# roles/iap.admin for the dashboard's service account on the IAP resource of ONE Cloud Run service, not on the project:
+# the dashboard only reads and updates who may pass IAP on that service (Settings > Access control).
+grant_iap_admin_on_service() {  # grant_iap_admin_on_service SERVICE
+  local svc="$1" member="serviceAccount:${SA_EMAIL}"
+  if [[ "$DRY_RUN" == "1" ]]; then
+    info "[dry-run] roles/iap.admin -> ${member} on the IAP resource of Cloud Run service ${svc} only"
+  elif gcloud iap web add-iam-policy-binding --resource-type=cloud-run --service="$svc" --region="$REGION" \
+      --project="$PROJECT_ID" --member="$member" --role=roles/iap.admin --quiet >/dev/null 2>&1; then
+    info "granted roles/iap.admin to ${member} on the IAP resource of ${svc} only"
+  else
+    warn "could not grant roles/iap.admin on the IAP resource of ${svc}: managing Google sign-in (IAP) access in Settings > Access control stays unavailable (sign-in itself works). Grant it with: gcloud iap web add-iam-policy-binding --resource-type=cloud-run --service=${svc} --region=${REGION} --project=${PROJECT_ID} --member=${member} --role=roles/iap.admin"
+  fi
+  if has_project_role "$member" roles/iap.admin; then
+    info "NOTE: ${SA_EMAIL} still has the project-wide roles/iap.admin from an earlier install (kept; the service-level binding replaces it). Remove it with: gcloud projects remove-iam-policy-binding ${PROJECT_ID} --member=${member} --role=roles/iap.admin"
+  fi
+}
 for role in "${RUNTIME_ROLES[@]}"; do grant_member "$PROJECT_ID" "serviceAccount:${SA_EMAIL}" "$role"; done
 for role in "${OPTIONAL_RUNTIME_ROLES[@]}"; do grant_optional_role "$PROJECT_ID" "serviceAccount:${SA_EMAIL}" "$role"; done
 # Google Cloud's predefined roles/discoveryengine.viewer omits userStores.listUserLicenses; grant a read-only custom role (or fallback).
@@ -1250,8 +1280,8 @@ else
   _lr_deleted=""
   if _lr_deleted="$(gcloud iam roles describe "$LICENSE_READER_ROLE_ID" --project "$PROJECT_ID" --format='value(deleted)' 2>/dev/null)"; then
     if [[ "$(printf '%s' "$_lr_deleted" | tr '[:upper:]' '[:lower:]')" == "true" ]]; then
-      warn "custom role ${LICENSE_READER_ROLE} is in its 30-day deletion window; falling back to roles/discoveryengine.editor"
-      grant_optional_role "$PROJECT_ID" "serviceAccount:${SA_EMAIL}" "roles/discoveryengine.editor"
+      warn "custom role ${LICENSE_READER_ROLE} was deleted and could not be restored (30-day deletion window; needs iam.roles.undelete): Gemini Enterprise license seats stay hidden until it is restored (gcloud iam roles undelete ${LICENSE_READER_ROLE_ID} --project ${PROJECT_ID}) and this installer runs again. roles/discoveryengine.editor is not granted in its place"
+      report_kept_fallback_role "roles/discoveryengine.editor"
     else
       gcloud iam roles update "$LICENSE_READER_ROLE_ID" --project "$PROJECT_ID" --permissions "$LICENSE_READER_PERMS" --quiet >/dev/null 2>&1 || true
       _bind_project_role_retry "$PROJECT_ID" "serviceAccount:${SA_EMAIL}" "$LICENSE_READER_ROLE" \
@@ -1266,11 +1296,18 @@ else
       && info "granted ${LICENSE_READER_ROLE} to serviceAccount:${SA_EMAIL} on ${PROJECT_ID}" \
       || warn "could not grant ${LICENSE_READER_ROLE} to ${SA_EMAIL}; Gemini Enterprise license seats may stay hidden"
   else
-    grant_optional_role "$PROJECT_ID" "serviceAccount:${SA_EMAIL}" "roles/discoveryengine.editor"
+    warn "custom role ${LICENSE_READER_ROLE} could not be created (the installing account needs iam.roles.create, e.g. roles/iam.roleAdmin, or an organization policy blocks custom roles): Gemini Enterprise license seats stay hidden until a project administrator creates it (gcloud iam roles create ${LICENSE_READER_ROLE_ID} --project ${PROJECT_ID} --permissions ${LICENSE_READER_PERMS}) and this installer runs again. roles/discoveryengine.editor is not granted in its place"
+    report_kept_fallback_role "roles/discoveryengine.editor"
   fi
 fi
-if [[ "$ENABLE_GOVERNANCE_ACTIONS" == "true" ]]; then
+if [[ "$GRANT_PROJECT_IAM_ADMIN" == "true" && "$ENABLE_GOVERNANCE_ACTIONS" == "true" ]]; then
   for role in "${GOVERNANCE_ROLES[@]}"; do grant_member "$PROJECT_ID" "serviceAccount:${SA_EMAIL}" "$role"; done
+elif has_project_role "serviceAccount:${SA_EMAIL}" "${GOVERNANCE_ROLES[0]}"; then
+  info "NOTE: ${SA_EMAIL} has ${GOVERNANCE_ROLES[0]} from an earlier install (kept, so nothing that worked stops working). New installs no longer grant it. It is needed only for the legacy marker-role clean-up and for 'Apply' in Caps API onboarding; if you use neither, remove it with: gcloud projects remove-iam-policy-binding ${PROJECT_ID} --member=serviceAccount:${SA_EMAIL} --role=${GOVERNANCE_ROLES[0]}"
+else
+  info "${GOVERNANCE_ROLES[0]} is not granted to ${SA_EMAIL} (default). 'Apply' in Antigravity > Caps API onboarding shows the gcloud commands instead; to let the dashboard apply them itself, re-run with GRANT_PROJECT_IAM_ADMIN=true"
+fi
+if [[ "$ENABLE_GOVERNANCE_ACTIONS" == "true" ]]; then
   # Gemini Enterprise > Feature management: change the feature switches of Gemini Enterprise apps (least privilege).
   grant_ge_feature_manager "$PROJECT_ID" "$SA_EMAIL"
   # Least-privilege custom role for managing Agent Gateway resources, IAP authorization extensions and policies.
@@ -1284,9 +1321,9 @@ if [[ "$ENABLE_GOVERNANCE_ACTIONS" == "true" ]]; then
     _gw_deleted=""
     if _gw_deleted="$(gcloud iam roles describe "$GATEWAY_MANAGER_ROLE_ID" --project "$PROJECT_ID" --format='value(deleted)' 2>/dev/null)"; then
       if [[ "$(printf '%s' "$_gw_deleted" | tr '[:upper:]' '[:lower:]')" == "true" ]]; then
-        warn "custom role ${GATEWAY_MANAGER_ROLE} is in its 30-day deletion window; falling back to roles/networkservices.editor + roles/networksecurity.editor"
-        grant_optional_role "$PROJECT_ID" "serviceAccount:${SA_EMAIL}" "roles/networkservices.editor"
-        grant_optional_role "$PROJECT_ID" "serviceAccount:${SA_EMAIL}" "roles/networksecurity.editor"
+        warn "custom role ${GATEWAY_MANAGER_ROLE} was deleted and could not be restored (30-day deletion window; needs iam.roles.undelete): creating, changing and deleting Agent Gateways from the dashboard stays unavailable (read-only) until it is restored (gcloud iam roles undelete ${GATEWAY_MANAGER_ROLE_ID} --project ${PROJECT_ID}) and this installer runs again. roles/networkservices.editor and roles/networksecurity.editor are not granted in its place"
+        report_kept_fallback_role "roles/networkservices.editor"
+        report_kept_fallback_role "roles/networksecurity.editor"
       else
         gcloud iam roles update "$GATEWAY_MANAGER_ROLE_ID" --project "$PROJECT_ID" --permissions "$GATEWAY_MANAGER_PERMS" --quiet >/dev/null 2>&1 || true
         _bind_project_role_retry "$PROJECT_ID" "serviceAccount:${SA_EMAIL}" "$GATEWAY_MANAGER_ROLE" \
@@ -1301,8 +1338,9 @@ if [[ "$ENABLE_GOVERNANCE_ACTIONS" == "true" ]]; then
         && info "granted ${GATEWAY_MANAGER_ROLE} to serviceAccount:${SA_EMAIL} on ${PROJECT_ID}" \
         || warn "could not grant ${GATEWAY_MANAGER_ROLE} to ${SA_EMAIL}; Agent Gateway management may be read-only"
     else
-      grant_optional_role "$PROJECT_ID" "serviceAccount:${SA_EMAIL}" "roles/networkservices.editor"
-      grant_optional_role "$PROJECT_ID" "serviceAccount:${SA_EMAIL}" "roles/networksecurity.editor"
+      warn "custom role ${GATEWAY_MANAGER_ROLE} could not be created (the installing account needs iam.roles.create, e.g. roles/iam.roleAdmin, or an organization policy blocks custom roles): creating, changing and deleting Agent Gateways from the dashboard stays unavailable (read-only) until a project administrator creates it (gcloud iam roles create ${GATEWAY_MANAGER_ROLE_ID} --project ${PROJECT_ID} --permissions ${GATEWAY_MANAGER_PERMS}) and this installer runs again. roles/networkservices.editor and roles/networksecurity.editor are not granted in its place"
+      report_kept_fallback_role "roles/networkservices.editor"
+      report_kept_fallback_role "roles/networksecurity.editor"
     fi
   fi
 else
@@ -1903,16 +1941,22 @@ if [[ ("$ACCESS_MODE" == "google" || "$ACCESS_MODE" == "password") && "$SECRETS"
   fi
 fi
 
-# Built-in 'admin' account: fresh deployments initialize the Secret Manager secret to 'admin' so first sign-in works
-# unconditionally and immediately enforces a mandatory password change before any dashboard API can be accessed.
-# Existing deployments keep their existing secret untouched. Only the dashboard service reads it (not the sign-in bridge).
+# Built-in 'admin' account: a fresh deployment (the secret has no enabled version) gets a random one-time initial
+# password, generated here and stored only in Secret Manager; its value is never printed (the summary shows the command
+# that reads it). The "acp-init-" prefix tells the application to force a password change at the first sign-in.
+# Existing deployments keep their secret untouched. Only the dashboard service reads it (not the sign-in bridge).
 ensure_secret_created "$ADMIN_SECRET_NAME" "$PROJECT_ID" "$REGION"
 if [[ "$DRY_RUN" == "1" ]]; then
-  info "[dry-run] ensure ${ADMIN_SECRET_NAME} holds an initial admin password (fresh installs default to 'admin', changed on first sign-in)"
+  info "[dry-run] ensure ${ADMIN_SECRET_NAME} holds an initial admin password (fresh installs get a random one-time password, changed on first sign-in)"
 else
   if [[ -z "$(gcloud secrets versions list "$ADMIN_SECRET_NAME" --project "$PROJECT_ID" --filter='state=ENABLED' --limit 1 --format='value(name)' 2>/dev/null || true)" ]]; then
-    add_secret_version "$ADMIN_SECRET_NAME" "admin"
-    info "initialized built-in 'admin' password to 'admin' in ${ADMIN_SECRET_NAME} (mandatory password change on first sign-in)"
+    _ADMIN_PW_VAL="acp-init-$(python3 -c 'import secrets,sys; sys.stdout.write(secrets.token_urlsafe(24))')"
+    [[ ${#_ADMIN_PW_VAL} -ge 41 ]] || die "could not generate a random initial admin password (python3 secrets)"
+    add_secret_version "$ADMIN_SECRET_NAME" "$_ADMIN_PW_VAL" || die "could not store the initial admin password in ${ADMIN_SECRET_NAME}"
+    unset _ADMIN_PW_VAL
+    info "generated a random one-time password for the built-in 'admin' account in ${ADMIN_SECRET_NAME} (not shown; mandatory password change on first sign-in)"
+  elif [[ "$(gcloud secrets versions access latest --secret "$ADMIN_SECRET_NAME" --project "$PROJECT_ID" 2>/dev/null || true)" == "admin" ]]; then
+    warn "${ADMIN_SECRET_NAME} still holds the well-known initial password 'admin' (set by an earlier installer) and it was never changed: anyone who can reach the dashboard can take the built-in admin account. Sign in and change it now, or replace it: python3 -c 'import secrets,sys; sys.stdout.write(\"acp-init-\"+secrets.token_urlsafe(24))' | gcloud secrets versions add ${ADMIN_SECRET_NAME} --project ${PROJECT_ID} --data-file=- ; then run this installer again"
   fi
 fi
 run retry gcloud secrets add-iam-policy-binding "$ADMIN_SECRET_NAME" --project "$PROJECT_ID" \
@@ -2233,7 +2277,7 @@ deploy_main_resilient() {
   retry gcloud run services add-iam-policy-binding "$SERVICE_NAME" --project "$PROJECT_ID" --region "$REGION" \
     --member "serviceAccount:${IAP_AGENT}" --role roles/run.invoker --condition=None >/dev/null
   configure_iap_access "$PROJECT_ID" "$PROJECT_NUMBER" "$REGION" "$SERVICE_NAME" gate "$IAP_MEMBERS"
-  grant_optional_role "$PROJECT_ID" "serviceAccount:${SA_EMAIL}" "roles/iap.admin"
+  grant_iap_admin_on_service "$SERVICE_NAME"
   EFFECTIVE_ACCESS_MODE="iap"
   IAP_FALLBACK=1
 }
@@ -2288,7 +2332,7 @@ case "$ACCESS_MODE" in
       # redeployment; OAUTH_CONNECT_SECRET above), or an ID/password account (README 5.4). Google offers no API that
       # creates such clients (IAP's OAuth Admin API is shut down).
       configure_iap_access "$PROJECT_ID" "$PROJECT_NUMBER" "$REGION" "$BRIDGE_NAME" bridge "$BRIDGE_MEMBERS"
-      grant_optional_role "$PROJECT_ID" "serviceAccount:${SA_EMAIL}" "roles/iap.admin"
+      grant_iap_admin_on_service "$BRIDGE_NAME"
       MAIN_ENV="${ENV_VARS}##AUTH_MODE=google##SIGN_IN_BRIDGE_URL=${BRIDGE_URL}##PUBLIC_BASE_URL=${BASE_URL}"
       MAIN_ENV+="##IAP_ACCESS_RESOURCE=projects/${PROJECT_NUMBER}/iap_web/cloud_run-${REGION}/services/${BRIDGE_NAME}"
       [[ -n "${IAP_OAUTH_CLIENT:-}" ]] && MAIN_ENV+="##IAP_OAUTH_CLIENT=${IAP_OAUTH_CLIENT}"
@@ -2328,7 +2372,7 @@ case "$ACCESS_MODE" in
     run retry gcloud run services add-iam-policy-binding "$SERVICE_NAME" --project "$PROJECT_ID" --region "$REGION" \
       --member "serviceAccount:${IAP_AGENT}" --role roles/run.invoker --condition=None >/dev/null
     configure_iap_access "$PROJECT_ID" "$PROJECT_NUMBER" "$REGION" "$SERVICE_NAME" gate "$IAP_MEMBERS"
-    grant_optional_role "$PROJECT_ID" "serviceAccount:${SA_EMAIL}" "roles/iap.admin"
+    grant_iap_admin_on_service "$SERVICE_NAME"
     if [[ "$DRY_RUN" != "1" ]] && ! probe_iap_bridge_ready "$BASE_URL"; then
       warn "Cloud Run IAP on ${SERVICE_NAME} returned HTTP 502 (project outside a GCP Organization has no IAP OAuth client yet). Open Cloud Console > Cloud Run > ${SERVICE_NAME} > Security to initialize IAP once, or re-deploy with --access-mode google / password."
       warn "[한국어 안내] 이 프로젝트는 GCP 조직(Organization) 밖의 단독 프로젝트여서 Cloud Run IAP OAuth 클라이언트가 아직 초기화되지 않았습니다(HTTP 502). Cloud Console > Cloud Run > ${SERVICE_NAME} > 보안에서 IAP를 1회 초기화하거나, --access-mode google 또는 password로 배포하세요."
@@ -2461,7 +2505,7 @@ if [[ "$EFFECTIVE_ACCESS_MODE" != "iap" ]]; then
   if [[ "$EXISTING_STATUS" == "found" ]]; then
     info "Admin login   : existing dashboard accounts and passwords were preserved (unchanged on upgrade; manage accounts in Settings > Access control)"
   else
-    info "Initial login : ID 'admin' / Password 'admin' on fresh installs (mandatory password change on first sign-in; Secret Manager: ${ADMIN_PW_CMD})"
+    info "Initial login : ID 'admin' / one-time password stored in Secret Manager, read it with: ${ADMIN_PW_CMD} (mandatory password change on first sign-in; the value is not printed here)"
   fi
 fi
 if [[ -n "$OAUTH_CONNECT_SECRET" && "$EFFECTIVE_ACCESS_MODE" != "iap" ]]; then

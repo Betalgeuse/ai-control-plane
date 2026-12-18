@@ -70,15 +70,15 @@ REGISTRY_RESOURCE_LIMIT = 5000
 # Reasoning engines created before this day cannot be bound to a gateway.
 BINDING_CUTOFF = dt.datetime(2026, 4, 29, tzinfo=dt.timezone.utc)
 
-GATEWAY_ID_RE = re.compile(r"^[a-z]([a-z0-9\-]{0,61}[a-z0-9])?$")
+GATEWAY_ID_RE = re.compile(r"^[a-z]([a-z0-9\-]{0,61}[a-z0-9])?\Z")
 # A gateway lives in a region such as us-central1 (not in a multi-region such as "us" or in "global").
-REGION_RE = re.compile(r"^[a-z]+(?:-[a-z]+)+[0-9]+$")
-GATEWAY_NAME_RE = re.compile(r"^projects/([^/]+)/locations/([^/]+)/agentGateways/([^/]+)$")
-REGISTRY_RE = re.compile(r"^//agentregistry\.googleapis\.com/projects/([^/]+)/locations/([^/]+)/?$")
-OPERATION_RE = re.compile(r"^projects/([a-z0-9\-\.:]+)/locations/[a-z0-9\-]+/operations/[A-Za-z0-9_.\-]+$")
-MODEL_ARMOR_SERVICE_RE = re.compile(r"^modelarmor\.[a-z0-9\-]+\.rep\.googleapis\.com$")
-LABEL_KEY_RE = re.compile(r"^[a-z][a-z0-9_\-]{0,62}$")
-LABEL_VALUE_RE = re.compile(r"^[a-z0-9_\-]{0,63}$")
+REGION_RE = re.compile(r"^[a-z]+(?:-[a-z]+)+[0-9]+\Z")
+GATEWAY_NAME_RE = re.compile(r"^projects/([^/]+)/locations/([^/]+)/agentGateways/([^/]+)\Z")
+REGISTRY_RE = re.compile(r"^//agentregistry\.googleapis\.com/projects/([^/]+)/locations/([^/]+)/?\Z")
+OPERATION_RE = re.compile(r"^projects/([a-z0-9\-\.:]+)/locations/[a-z0-9\-]+/operations/[A-Za-z0-9_.\-]+\Z")
+MODEL_ARMOR_SERVICE_RE = re.compile(r"^modelarmor\.[a-z0-9\-]+\.rep\.googleapis\.com\Z")
+LABEL_KEY_RE = re.compile(r"^[a-z][a-z0-9_\-]{0,62}\Z")
+LABEL_VALUE_RE = re.compile(r"^[a-z0-9_\-]{0,63}\Z")
 TEXT_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 SEVERITY_RANK = {"high": 3, "medium": 2, "low": 1, "info": 0}

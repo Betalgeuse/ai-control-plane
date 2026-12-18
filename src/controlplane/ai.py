@@ -21,7 +21,7 @@ DISCOVERY_TTL = 3600
 JSON_RETRY_WINDOW = 25.0
 _EXCLUDE_DISCOVERED = ("embedding", "-tts", "tts-", "image", "imagen", "veo", "live", "native-audio", "audio",
                        "robotics", "computer-use", "learnlm", "aqa")
-_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
+_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```\Z", re.IGNORECASE)
 # Pictographic and symbol ranges commonly used as emoji; stripped from model output defensively.
 _EMOJI_RE = re.compile("[\U0001F000-\U0001FAFF\U00002600-\U000027BF\U0001F900-\U0001F9FF\U00002B00-\U00002BFF"
                        "\U0000FE0F\U0000200D]")
@@ -39,7 +39,7 @@ def parse_model_id(model_id):
     family = parts[0] if parts else model_id
     version = ""
     rest = parts[1:]
-    if rest and re.match(r"^\d+(\.\d+)?$", rest[0]):
+    if rest and re.match(r"^\d+(\.\d+)?\Z", rest[0]):
         version = rest[0]
         rest = rest[1:]
     return family, version, "-".join(rest)

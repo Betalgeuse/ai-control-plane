@@ -95,8 +95,8 @@ MAX_AUDIT_CALLS = 120
 MAX_BYMODEL_DAYS = 92
 TELEMETRY_LOOKBACK_DAYS = 30
 DEFAULT_INFERENCE_LOG = "businessaicode.googleapis.com/inference_response"
-MONTH_RE = re.compile(r"^(\d{4})-(0[1-9]|1[0-2])$")
-DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+MONTH_RE = re.compile(r"^(\d{4})-(0[1-9]|1[0-2])\Z")
+DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\Z")
 SURFACE = "antigravity"     # the control plane meters and caps Antigravity only (plan section 3)
 SOURCE = "caps_api"
 
@@ -1147,10 +1147,10 @@ CAPS_ENFORCER_MANAGED_ROLES = (
     "roles/monitoring.viewer",
     "roles/bigquery.dataViewer",
 )
-_SA_EMAIL_RE = re.compile(r"^[a-z0-9._%+\-]{1,128}@[a-z0-9.\-]{1,128}\.iam\.gserviceaccount\.com$")
-_SAFE_REGION_RE = re.compile(r"^[a-z][a-z0-9-]{2,40}$")
-_SAFE_SVC_RE = re.compile(r"^[a-z][a-z0-9-]{1,62}$")
-_ORG_PARENT_RE = re.compile(r"^organizations/([0-9]{1,30})$")
+_SA_EMAIL_RE = re.compile(r"^[a-z0-9._%+\-]{1,128}@[a-z0-9.\-]{1,128}\.iam\.gserviceaccount\.com\Z")
+_SAFE_REGION_RE = re.compile(r"^[a-z][a-z0-9-]{2,40}\Z")
+_SAFE_SVC_RE = re.compile(r"^[a-z][a-z0-9-]{1,62}\Z")
+_ORG_PARENT_RE = re.compile(r"^organizations/([0-9]{1,30})\Z")
 
 
 def _caps_hub_metadata(ctx, health_info=None):
@@ -1392,6 +1392,17 @@ def caps_onboarding_plan(ctx):
     }
 
 
+def _require_workspace_projects(ctx, client, targets):
+    """Refuses project IDs that are not part of this workspace (its configured or discovered projects, including the
+    ones the Caps API does not cover yet). A well-formed ID alone is not enough for an action that changes a project
+    with the dashboard's own service account."""
+    cov = project_coverage(ctx, client=client)
+    in_scope = set(cov.get("workspaceProjects") or []) | set(cov.get("uncovered") or []) | set(ctx.all_projects)
+    outside = [pid for pid in targets if pid not in in_scope]
+    if outside:
+        raise ApiError("bad_request", "Not a project of this workspace: %s" % ", ".join(outside[:5]))
+
+
 def caps_onboarding_apply(ctx):
     """POST /api/v1/governance/antigravity/caps-onboarding/apply — grants Caps API & Enforcer managed IAM roles directly
     from the Control Plane SA on authorized projects (or org), then refreshes Caps API project discovery."""
@@ -1441,6 +1452,10 @@ def caps_onboarding_apply(ctx):
                 raise ApiError("bad_request", "Invalid project ID: %s" % pid)
             if pid not in targets:
                 targets.append(pid)
+        # Only projects of this workspace (the ones the onboarding plan offers): the service account's IAM rights
+        # are not a way to change the policy of any other project it happens to administer.
+        _require_workspace_projects(ctx, client, targets)
+
         def _apply_one(pid):
             try:
                 st, added = _merge_iam_roles(ctx, "projects/%s" % pid, role_members)
@@ -1540,6 +1555,7 @@ def enable_vertex_logging(ctx):
             raise ApiError("bad_request", "Invalid project ID: %s" % pid)
         if pid not in targets:
             targets.append(pid)
+    _require_workspace_projects(ctx, client, targets)
 
     health_info = caps_api_status(ctx, probe=True)
     hub = _caps_hub_metadata(ctx, health_info=health_info)

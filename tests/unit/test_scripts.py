@@ -633,7 +633,9 @@ esac
             self.assertIn("dlp.googleapis.com", res_zero.stderr)
             self.assertIn("roles/logging.privateLogViewer", res_zero.stderr)
             self.assertIn("roles/logging.configWriter", res_zero.stderr)
-            self.assertIn("roles/resourcemanager.projectIamAdmin", res_zero.stderr)
+            # Project IAM Admin is opt-in (GRANT_PROJECT_IAM_ADMIN=true): a default install never grants it.
+            self.assertNotIn("roles/resourcemanager.projectIamAdmin", res_zero.stderr)
+            self.assertIn("roles/resourcemanager.projectIamAdmin is not granted to", res_zero.stdout)
             self.assertIn("Data Access audit logs would be enabled across all AI services", res_zero.stdout)
 
             # 2) Alias compatibility (INITIAL_ADMINS / INITIAL_VIEWERS)
@@ -1407,8 +1409,10 @@ class CapsApiDeployTest(unittest.TestCase):
             self.assertNotIn(needle, calls, needle)
         self.assertIn("ignored settings of the retired local enforcement engine: ENFORCEMENT_SCHEDULE REALTIME_ENFORCEMENT "
                       "ENFORCEMENT_BACKEND DENY_ATTACHMENT ENFORCEMENT_JOB_REGION GRANT_ORG_ROLES", res.stderr)
-        # Project IAM Admin stays for one more release (release of leftover marker roles); the maintenance tick stays.
-        self.assertIn("--member serviceAccount:%s --role roles/resourcemanager.projectIamAdmin" % HUB_SA, res.stderr)
+        # Project IAM Admin is no longer granted by default (opt-in, test_project_iam_admin_is_opt_in_and_inherited);
+        # the maintenance tick stays.
+        self.assertNotIn("roles/resourcemanager.projectIamAdmin", calls)
+        self.assertNotIn("--role roles/resourcemanager.projectIamAdmin", res.stderr)
         self.assertIn("[dry-run] scheduler job ai-control-plane-maintenance: */15 * * * *", res.stdout)
         self.assertIn("[dry-run] a real deployment lists leftovers of the retired local enforcement engine", res.stdout)
         deploy, common = read("scripts/deploy.sh"), read("scripts/lib/common.sh")
@@ -1419,7 +1423,9 @@ class CapsApiDeployTest(unittest.TestCase):
         for gone in ("grant_org_deny_roles()", "ensure_antigravity_marker_roles()", "ensure_usage_events_sink()",
                      "pubsub.topics.setIamPolicy"):
             self.assertNotIn(gone, common, gone)
-        self.assertIn("removed in a later release", deploy.lower())
+        # Project IAM Admin is no longer "kept for one more release": it is opt-in and the script says what it is for.
+        self.assertNotIn("removed in a later release", deploy.lower())
+        self.assertIn("Project IAM Admin (opt-in, GRANT_PROJECT_IAM_ADMIN=true)", deploy)
 
     def test_removed_flags_warn_instead_of_failing(self):
         for flag in LEGACY_FLAGS:
@@ -1757,7 +1763,10 @@ with open(os.environ["FAKE_GCLOUD_LOG"], "a", encoding="utf-8") as fh:
         with open(data_files[0], encoding="utf-8") as data:
             fh.write("STORED " + data.read() + "\\n")
 if "--data-file=-" in args:
-    sys.stdin.read()  # as gcloud does: the writer of the pipe must never see a closed pipe
+    piped = sys.stdin.read()  # as gcloud does: the writer of the pipe must never see a closed pipe
+    if args[:3] == ["secrets", "versions", "add"]:
+        with open(os.environ["FAKE_GCLOUD_LOG"], "a", encoding="utf-8") as fh:
+            fh.write("PIPED %s %s\\n" % (args[3], piped))
 existing = [s for s in os.environ.get("FAKE_EXISTING", "").split(",") if s]
 said = False
 for pattern, text in json.loads(os.environ.get("FAKE_SAY", "{}")).items():
@@ -1921,9 +1930,14 @@ class DeploySettingsParityTest(unittest.TestCase):
         self.assertIn("--network cli-net --subnet cli-subnet", res.stderr)
         self.assertNotIn("cfg-net", res.stderr + res.stdout)
         self.assertIn("[dry-run] scheduler job ai-control-plane-maintenance: 0 * * * *", res.stdout)
-        self.assertIn("roles/resourcemanager.projectIamAdmin", res.stderr)  # --no-read-only beats the file
+        # --no-read-only beats the file: the governance write roles (least-privilege custom roles) are granted again.
+        self.assertIn("[dry-run] custom role projects/demo-hub-proj/roles/CustomAiControlPlaneGatewayManager", res.stdout)
+        self.assertNotIn("governance write roles skipped", res.stdout)
+        self.assertNotIn("--role roles/resourcemanager.projectIamAdmin", res.stderr)  # opt-in only, never by default
         res, _ = self.deploy(config=cfg)
-        self.assertNotIn("roles/resourcemanager.projectIamAdmin", res.stderr)
+        self.assertNotIn("CustomAiControlPlaneGatewayManager", res.stdout)
+        self.assertIn("governance write roles skipped", res.stdout)
+        self.assertNotIn("--role roles/resourcemanager.projectIamAdmin", res.stderr)
         res, _ = self.deploy(config=cfg + 'PREFLIGHT_STRICT="maybe"\n', expect_ok=False)
         self.assertIn("PREFLIGHT_STRICT must be true or false", res.stderr)
 
@@ -3793,7 +3807,11 @@ class VpcScHardeningTest(unittest.TestCase):
         text = read("scripts/deploy.sh")
         self.assertIn("maybe_upgrade_hub_caps_api()", text)
         self.assertIn("DENY_ATTACHMENT=auto|WORKSPACE_TIMEZONE=", text)
-        self.assertIn('add_secret_version "$ADMIN_SECRET_NAME" "admin"', text)
+        # The installer never writes a well-known initial password: a fresh install gets a random one-time value.
+        self.assertNotIn('add_secret_version "$ADMIN_SECRET_NAME" "admin"', text)
+        self.assertIn('_ADMIN_PW_VAL="acp-init-$(python3 -c \'import secrets,sys; sys.stdout.write(secrets.token_urlsafe(24))\')"',
+                      text)
+        self.assertNotIn("Password 'admin'", text)
         # Verify version comparison logic triggers on 1.5.0 and skips on 1.5.1+.
         for cur, expect in (("1.5.0", True), ("1.4.9", True), ("1.5.1", False), ("1.6.0", False), ("", False)):
             rc = subprocess.run(
@@ -4003,6 +4021,186 @@ class ExistingDeploymentInheritTest(unittest.TestCase):
         self.assertIn("Linked project audit datasets and log sinks (kept by default):", res_live.stdout)
         self.assertIn("bq rm -r -d demo-spoke-a:ge_analytics", res_live.stdout)
         self.assertIn("gcloud logging sinks delete ai-control-plane-ai-logs --project demo-spoke-a", res_live.stdout)
+
+
+ADMIN_PW_SECRET = "ai-control-plane-admin-password"
+PROJECT_IAM_ADMIN = "roles/resourcemanager.projectIamAdmin"
+
+
+def policy_with(*roles, member="serviceAccount:" + HUB_SA):
+    return json.dumps({"bindings": [{"role": role, "members": [member]} for role in roles]})
+
+
+class InstallerLeastPrivilegeTest(unittest.TestCase):
+    """Security review follow-up (D-01, D-02): the installer never stores a well-known initial admin password, grants
+    Project IAM Admin only on request (an existing binding is kept and reported), binds roles/iap.admin on the one
+    Cloud Run service instead of the project, and never swaps a custom role for a broader editor role."""
+
+    CONFIG = CapsApiRealRunTest.CONFIG
+
+    def run_deploy(self, *args, config="", dry_run=False, expect_ok=True, **fake):
+        FAKE_CAPS.reset(health=200, health_body=None)
+        with tempfile.TemporaryDirectory() as tmp:
+            env, log = fake_env(tmp, **fake)
+            path = os.path.join(tmp, "deploy.env")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(self.CONFIG + config)
+            res = run_script(os.path.join(ROOT, "scripts/deploy.sh"),
+                             ["--config", path, *args] + (["--dry-run"] if dry_run else []), env)
+            calls = read_log(log).splitlines()
+        if expect_ok:
+            self.assertEqual(res.returncode, 0, msg=(res.stdout, res.stderr))
+            self.assertIn("Deployment complete: demo-hub-proj", res.stdout)
+        return res, calls
+
+    # -- D-01: initial password of the built-in admin --------------------------------------------------------------
+    def piped_admin_password(self, calls):
+        return [c[len("PIPED %s " % ADMIN_PW_SECRET):] for c in calls if c.startswith("PIPED %s " % ADMIN_PW_SECRET)]
+
+    def test_fresh_install_stores_a_random_one_time_password_and_never_shows_it(self):
+        seen = []
+        for _ in range(2):
+            res, calls = self.run_deploy()
+            values = self.piped_admin_password(calls)
+            self.assertEqual(len(values), 1, calls)
+            value = values[0]
+            self.assertRegex(value, r"\Aacp-init-[A-Za-z0-9_-]{32}\Z")   # 24 random bytes: 192 bits
+            self.assertNotEqual(value.lower(), "admin")
+            # Never on a command line, never in the output: only the pipe into `secrets versions add`.
+            self.assertEqual([c for c in calls if value in c and not c.startswith("PIPED ")], [])
+            self.assertNotIn(value, res.stdout + res.stderr)
+            self.assertIn("generated a random one-time password for the built-in 'admin' account", res.stdout)
+            self.assertIn("gcloud secrets versions access latest --secret=%s --project=demo-hub-proj" % ADMIN_PW_SECRET,
+                          res.stdout)
+            self.assertNotIn("Password 'admin'", res.stdout + res.stderr)
+            self.assertIn("mandatory password change on first sign-in", res.stdout)
+            seen.append(value)
+        self.assertNotEqual(seen[0], seen[1])
+
+    def test_existing_initial_password_secret_is_never_replaced(self):
+        say = {"^secrets versions list %s " % ADMIN_PW_SECRET: "1",
+               "^secrets versions access latest --secret %s " % ADMIN_PW_SECRET: "Operator-Chosen-Pass-77"}
+        res, calls = self.run_deploy(FAKE_SAY=json.dumps(say))
+        self.assertEqual(self.piped_admin_password(calls), [])
+        self.assertEqual([c for c in calls if c.startswith("secrets versions add %s" % ADMIN_PW_SECRET)], [])
+        self.assertNotIn("well-known initial password", res.stderr)
+        self.assertNotIn("Operator-Chosen-Pass-77", res.stdout + res.stderr)
+
+    def test_existing_secret_that_still_holds_admin_is_kept_and_reported(self):
+        say = {"^secrets versions list %s " % ADMIN_PW_SECRET: "1",
+               "^secrets versions access latest --secret %s " % ADMIN_PW_SECRET: "admin"}
+        res, calls = self.run_deploy(FAKE_SAY=json.dumps(say))
+        self.assertEqual(self.piped_admin_password(calls), [])   # the installer does not touch an existing secret
+        self.assertIn("%s still holds the well-known initial password 'admin'" % ADMIN_PW_SECRET, res.stderr)
+        self.assertIn("gcloud secrets versions add %s --project demo-hub-proj --data-file=-" % ADMIN_PW_SECRET, res.stderr)
+
+    def test_retired_initial_password_is_not_regenerated(self):
+        # After the first password change the application leaves an enabled sentinel version (__RETIRED__).
+        say = {"^secrets versions list %s " % ADMIN_PW_SECRET: "2",
+               "^secrets versions access latest --secret %s " % ADMIN_PW_SECRET: "__RETIRED__"}
+        res, calls = self.run_deploy(FAKE_SAY=json.dumps(say))
+        self.assertEqual(self.piped_admin_password(calls), [])
+        self.assertNotIn("well-known initial password", res.stderr)
+
+    def test_dry_run_generates_nothing(self):
+        res, calls = self.run_deploy(dry_run=True)
+        self.assertEqual(self.piped_admin_password(calls), [])
+        self.assertIn("fresh installs get a random one-time password", res.stdout)
+
+    # -- D-02: Project IAM Admin is opt-in, an existing binding is inherited -----------------------------------------
+    def test_project_iam_admin_is_opt_in_and_inherited(self):
+        grant = "projects add-iam-policy-binding demo-hub-proj --member serviceAccount:%s --role %s" % (
+            HUB_SA, PROJECT_IAM_ADMIN)
+        res, calls = self.run_deploy()
+        self.assertEqual([c for c in calls if PROJECT_IAM_ADMIN in c], [])
+        self.assertIn("%s is not granted to %s (default)" % (PROJECT_IAM_ADMIN, HUB_SA), res.stdout)
+        self.assertIn("GRANT_PROJECT_IAM_ADMIN=true", res.stdout)
+        # Opt-in grants it.
+        res, calls = self.run_deploy(config='GRANT_PROJECT_IAM_ADMIN="true"\n')
+        self.assertEqual(len([c for c in calls if c.startswith(grant)]), 1, calls)
+        # An earlier install granted it: kept (not granted again, not removed), with the command that removes it.
+        for config in ("", 'GRANT_PROJECT_IAM_ADMIN="false"\n'):
+            res, calls = self.run_deploy(config=config, FAKE_POLICY=policy_with(PROJECT_IAM_ADMIN))
+            self.assertEqual([c for c in calls if PROJECT_IAM_ADMIN in c], [], config)
+            self.assertEqual([c for c in calls if "remove-iam-policy-binding" in c], [], config)
+            self.assertIn("NOTE: %s has %s from an earlier install (kept" % (HUB_SA, PROJECT_IAM_ADMIN), res.stdout)
+            self.assertIn("gcloud projects remove-iam-policy-binding demo-hub-proj --member=serviceAccount:%s --role=%s"
+                          % (HUB_SA, PROJECT_IAM_ADMIN), res.stdout)
+        # --read-only wins over the opt-in.
+        res, calls = self.run_deploy("--read-only", config='GRANT_PROJECT_IAM_ADMIN="true"\n')
+        self.assertEqual([c for c in calls if PROJECT_IAM_ADMIN in c], [])
+        res, _ = self.run_deploy(config='GRANT_PROJECT_IAM_ADMIN="maybe"\n', expect_ok=False)
+        self.assertIn("GRANT_PROJECT_IAM_ADMIN must be true, false or auto", res.stderr)
+
+    # -- D-02: no editor role in place of a custom role ---------------------------------------------------------------
+    EDITORS = ("roles/discoveryengine.editor", "roles/networkservices.editor", "roles/networksecurity.editor")
+
+    def assert_no_editor_grant(self, calls):
+        for role in self.EDITORS:
+            self.assertEqual([c for c in calls if role in c], [], role)
+
+    def test_custom_role_that_cannot_be_created_is_reported_and_no_editor_role_is_granted(self):
+        res, calls = self.run_deploy(FAKE_FAIL_RE=r"^iam roles create ")
+        self.assert_no_editor_grant(calls)
+        self.assertIn("CustomAiControlPlaneLicenseReader could not be created", res.stderr)
+        self.assertIn("Gemini Enterprise license seats stay hidden", res.stderr)
+        self.assertIn("roles/discoveryengine.editor is not granted in its place", res.stderr)
+        self.assertIn("CustomAiControlPlaneGatewayManager could not be created", res.stderr)
+        self.assertIn("stays unavailable (read-only)", res.stderr)
+        self.assertIn("roles/networkservices.editor and roles/networksecurity.editor are not granted in its place",
+                      res.stderr)
+        # The script itself has no path left that binds one of these roles.
+        deploy = read("scripts/deploy.sh")
+        for role in self.EDITORS:
+            self.assertNotRegex(deploy, r'grant_(optional_role|member)[^\n]*"%s"' % re.escape(role))
+
+    def test_custom_role_in_its_deletion_window_is_reported_and_no_editor_role_is_granted(self):
+        say = {"^iam roles describe CustomAiControlPlane(LicenseReader|GatewayManager) ": "True"}
+        res, calls = self.run_deploy(FAKE_SAY=json.dumps(say))
+        self.assert_no_editor_grant(calls)
+        self.assertIn("CustomAiControlPlaneLicenseReader was deleted and could not be restored", res.stderr)
+        self.assertIn("CustomAiControlPlaneGatewayManager was deleted and could not be restored", res.stderr)
+
+    def test_editor_role_from_an_earlier_fallback_is_kept_and_named(self):
+        res, calls = self.run_deploy(FAKE_FAIL_RE=r"^iam roles create ",
+                                     FAKE_POLICY=policy_with("roles/discoveryengine.editor"))
+        self.assert_no_editor_grant(calls)   # neither granted again nor removed
+        self.assertIn("NOTE: %s still has roles/discoveryengine.editor from an earlier install's fallback (kept)" % HUB_SA,
+                      res.stdout)
+
+    # -- D-02: roles/iap.admin on the one service, not the project ---------------------------------------------------
+    def test_iap_admin_is_bound_on_the_service_not_on_the_project(self):
+        res, calls = self.run_deploy()   # access mode google: the sign-in bridge is the IAP-protected service
+        iap = [c for c in calls if "roles/iap.admin" in c]
+        self.assertEqual(iap, ["iap web add-iam-policy-binding --resource-type=cloud-run "
+                               "--service=ai-control-plane-signin --region=asia-northeast3 --project=demo-hub-proj "
+                               "--member=serviceAccount:%s --role=roles/iap.admin --quiet" % HUB_SA], calls)
+        self.assertIn("on the IAP resource of ai-control-plane-signin only", res.stdout)
+        res, calls = self.run_deploy("--access-mode", "iap", dry_run=True)
+        self.assertEqual([c for c in calls if "roles/iap.admin" in c], [])
+        self.assertIn("[dry-run] roles/iap.admin -> serviceAccount:%s on the IAP resource of Cloud Run service "
+                      "ai-control-plane only" % HUB_SA, res.stdout)
+        self.assertNotRegex(read("scripts/deploy.sh"), r'grant_(optional_role|member)[^\n]*roles/iap\.admin')
+
+    def test_project_wide_iap_admin_of_an_earlier_install_is_kept_and_named(self):
+        res, calls = self.run_deploy(FAKE_POLICY=policy_with("roles/iap.admin"))
+        self.assertEqual([c for c in calls if "remove-iam-policy-binding" in c], [])
+        self.assertIn("NOTE: %s still has the project-wide roles/iap.admin from an earlier install (kept" % HUB_SA,
+                      res.stdout)
+
+    def test_refused_service_level_iap_admin_is_reported_with_the_command(self):
+        res, calls = self.run_deploy(FAKE_FAIL_RE=r"^iap web add-iam-policy-binding .*--role=roles/iap\.admin")
+        self.assertEqual([c for c in calls if c.startswith("projects add-iam-policy-binding") and "iap.admin" in c], [])
+        self.assertIn("could not grant roles/iap.admin on the IAP resource of ai-control-plane-signin", res.stderr)
+        self.assertIn("stays unavailable (sign-in itself works)", res.stderr)
+
+    def test_terraform_matches_the_installer_defaults(self):
+        variables, main = read("terraform/variables.tf"), read("terraform/main.tf")
+        block = variables[variables.index('variable "grant_project_iam_admin"'):]
+        self.assertRegex(block[:block.index("}") + 1], r"default\s+=\s+false")
+        self.assertIn("var.grant_project_iam_admin || var.enable_governance_actions", main)
+        for role in self.EDITORS + ("roles/iap.admin",):
+            self.assertNotIn('"%s"' % role, main, role)
 
 
 if __name__ == "__main__":

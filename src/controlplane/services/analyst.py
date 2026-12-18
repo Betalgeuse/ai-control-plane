@@ -354,6 +354,76 @@ def guard_sql(sql, allowlist, default_project):
 
 
 # ---------------------------------------------------------------------------
+# Second control: what BigQuery itself resolves (dry run)
+# ---------------------------------------------------------------------------
+
+_SAFE_REF = re.compile(r"\A[A-Za-z0-9_\-]+(\.[A-Za-z0-9_\-*]+){1,2}\Z")
+# BigQuery lists at most this many referenced tables for one statement; a longer list may be incomplete.
+DRY_RUN_TABLE_LIST_LIMIT = 50
+
+
+def direct_refs(sql, default_project):
+    """(project, dataset, table) of every table the statement names itself, as guard_sql reads it (CTE names and
+    INFORMATION_SCHEMA views are not tables of a dataset and are left out)."""
+    text, idents = strip_sql(sql)
+    out = []
+    for ref in table_refs(text, idents):
+        parts = [p for p in ref.split(".") if p]
+        if "information_schema" in [p.lower() for p in parts]:
+            continue
+        if len(parts) == 2:
+            parts = [default_project] + parts
+        if len(parts) == 3 and tuple(parts) not in out:
+            out.append(tuple(parts))
+    return out
+
+
+def verify_dry_run(ctx, sql, allowlist, max_bytes):
+    """Runs the statement as a BigQuery dry run (nothing is read or billed) and checks what BigQuery resolved, not
+    what the text looks like: the statement is a single SELECT, every table and routine it reads is in an allowed
+    dataset, and it stays under the byte limit. Raises GuardError when a rule is broken and GcpError when the dry
+    run itself fails (the statement is then not run either).
+
+    A view in an allowed dataset may read tables elsewhere: an administrator made that view part of the allowed
+    data. Such a table is accepted only when a dry run of the allowed view alone names it too, so a table the
+    statement reaches by any other way is refused."""
+    plan = ctx.gcp.dry_run_query(sql, quota_project=ctx.quota_project, module="analyst")
+    if plan.get("statementType") != "SELECT":
+        raise GuardError("BigQuery reads the statement as %s, not SELECT" % (plan.get("statementType") or "unknown"))
+    allow = {(p.lower(), d) for p, d in allowlist}
+
+    def outside(items):
+        return [item for item in items if (item[0].lower(), item[1]) not in allow]
+
+    tables, routines = outside(plan.get("tables") or []), outside(plan.get("routines") or [])
+    if tables or routines:
+        seen_tables, seen_routines = set(), set()
+        for ref in direct_refs(sql, ctx.quota_project):
+            if (ref[0].lower(), ref[1]) not in allow or not _SAFE_REF.match(".".join(ref)):
+                continue
+            try:
+                own = ctx.gcp.dry_run_query("SELECT 1 FROM `%s` LIMIT 0" % ".".join(ref),
+                                            quota_project=ctx.quota_project, module="analyst")
+            except GcpError:
+                continue
+            seen_tables.update(own.get("tables") or [])
+            seen_routines.update(own.get("routines") or [])
+        tables = [t for t in tables if t not in seen_tables]
+        routines = [r for r in routines if r not in seen_routines]
+    if tables:
+        raise GuardError("BigQuery resolves table %s outside the allowed datasets" % ".".join(tables[0]))
+    if routines:
+        raise GuardError("BigQuery resolves routine %s outside the allowed datasets" % ".".join(routines[0]))
+    if len(plan.get("tables") or []) >= DRY_RUN_TABLE_LIST_LIMIT:
+        # A list this long may be cut short by BigQuery, so "everything is allowed" cannot be concluded from it.
+        raise GuardError("the statement reads too many tables to verify")
+    if int(plan.get("bytes") or 0) > int(max_bytes):
+        raise GcpError("cost_limit", message="the query would process %d bytes (limit %d)" % (
+            int(plan.get("bytes") or 0), int(max_bytes)))
+    return plan
+
+
+# ---------------------------------------------------------------------------
 # Schema context
 # ---------------------------------------------------------------------------
 
@@ -682,10 +752,17 @@ def chat(ctx):
             result["durationMs"] = int((time.monotonic() - started) * 1000)
             return result
         try:
+            # Second control after the text guard: BigQuery's own reading of the statement (dry run, nothing read).
+            verify_dry_run(ctx, sql, allow, int(analyst_cfg["max_bytes_billed"]))
             res = ctx.gcp.query(sql, {}, quota_project=ctx.quota_project, module="analyst",
                                 max_bytes=int(analyst_cfg["max_bytes_billed"]), max_rows=max_rows + 1)
             last_error = None
             break
+        except GuardError as err:
+            LOG.warning("analyst dry run rejected query reason=%s", err)
+            result.update({"answer": msgs["guard"], "sql": "", "chart": None})
+            result["durationMs"] = int((time.monotonic() - started) * 1000)
+            return result
         except GcpError as err:
             last_error = err
             LOG.info("analyst query attempt=%d failed kind=%s", attempt, err.kind)

@@ -45,8 +45,8 @@ MONITORING_V3 = "https://monitoring.googleapis.com/v3/projects/%s/timeSeries"
 EXPORT_BYTES_METRIC = "logging.googleapis.com/exports/byte_count"
 LOG_BYTES_METRIC = "logging.googleapis.com/byte_count"
 STATE_DOC = "telemetry_routing"
-ROUTE_ID_RE = re.compile(r"^rt_[0-9a-f]{8}$")
-SINK_NAME_RE = re.compile(r"^[A-Za-z0-9_\-]{1,100}$")
+ROUTE_ID_RE = re.compile(r"^rt_[0-9a-f]{8}\Z")
+SINK_NAME_RE = re.compile(r"^[A-Za-z0-9_\-]{1,100}\Z")
 GIB = float(2 ** 30)
 MAX_LOGS_PER_ROUTE = 60
 MAX_FILTER_CHARS = 18000
@@ -383,7 +383,8 @@ def apply_retention(ctx, route, pol):
     updated = 0
     for log_name in route.get("logs") or []:
         table = profile.sanitize_log_name(urllib.parse.unquote(log_name.split("/logs/", 1)[-1]))
-        url = "%s/projects/%s/datasets/%s/tables/%s" % (BQ_V2, ctx.project, pol["dataset"], table)
+        url = "%s/projects/%s/datasets/%s/tables/%s" % (BQ_V2, ctx.project, urllib.parse.quote(pol["dataset"], safe=""),
+                                                        urllib.parse.quote(table, safe=""))
         try:
             meta = ctx.rest("GET", url)
         except GcpError:

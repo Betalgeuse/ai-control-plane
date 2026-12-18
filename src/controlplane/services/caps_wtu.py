@@ -22,8 +22,8 @@ from . import caps_governance
 POOLS_PATH = "/v1/wtu/pools"
 QUOTA_STATUS_PATH = "/v1/users/{email}/quota-status"
 ENDPOINTS = (("GET", POOLS_PATH), ("GET", QUOTA_STATUS_PATH))
-_AS_OF_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?(\.\d+)?(Z|[+-]\d{2}:\d{2})$")
-_EMAIL_RE = re.compile(r"^[^@\s]{1,128}@[A-Za-z0-9.-]{1,253}$")
+_AS_OF_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?(\.\d+)?(Z|[+-]\d{2}:\d{2})\Z")
+_EMAIL_RE = re.compile(r"^[^@\s]{1,128}@[A-Za-z0-9.-]{1,253}\Z")
 
 
 def _params(ctx) -> dict:

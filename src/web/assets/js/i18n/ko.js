@@ -2464,7 +2464,7 @@ const KO = {
   "Domain or Google account": "도메인 또는 Google 계정",
   "Allow Google sign-in": "Google 로그인 허용",
   "IAP access could not be read": "IAP 허용 목록을 읽지 못했습니다",
-  "The dashboard service account needs IAP Policy Admin (roles/iap.admin) on this project. Deploy again or grant the role.": "대시보드 서비스 계정에 이 프로젝트의 IAP 정책 관리자(roles/iap.admin) 역할이 필요합니다. 다시 배포하거나 역할을 부여하세요.",
+  "The dashboard service account needs IAP Policy Admin (roles/iap.admin) on the IAP-protected service. Deploy again or grant the role.": "대시보드 서비스 계정에 IAP로 보호되는 서비스의 IAP 정책 관리자(roles/iap.admin) 역할이 필요합니다. 다시 배포하거나 역할을 부여하세요.",
   "Try again in a moment.": "잠시 후 다시 시도하세요.",
   "Google sign-in (Identity-Aware Proxy)": "Google 로그인 (Identity-Aware Proxy)",
   "Can sign in with Google:": "Google 로그인 가능:",
