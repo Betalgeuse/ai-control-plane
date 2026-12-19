@@ -2,6 +2,22 @@
 
 All notable changes to AI Control Plane are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## 2.8.2 — 2026-12-19
+
+Caps API timezone auto-alignment, 1-click admin sync endpoint (`POST /api/v1/system/caps-timezone`), and prominent mismatch auto-popup modal with legacy CLI fallback.
+
+### Added
+
+- **1-click Caps API timezone sync API & admin metadata (`src/controlplane/services/system.py`, `src/controlplane/services/caps_governance.py`, `src/controlplane/app.py`)**:
+  - Added admin-only, CSRF-protected `POST /api/v1/system/caps-timezone` calling Caps API `PUT /v1/caps/policy` with `workspace_timezone` and `reset_timezone`, clearing cached health/usage probes, verifying live alignment, recording a `caps_timezone.synced` audit entry on success, and returning a shell-safe fallback `gcloud` command (`synced: false`, `reason: "caps_api_env_required"`) when connected to an older Caps API (`< 1.7.2`).
+  - Enriched `capsApi` in `/api/v1/bootstrap` and `/api/v1/health` with `workspaceTimezone`, `hubProject`, `hubRegion`, and `serviceName` for admin callers while preserving the minimal 5-key masked response for viewers (`health_viewer_view`).
+- **Auto-popup timezone mismatch modal & persistent entry points (`src/web/assets/js/main.js`, `src/web/assets/css/app.css`, `src/web/assets/js/i18n/ko.js`)**:
+  - Automatically opens a native `<dialog>` modal once per browser session per mismatch pair (`sessionStorage` key `acp.tzMismatchDismissed.<capsTz>.<wsTz>`) for admins when `capsApi.timezoneMismatch` is detected, showing a side-by-side comparison (`Caps API` vs `Workspace`), 1-click "Sync Caps API to {tz} now" button (with copyable `gcloud` command + Re-check fallback for legacy Caps APIs), 1-click "Set this workspace to {tz}" button, and "Later" dismiss button.
+  - Added a persistent "Fix now" action button under the Caps API warning row in the Data Source Health popover and a clickable top notice bar when the modal is dismissed while mismatch persists.
+- **Installer Caps API timezone auto-alignment (`scripts/deploy.sh`)**:
+  - Added `maybe_align_hub_caps_timezone` so same-project hub Caps API deployments (`CAPS_API_PROJECT == PROJECT_ID`) automatically align Cloud Run service and `-enforcer` job `WORKSPACE_TIMEZONE` to AI Control Plane's `WORKSPACE_TIMEZONE` even when no image upgrade is needed (`>= 1.5.1`).
+  - Emits a clear `[주의]` warning with the exact alignment `gcloud` command when a cross-project Caps API reports a different timezone.
+
 ## 2.8.1 — 2026-12-18
 
 Blank-project live deployment hardening: Cloud Run IAP `ServiceNotAllowed` preflight detection and one-click OAuth client wiring, sign-in page troubleshooting UX, org-policy/VPC-SC preflight reliability, and blank-project telemetry & API-propagation fixes.

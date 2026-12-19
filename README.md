@@ -9,7 +9,7 @@ Google Cloud의 생성형 AI 사용 현황, 비용, 보안, 접근 통제를 하
 Gemini Enterprise · Gemini Platform · Gemini Notebook · Antigravity · Model Armor · FinOps
 
 [![CI Tests](https://github.com/ldu1225/ai-control-plane/actions/workflows/tests.yml/badge.svg)](https://github.com/ldu1225/ai-control-plane/actions/workflows/tests.yml)
-[![Release](https://img.shields.io/badge/release-v2.8.1-18181B?style=flat-square)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v2.8.2-18181B?style=flat-square)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-Apache%202.0-18181B?style=flat-square)](LICENSE)
 [![Cloud Run](https://img.shields.io/badge/Google%20Cloud-Cloud%20Run-18181B?style=flat-square&logo=googlecloud&logoColor=white)](#3-빠른-시작-명령-한-번으로-배포)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-18181B?style=flat-square&logo=python&logoColor=white)](#2-아키텍처)
@@ -486,7 +486,7 @@ bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/i
 | `SERVICE_NAME` | `ai-control-plane` | Cloud Run 서비스 이름(`--service-name`). 서비스 계정, 버킷, 시크릿, 싱크, 스케줄러 작업 이름에도 쓰입니다. |
 | `ORGANIZATION_NAME` | `Your Organization`(GCP 조직/프로젝트 이름 자동 탐지) | 헤더와 로그인 화면에 표시할 조직명(`--org-name`) |
 | `DEFAULT_LOCALE` | `ko` | 기본 언어 `ko` 또는 `en`. 사용자는 화면에서 바꿀 수 있습니다. |
-| `WORKSPACE_TIMEZONE` | `Asia/Seoul` | 날짜 표시와 일별 집계 시간대. Antigravity 정산 기간과 초기화 시간대는 Caps API 정책을 따르며, Caps API 시간대와 다르면 상태 페이지에 한 번 표시합니다([8.6](#86-caps-api를-설정하지-않았거나-연결할-수-없을-때)). |
+| `WORKSPACE_TIMEZONE` | `Asia/Seoul` | 날짜 표시와 일별 집계 시간대. 같은 프로젝트의 Caps API(`CAPS_API_PROJECT == PROJECT_ID`)는 배포 시 이 값으로 `WORKSPACE_TIMEZONE`을 자동 정렬하며, 다른 프로젝트의 Caps API와 다르면 관리자 화면에 시간대 불일치 안내 모달(1-클릭 동기화)과 데이터 소스 상태 경고를 표시합니다([8.6](#86-caps-api를-설정하지-않았거나-연결할-수-없을-때)). |
 | `PRODUCT_NAME` | 비어 있음 | 제품명 변경(화이트라벨). 비우면 `AI Control Plane` |
 | `DISABLED_MODULES` | 비어 있음 | 배포할 때 숨길 모듈(쉼표 구분). 설정 > 모듈에서 다시 켤 수 있습니다. 모듈 ID: `overview`, `gemini_enterprise`, `notebooklm`, `model_usage`, `agent_gateway`, `agent_registry`, `agent_deployments`, `model_armor`, `users`, `antigravity`, `finops`, `chargeback`, `telemetry`, `analyst` |
 
@@ -1048,8 +1048,8 @@ Caps API 프로젝트 하드 캡은 그 프로젝트의 모든 주체(서비스 
 - `CAPS_API_BASE_URL`과 API 키가 없으면 다음 화면은 `HTTP 503`, 코드 `caps_api_not_configured`와 조치 안내로 답합니다: Antigravity 통제(상태, 규칙, 검토, 지금 집행 실행, 집행 카드, 감사 로그), 월 예산, 프로젝트 하드 캡, 비용 정산의 진행 중인 달, 사용자 화면의 접근 조치.
 - 개요, 사용자, 모델처럼 여러 소스를 합치는 화면은 계속 동작하고, Antigravity 부분에만 `caps_api_not_configured` 경고를 표시합니다.
 - 사용자 화면의 접근 상태는 모두 Caps API 행에서 옵니다: `active`·`over_cap` → 허용, `suspended` 또는 기한이 있는 수동 차단 → 한도 정지, `block` → 차단, 행 없음 → 허용. Caps API를 읽지 못하면 `UNKNOWN`(사유 `CAPS_API_UNAVAILABLE`)입니다.
-- `GET /api/v1/health`에는 Caps API 점검과 `capsApi` 객체(`configured`, `reachable`, `version`, `timezone`, `timezoneMismatch`)가 있습니다. `GET /api/v1/bootstrap`은 마지막 점검 결과로 같은 객체를 줍니다.
-- Caps API는 자체 워크스페이스 시간대로 날짜만 셉니다. AI Control Plane의 `WORKSPACE_TIMEZONE`과 다르면 화면마다 경고하지 않고 상태 페이지에 한 번 표시합니다.
+- `GET /api/v1/health`에는 Caps API 점검과 `capsApi` 객체(`configured`, `reachable`, `version`, `timezone`, `timezoneMismatch`; 관리자 호출 시 `workspaceTimezone`, `hubProject`, `hubRegion`, `serviceName` 추가)가 있습니다. `GET /api/v1/bootstrap`은 마지막 점검 결과로 같은 객체를 줍니다.
+- Caps API는 자체 워크스페이스 시간대로 날짜만 셉니다. AI Control Plane의 `WORKSPACE_TIMEZONE`과 다르면 관리자 접속 시 시간대 불일치 모달이 세션당 한 번 자동으로 열려 1-클릭으로 Caps API(`POST /api/v1/system/caps-timezone`, Caps API `v1.7.2+`) 또는 워크스페이스 시간대를 맞출 수 있으며, 구버전 Caps API에서는 복사 가능한 `gcloud` 명령과 다시 확인 버튼을 안내합니다. 모달을 닫아도 불일치가 남아 있으면 상단 알림 바와 데이터 소스 상태 패널의 **지금 맞추기** 버튼으로 언제든 다시 열 수 있습니다.
 - Antigravity 통제 화면의 정산 기간, 초기화 시각, 마지막 활동·집행 시각은 Caps 정책의 초기화 시간대(`reset_timezone`)로 표시합니다. 예를 들어 `Asia/Seoul`이면 초기화가 `00:00 KST`로 보입니다.
 - 토큰 단가는 Caps API 가격표(`GET /v1/pricing`)를 쓰며 정책 및 운영 탭에 "Caps API 가격표 · 모델 N개"로, 사용량 출처는 "Caps API"로 표시합니다.
 
@@ -1165,7 +1165,7 @@ Caps API 프로젝트 하드 캡은 그 프로젝트의 모든 주체(서비스 
 # 1. 이미지 빌드
 gcloud artifacts repositories create ai-control-plane --repository-format=docker --location=REGION --project=PROJECT_ID
 gcloud builds submit --project=PROJECT_ID --region=REGION \
-  --tag REGION-docker.pkg.dev/PROJECT_ID/ai-control-plane/ai-control-plane:2.8.1 .
+  --tag REGION-docker.pkg.dev/PROJECT_ID/ai-control-plane/ai-control-plane:2.8.2 .
 
 # 2. 변수 파일 작성 후 적용 (terraform.tfvars는 Git 제외)
 cd terraform
@@ -1533,7 +1533,8 @@ Git이 공개할 파일을 검사해 비밀 정보(개인 키, API 키, OAuth �
 | `GET /api/v1/auth/state`, `POST /api/v1/auth/login` | 공개 | 로그인 상태(배포 후 응답 확인에도 사용), ID/비밀번호 로그인 |
 | `POST /api/v1/auth/logout` | 로그인 | 로그아웃 |
 | `GET /api/v1/bootstrap`, `GET /api/v1/session` | 로그인 | 화면 초기화 정보(프로젝트 목록·통화, 마지막 점검의 `capsApi` 포함), 세션과 CSRF 토큰 |
-| `GET /api/v1/health` | 로그인 | 데이터 소스 상태. Caps API 점검과 `capsApi` 객체(`configured`, `reachable`, `version`, `timezone`, `timezoneMismatch`) 포함 |
+| `GET /api/v1/health` | 로그인 | 데이터 소스 상태. Caps API 점검과 `capsApi` 객체(`configured`, `reachable`, `version`, `timezone`, `timezoneMismatch`, 관리자는 `workspaceTimezone`·허브 메타 포함) |
+| `POST /api/v1/system/caps-timezone` | 관리자 | Caps API 워크스페이스·초기화 시간대 1-클릭 동기화(구버전 Caps API는 `gcloud` 명령 안내) |
 | `GET /api/v1/settings` | 로그인 | 설정 조회(viewer는 배포 식별자를 가린 읽기 전용 보기) |
 | `POST /api/v1/settings`, `POST /api/v1/settings/reset` | 관리자 | 설정 저장, 섹션별 재설정 |
 | `GET /api/v1/ai/models` | 로그인 | AI 엔진에서 쓸 수 있는 모델 |

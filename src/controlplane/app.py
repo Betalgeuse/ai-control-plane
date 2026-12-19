@@ -85,7 +85,9 @@ _route("POST", "/api/v1/access/iap", access.allow_iap, admin=True, mask=False)
 _route("POST", "/api/v1/access/iap/sync", access.sync_iap, admin=True, mask=False)
 _route("POST", "/api/v1/access/oauth", access.connect_oauth, admin=True, handler=True, mask=False)
 _route("POST", "/api/v1/access/oauth/delete", access.disconnect_oauth, admin=True, mask=False)
-_route("GET", "/api/v1/health", system.health)
+_route("GET", "/api/v1/health", system.health, viewer_view=system.health_viewer_view)
+_route("POST", "/api/v1/system/caps-timezone", caps_governance.require(system.sync_caps_timezone), admin=True,
+       rate="governance", mask=False)
 _route("GET", "/api/v1/system/available-months", system.available_months, cache=True, ttl=1800)
 # Viewers get the read-only settings view (deployment identifiers hidden, storage details reduced).
 _route("GET", "/api/v1/settings", system.settings_get, mask=False, viewer_view=system.settings_viewer_view)

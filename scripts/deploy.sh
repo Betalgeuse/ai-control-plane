@@ -529,8 +529,8 @@ CAPS_API_SERVICE="$(trim_ws "${CAPS_API_SERVICE:-gcp-ai-usage-caps-api}")"
 AUTO_UPGRADE_CAPS_API="$(trim_ws "${AUTO_UPGRADE_CAPS_API:-true}" | tr '[:upper:]' '[:lower:]')"
 # The Caps API release the hub auto-upgrade (maybe_upgrade_hub_caps_api) builds: a release tag AND the commit that tag
 # must be. Both are fixed in this file on purpose (no environment override): updating them is a reviewed change.
-readonly CAPS_UPGRADE_TAG="v1.7.1"
-readonly CAPS_UPGRADE_COMMIT="b885bee16905f46fc11eb75f013006d61960c8d9"
+readonly CAPS_UPGRADE_TAG="v1.7.2"
+readonly CAPS_UPGRADE_COMMIT="4ff856a64fdfa80776c0359b86411cf19b4fe547"
 case "$(trim_ws "${ROTATE_CAPS_API_KEY:-0}" | tr '[:upper:]' '[:lower:]')" in
   1|true|yes) ROTATE_CAPS_API_KEY=1 ;;
   *) ROTATE_CAPS_API_KEY=0 ;;
@@ -943,6 +943,8 @@ caps_api_get() {
 CAPS_HEALTH_STATUS=""
 CAPS_HEALTH_SERVICE=""
 CAPS_HEALTH_VERSION=""
+CAPS_HEALTH_TIMEZONE=""
+CAPS_UPGRADED_THIS_RUN=0
 # The read-only checks below (Caps API health, caller roles, billing, organization policies) collect their blockers
 # and stop once, in preflight_finish, so one run reports all of them (install report: every owner at once).
 PREFLIGHT_COLLECT=1
@@ -966,15 +968,16 @@ try:
 except Exception:  # pylint: disable=broad-except
     doc = None
 if not isinstance(doc, dict):
-    print("||")
+    print("|||")
 else:
     def _clean(key):
         val = doc.get(key)
-        return "" if val is None else str(val).replace("|", "").strip()[:40]
-    print("%s|%s|%s" % (_clean("status"), _clean("service"), _clean("version")))
+        return "" if val is None else str(val).replace("|", "").strip()[:64]
+    tz = _clean("workspace_timezone") or _clean("timezone")
+    print("%s|%s|%s|%s" % (_clean("status")[:40], _clean("service")[:40], _clean("version")[:40], tz))
 PYHEALTH
 )"
-  IFS='|' read -r CAPS_HEALTH_STATUS CAPS_HEALTH_SERVICE CAPS_HEALTH_VERSION <<<"$_CAPS_HEALTH_META"
+  IFS='|' read -r CAPS_HEALTH_STATUS CAPS_HEALTH_SERVICE CAPS_HEALTH_VERSION CAPS_HEALTH_TIMEZONE <<<"$_CAPS_HEALTH_META"
   [[ -z "$CAPS_HEALTH_STATUS" || "$CAPS_HEALTH_STATUS" == "ok" ]] \
     || guide_block caps_api_unhealthy "GET /v1/health status ${CAPS_HEALTH_STATUS}" "code=200 status ${CAPS_HEALTH_STATUS}"
   [[ -z "$CAPS_HEALTH_STATUS" || "$CAPS_HEALTH_STATUS" == "ok" ]] \
@@ -1135,7 +1138,25 @@ caps_check_key() {  # caps_check_key [fresh]: GET /v1/caps/policy with the key: 
     break
   done
   case "$code" in
-    200) info "Caps API key accepted (GET /v1/caps/policy: HTTP 200)" ;;
+    200)
+      info "Caps API key accepted (GET /v1/caps/policy: HTTP 200)"
+      if [[ -z "$CAPS_HEALTH_TIMEZONE" ]]; then
+        CAPS_HEALTH_TIMEZONE="$(python3 - "${CAPS_KEY_DIR}/body" <<'PYPTZ'
+import json, sys
+try:
+    doc = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:  # pylint: disable=broad-except
+    doc = None
+if isinstance(doc, dict):
+    pol = doc.get("policy") if isinstance(doc.get("policy"), dict) else doc
+    for k in ("workspace_timezone", "timezone", "reset_timezone"):
+        v = pol.get(k)
+        if isinstance(v, str) and v.strip():
+            print(v.strip()[:64])
+            break
+PYPTZ
+)"
+      fi ;;
     401|403) guide_block caps_api_key_rejected "GET /v1/caps/policy returned HTTP ${code}" "code=${code}"
       guide_stopped_by_blockers
       die "the Caps API refused the key (GET /v1/caps/policy returned HTTP ${code}): it is invalid, revoked or lacks the scope caps:read. Issue a new one with --rotate-caps-api-key --caps-api-project CAPS_PROJECT, or export CAPS_API_KEY with a key that has the scopes usage:read caps:read caps:write users:write models:read models:write, then re-run." ;;
@@ -1996,13 +2017,95 @@ PYVER2
 )"
   if [[ "$new_code" == "200" ]]; then
     CAPS_HEALTH_VERSION="${new_ver:-$caps_ver}"
+    CAPS_HEALTH_TIMEZONE="$WORKSPACE_TIMEZONE"
+    CAPS_UPGRADED_THIS_RUN=1
     info "Caps API upgraded automatically: ${CAPS_API_SERVICE} v${CAPS_HEALTH_VERSION} (DENY_ATTACHMENT=auto, WORKSPACE_TIMEZONE=${WORKSPACE_TIMEZONE}${org_id:+, ORG_ID=${org_id}})"
   else
     warn "Caps API upgrade finished but GET /v1/health returned HTTP ${new_code}; continuing dashboard deployment"
   fi
 }
 
+# Lightweight timezone alignment for the connected Caps API:
+# - Same-project hub Caps API (CAPS_API_PROJECT == PROJECT_ID): inspects WORKSPACE_TIMEZONE on the running Cloud Run
+#   service and aligns both the service and its -enforcer job to WORKSPACE_TIMEZONE when unset or mismatched.
+# - Cross-project Caps API (CAPS_API_PROJECT != PROJECT_ID): warns clearly with the exact gcloud command if live
+#   Caps API health/policy reports a different timezone.
+# Best-effort only: failures log a warning and never block AI Control Plane deployment.
+maybe_align_hub_caps_timezone() {
+  [[ "$DRY_RUN" == "1" ]] && return 0
+  [[ "$CAPS_UPGRADED_THIS_RUN" == "1" ]] && return 0
+  [[ -n "$WORKSPACE_TIMEZONE" ]] || return 0
+  [[ "$WORKSPACE_TIMEZONE" =~ ^[A-Za-z_]+(/[A-Za-z0-9_+-]+)*$ ]] || return 0
+
+  local caps_region="" cur_tz="" svc_json="" target_proj=""
+  if [[ "$CAPS_API_BASE_URL" =~ \.([a-z]+-[a-z]+[0-9]+)\.run\.app ]]; then
+    caps_region="${BASH_REMATCH[1]}"
+  fi
+
+  if [[ -n "$CAPS_API_PROJECT" && "$CAPS_API_PROJECT" == "$PROJECT_ID" ]]; then
+    if [[ -z "$caps_region" ]]; then
+      caps_region="$(gcloud run services list --project "$PROJECT_ID" --filter="metadata.name=${CAPS_API_SERVICE}" \
+        --format='value(region)' --limit=1 2>/dev/null | head -n 1 | tr -d '[:space:]' || true)"
+    fi
+    [[ -n "$caps_region" ]] || caps_region="$REGION"
+    svc_json="$(gcloud run services describe "$CAPS_API_SERVICE" --project "$PROJECT_ID" --region "$caps_region" \
+      --format=json 2>/dev/null || true)"
+    [[ -n "$svc_json" ]] || return 0
+    cur_tz="$(python3 -c '
+import json, sys
+try:
+    doc = json.load(sys.stdin)
+except Exception:
+    print("__INVALID__")
+    sys.exit(0)
+if not isinstance(doc, dict) or not (doc.get("spec") or doc.get("metadata")):
+    print("__INVALID__")
+    sys.exit(0)
+containers = ((((doc.get("spec") or {}).get("template") or {}).get("spec") or {}).get("containers") or [])
+val = ""
+if containers and isinstance(containers[0], dict):
+    for item in containers[0].get("env") or []:
+        if isinstance(item, dict) and item.get("name") == "WORKSPACE_TIMEZONE":
+            val = str(item.get("value") or "").strip()
+            break
+print(val)
+' <<<"$svc_json" 2>/dev/null || echo "__INVALID__")"
+    [[ "$cur_tz" == "__INVALID__" ]] && return 0
+    if [[ "$cur_tz" == "$WORKSPACE_TIMEZONE" ]]; then
+      info "Caps API ${CAPS_API_SERVICE} WORKSPACE_TIMEZONE is already aligned (${WORKSPACE_TIMEZONE})"
+      return 0
+    fi
+    info "Aligning Caps API ${CAPS_API_SERVICE} WORKSPACE_TIMEZONE (${cur_tz:-unset} -> ${WORKSPACE_TIMEZONE})..."
+    info "[한국어 안내] 같은 프로젝트의 Caps API(${CAPS_API_SERVICE}) 시간대(${cur_tz:-미설정})를 AI Control Plane(${WORKSPACE_TIMEZONE})과 자동으로 맞춥니다."
+    if run gcloud run services update "$CAPS_API_SERVICE" --project "$PROJECT_ID" --region "$caps_region" \
+        --update-env-vars="WORKSPACE_TIMEZONE=${WORKSPACE_TIMEZONE}" --quiet; then
+      CAPS_HEALTH_TIMEZONE="$WORKSPACE_TIMEZONE"
+      info "Caps API ${CAPS_API_SERVICE} WORKSPACE_TIMEZONE updated to ${WORKSPACE_TIMEZONE}"
+    else
+      warn "could not update WORKSPACE_TIMEZONE on Cloud Run service ${CAPS_API_SERVICE} (check roles/run.developer); run manually:
+  gcloud run services update ${CAPS_API_SERVICE} --project ${PROJECT_ID} --region ${caps_region} --update-env-vars=WORKSPACE_TIMEZONE=${WORKSPACE_TIMEZONE}"
+      return 0
+    fi
+    if gcloud run jobs describe "${CAPS_API_SERVICE}-enforcer" --project "$PROJECT_ID" --region "$caps_region" >/dev/null 2>&1; then
+      run gcloud run jobs update "${CAPS_API_SERVICE}-enforcer" --project "$PROJECT_ID" --region "$caps_region" \
+        --update-env-vars="WORKSPACE_TIMEZONE=${WORKSPACE_TIMEZONE}" --quiet \
+        || warn "could not update WORKSPACE_TIMEZONE on Cloud Run job ${CAPS_API_SERVICE}-enforcer; run manually:
+  gcloud run jobs update ${CAPS_API_SERVICE}-enforcer --project ${PROJECT_ID} --region ${caps_region} --update-env-vars=WORKSPACE_TIMEZONE=${WORKSPACE_TIMEZONE}"
+    fi
+    return 0
+  fi
+
+  if [[ -n "$CAPS_HEALTH_TIMEZONE" && "$CAPS_HEALTH_TIMEZONE" != "$WORKSPACE_TIMEZONE" ]]; then
+    target_proj="${CAPS_API_PROJECT:-<CAPS_PROJECT_ID>}"
+    [[ -n "$caps_region" ]] || caps_region="${REGION:-<CAPS_REGION>}"
+    warn "[주의] Caps API 시간대(${CAPS_HEALTH_TIMEZONE})가 AI Control Plane 워크스페이스 시간대(${WORKSPACE_TIMEZONE})와 다릅니다. 일별 사용량·비용 집계의 하루 기준 시각이 어긋날 수 있습니다.
+  아래 명령으로 Caps API 시간대를 맞추거나, 대시보드 로그인 후 시간대 동기화 창에서 1-클릭으로 맞추세요:
+    gcloud run services update ${CAPS_API_SERVICE} --project ${target_proj} --region ${caps_region} --update-env-vars=WORKSPACE_TIMEZONE=${WORKSPACE_TIMEZONE} && gcloud run jobs update ${CAPS_API_SERVICE}-enforcer --project ${target_proj} --region ${caps_region} --update-env-vars=WORKSPACE_TIMEZONE=${WORKSPACE_TIMEZONE}"
+  fi
+}
+
 maybe_upgrade_hub_caps_api || warn "hub Caps API auto-upgrade skipped; continuing AI Control Plane deployment"
+maybe_align_hub_caps_timezone || warn "hub Caps API timezone alignment skipped; continuing AI Control Plane deployment"
 
 # ------------------------------------------------------------------------------- 5. secrets
 add_secret_version() {  # add_secret_version SECRET_NAME VALUE

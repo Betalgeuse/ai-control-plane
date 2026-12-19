@@ -476,10 +476,17 @@ class MultiProjectDiscoveryAndDisplayNameTest(unittest.TestCase):
             "unmanagedProjects": ["acme-extra"],
         })
 
-        # Bootstrap picks up cached managed_projects with probe=False and exact 5-key capsApi
+        # Bootstrap picks up cached managed_projects with probe=False; admins get sync metadata, viewers get minimal 5 keys
         handler = mock.Mock(headers={}, is_https=False)
         boot, _ = system.bootstrap(ctx, handler)
-        self.assertEqual(set(boot["capsApi"]), {"configured", "reachable", "version", "timezone", "timezoneMismatch"})
+        self.assertEqual(
+            set(boot["capsApi"]),
+            {"configured", "reachable", "version", "timezone", "timezoneMismatch",
+             "workspaceTimezone", "hubProject", "hubRegion", "serviceName"},
+        )
+        viewer_ctx = base.Ctx(app, s, 1, Identity("viewer@example.com", "viewer", "google", "u:viewer"))
+        vboot, _ = system.bootstrap(viewer_ctx, handler)
+        self.assertEqual(set(vboot["capsApi"]), {"configured", "reachable", "version", "timezone", "timezoneMismatch"})
         self.assertEqual(boot["workspace"]["groupingCriteria"]["tiers"], ["hub", "pinned", "discovered"])
         boot_by_id = {p["id"]: p for p in boot["workspace"]["projectDetails"]}
         self.assertIs(boot_by_id["acme-hub"]["capsManaged"], True)

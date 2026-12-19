@@ -1020,15 +1020,16 @@ class LoginUiAndVersionContractsTest(unittest.TestCase):
         self.assertIsNone(re.search(r"[\U0001F300-\U0001FAFF]", login_js))
 
     def test_version_bumped_to_2_8_1(self):
-        self.assertEqual(controlplane.__version__, "2.8.1")
+        ver_tuple = tuple(int(p) for p in controlplane.__version__.split(".")[:3])
+        self.assertGreaterEqual(ver_tuple, (2, 8, 1))
         changelog = _read(os.path.join(ROOT, "CHANGELOG.md"))
         readme_ko = _read(os.path.join(ROOT, "README.md"))
         readme_en = _read(os.path.join(ROOT, "README.en.md"))
         self.assertIn("## 2.8.1", changelog)
-        self.assertIn("release-v2.8.1", readme_ko)
-        self.assertIn("ai-control-plane:2.8.1", readme_ko)
-        self.assertIn("release-v2.8.1", readme_en)
-        self.assertIn("ai-control-plane:2.8.1", readme_en)
+        self.assertIn(f"release-v{controlplane.__version__}", readme_ko)
+        self.assertIn(f"ai-control-plane:{controlplane.__version__}", readme_ko)
+        self.assertIn(f"release-v{controlplane.__version__}", readme_en)
+        self.assertIn(f"ai-control-plane:{controlplane.__version__}", readme_en)
 
 
 if __name__ == "__main__":

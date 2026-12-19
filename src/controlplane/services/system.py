@@ -110,10 +110,32 @@ def _caps_mode(ctx):
     return caps_client.client_for(ctx) is not None
 
 
-def _caps_status(ctx, probe=True):
+_CAPS_STATUS_BASE_KEYS = ("configured", "reachable", "version", "timezone", "timezoneMismatch")
+
+
+def _caps_status(ctx, probe=True, fresh=False, status=None, admin=None):
     from . import caps_governance
-    status = caps_governance.caps_api_status(ctx, probe=probe)
-    return {key: status.get(key) for key in ("configured", "reachable", "version", "timezone", "timezoneMismatch")}
+    if status is None:
+        status = caps_governance.caps_api_status(ctx, probe=probe, fresh=fresh)
+    is_admin = bool(getattr(getattr(ctx, "identity", None), "is_admin", False)) if admin is None else bool(admin)
+    return caps_governance._public_caps_status(ctx, status, admin=is_admin)  # pylint: disable=protected-access
+
+
+def health_viewer_view(payload):
+    """Strips admin-only Caps API deployment identifiers from GET /api/v1/health for viewer callers."""
+    if not isinstance(payload, dict):
+        return payload
+    out = dict(payload)
+    caps = out.get("capsApi")
+    if isinstance(caps, dict):
+        out["capsApi"] = {key: caps.get(key) for key in _CAPS_STATUS_BASE_KEYS}
+    return out
+
+
+def sync_caps_timezone(ctx, body=None):
+    """POST /api/v1/system/caps-timezone: aligns the Caps API workspace timezone with this workspace."""
+    from . import caps_governance
+    return caps_governance.sync_caps_timezone(ctx, body)
 
 
 def auth_state(ctx, handler):
@@ -311,7 +333,7 @@ def _check(check_id, label, fn):
             "latencyMs": int((time.monotonic() - start) * 1000)}
 
 
-def run_health(ctx):
+def run_health(ctx, fresh_caps=False):
     s = ctx.settings
     configured = config.workspace_configured(s)
     unconfigured = ("unconfigured", "The workspace project is not configured.")
@@ -451,10 +473,8 @@ def run_health(ctx):
 
     def caps_api():
         from . import caps_governance
-        status = caps_governance.caps_api_status(ctx)
-        caps_status_holder["value"] = {
-            key: status.get(key) for key in ("configured", "reachable", "version", "timezone", "timezoneMismatch")
-        }
+        status = caps_governance.caps_api_status(ctx, probe=True, fresh=fresh_caps)
+        caps_status_holder["value"] = _caps_status(ctx, status=status, admin=True)
         if not status["configured"]:
             return "error", ("Not configured: usage caps, blocks and Antigravity usage need the Caps API. Set "
                              "CAPS_API_BASE_URL and the API key secret (CAPS_API_KEY).")
@@ -513,7 +533,7 @@ def run_health(ctx):
         ok, value = res[cid]
         out.append(value if ok else {"id": cid, "label": label, "status": "error",
                                      "detail": "The check failed unexpectedly.", "latencyMs": 0})
-    return {"checks": out, "capsApi": caps_status_holder["value"] or _caps_status(ctx, probe=False),
+    return {"checks": out, "capsApi": caps_status_holder["value"] or _caps_status(ctx, probe=False, admin=True),
             "vertexLogging": vl_result["value"]}
 
 
@@ -523,10 +543,13 @@ def health(ctx):
     if refresh:
         ctx.app.limiter.check(ctx.identity.rate_key, "refresh")
         ctx.app.cache.delete(key)
+        ctx.app.cache.delete(("caps_api_health",))
         gcp = getattr(ctx, "gcp", None)
         if gcp is not None and hasattr(gcp, "clear_negative_cache"):
             gcp.clear_negative_cache()
-    value, cached = ctx.app.cache.get_or_compute(key, HEALTH_TTL, lambda: run_health(ctx))
+    value, cached = ctx.app.cache.get_or_compute(key, HEALTH_TTL, lambda: run_health(ctx, fresh_caps=refresh))
+    if not getattr(getattr(ctx, "identity", None), "is_admin", False):
+        return health_viewer_view(value)
     return value
 
 

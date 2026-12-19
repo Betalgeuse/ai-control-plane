@@ -41,6 +41,7 @@ import copy
 import datetime as dt
 import logging
 import re
+import shlex
 import threading
 import types
 import urllib.parse
@@ -97,6 +98,8 @@ TELEMETRY_LOOKBACK_DAYS = 30
 DEFAULT_INFERENCE_LOG = "businessaicode.googleapis.com/inference_response"
 MONTH_RE = re.compile(r"^(\d{4})-(0[1-9]|1[0-2])\Z")
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\Z")
+_CLOUD_RUN_SVC_RE = re.compile(r"^[a-z][a-z0-9-]{1,61}[a-z0-9]\Z")
+_RUN_APP_REGION_RE = re.compile(r"\.([a-z]+-[a-z]+[0-9]+)\.run\.app(?:/|\Z)")
 SURFACE = "antigravity"     # the control plane meters and caps Antigravity only (plan section 3)
 SOURCE = "caps_api"
 
@@ -159,13 +162,15 @@ def _require_client(ctx):
     return client
 
 
-def caps_api_status(ctx, probe=True, fresh=False):
+def caps_api_status(ctx, probe=True, fresh=False, probe_usage_tz=True):
     """{"configured", "reachable", "version", "error", "managedProjects", "scanAllProjects", ...} of the Caps API for
     /api/v1/health, /api/v1/scope/projects, onboarding and bootstrap. The GET /v1/health probe is cached for HEALTH_TTL
     seconds (probe=False reads only the last probe; fresh=True bypasses both local and Caps API discovery caches). Never raises."""
     client = caps_client.client_for(ctx)
+    workspace_tz = ((getattr(ctx, "settings", None) or {}).get("workspace") or {}).get("timezone")
     out = {"configured": client is not None, "reachable": None, "version": None, "error": None,
-           "timezone": None, "timezoneMismatch": False, "managedProjects": None, "scanAllProjects": None,
+           "timezone": None, "timezoneMismatch": False, "workspaceTimezone": workspace_tz,
+           "managedProjects": None, "scanAllProjects": None,
            "hubProject": None, "hubRegion": None, "serviceName": None, "orgId": None,
            "runtimeServiceAccount": None, "enforcerServiceAccount": None,
            "auditProject": None, "auditDataset": None}
@@ -177,7 +182,6 @@ def caps_api_status(ctx, probe=True, fresh=False):
         # A new instance has seen no /v1/usage answer yet (they name the time zone): use what the health probe or
         # the policy said, so the time zone check works right after a deployment or restart too.
         caps_tz = getattr(client, "caps_timezone_hint", None)
-    workspace_tz = ((getattr(ctx, "settings", None) or {}).get("workspace") or {}).get("timezone")
 
     def _set_tz(tz):
         if isinstance(tz, str) and tz:
@@ -224,7 +228,8 @@ def caps_api_status(ctx, probe=True, fresh=False):
                 "enforcerServiceAccount": _str_or_none(data.get("enforcer_service_account")),
                 "auditProject": ap,
                 "auditDataset": _str_or_none(data.get("audit_dataset")),
-                "_timezone": _str_or_none(data.get("workspace_timezone") or data.get("timezone"))}
+                "_timezone": _str_or_none(data.get("workspace_timezone") or data.get("timezone")),
+                "_healthWorkspaceTz": _str_or_none(data.get("workspace_timezone"))}
     if cache is None:
         got = load() if probe else None
     elif fresh:
@@ -235,10 +240,51 @@ def caps_api_status(ctx, probe=True, fresh=False):
     else:
         _found, got = cache.get(key)
     if isinstance(got, dict):
-        out.update({k: v for k, v in got.items() if k != "_timezone"})
-        if out["timezone"] is None and got.get("reachable"):
-            _set_tz(_timezone_hint(client, got.get("_timezone"), probe))
+        out.update({k: v for k, v in got.items() if k not in ("_timezone", "_healthWorkspaceTz")})
+        if got.get("reachable"):
+            health_ws_tz = _str_or_none(got.get("_healthWorkspaceTz"))
+            try:
+                client.caps_supports_runtime_tz = bool(health_ws_tz and timeutil.valid_timezone(health_ws_tz))
+            except AttributeError:  # pragma: no cover
+                pass
+            health_tz = _str_or_none(got.get("_timezone"))
+            if health_tz and timeutil.valid_timezone(health_tz):
+                try:
+                    client.caps_timezone = health_tz
+                    client.caps_timezone_hint = health_tz
+                except AttributeError:  # pragma: no cover - a client without instance attributes
+                    pass
+                _set_tz(health_tz)
+            elif fresh and probe and probe_usage_tz:
+                usage_tz = _probe_usage_timezone(client, workspace_tz)
+                if usage_tz:
+                    try:
+                        client.caps_timezone = usage_tz
+                        client.caps_timezone_hint = usage_tz
+                    except AttributeError:  # pragma: no cover
+                        pass
+                    _set_tz(usage_tz)
+                elif out["timezone"] is None:
+                    _set_tz(_timezone_hint(client, None, probe))
+            elif out["timezone"] is None:
+                _set_tz(_timezone_hint(client, None, probe))
     return out
+
+
+def _probe_usage_timezone(client, workspace_tz=None):
+    """Reads live range.timezone from GET /v1/usage/users (1-day, limit=1) for legacy Caps APIs (< 1.7.2) whose
+    /v1/health does not expose workspace_timezone. Returns valid IANA tz or None; never raises."""
+    try:
+        today = timeutil.today_in(workspace_tz or "UTC").isoformat()
+        reply = client.get(USAGE_USERS_PATH, {"start": today, "end": today, "limit": 1}, fresh=True)
+        data = reply.data if isinstance(reply.data, dict) else {}
+        rng = data.get("range") if isinstance(data.get("range"), dict) else {}
+        tz = str(rng.get("timezone") or "").strip()[:64] or None
+        if tz and timeutil.valid_timezone(tz):
+            return tz
+    except Exception:  # pylint: disable=broad-except
+        return None
+    return None
 
 
 def _timezone_hint(client, health_tz, probe):
@@ -4174,6 +4220,166 @@ def sync_policy(ctx, ag, workspace_tz, keys=None):
     fw.audit("caps_policy_sync", audit_payload)
     after_write(ctx)
     return data
+
+
+def _caps_timezone_command(service_name, hub_project, hub_region, target_tz, base_url=""):
+    """Shell-safe fallback gcloud command to align WORKSPACE_TIMEZONE on older Caps APIs (< 1.7.2).
+    Only strictly allowlisted identifiers are interpolated; invalid values fall back to safe defaults/placeholders."""
+    svc = service_name if (isinstance(service_name, str) and _CLOUD_RUN_SVC_RE.match(service_name)) \
+        else "gcp-ai-usage-caps-api"
+    hub = hub_project if (isinstance(hub_project, str) and config.valid_project(hub_project)) else "<CAPS_PROJECT_ID>"
+    reg = hub_region if (isinstance(hub_region, str) and config.LOCATION_RE.match(hub_region)) else ""
+    if not reg and isinstance(base_url, str):
+        m = _RUN_APP_REGION_RE.search(base_url)
+        if m and config.LOCATION_RE.match(m.group(1)):
+            reg = m.group(1)
+    if not reg:
+        reg = "<CAPS_REGION>"
+    svc_q = shlex.quote(svc)
+    enf_q = shlex.quote("%s-enforcer" % svc)
+    hub_q = hub if hub.startswith("<") else shlex.quote(hub)
+    reg_q = reg if reg.startswith("<") else shlex.quote(reg)
+    env_arg = shlex.quote("WORKSPACE_TIMEZONE=%s" % target_tz)
+    return (
+        "gcloud run services update %s --project %s --region %s --update-env-vars=%s && "
+        "gcloud run jobs update %s --project %s --region %s --update-env-vars=%s"
+        % (svc_q, hub_q, reg_q, env_arg, enf_q, hub_q, reg_q, env_arg)
+    )
+
+
+def _public_caps_status(ctx, status, admin=True):
+    """Formats caps_api_status for /api/v1/bootstrap, /api/v1/health and /api/v1/system/caps-timezone."""
+    base_keys = ("configured", "reachable", "version", "timezone", "timezoneMismatch")
+    out = {k: status.get(k) for k in base_keys}
+    if admin:
+        ws_tz = ((getattr(ctx, "settings", None) or {}).get("workspace") or {}).get("timezone")
+        out["workspaceTimezone"] = status.get("workspaceTimezone") or ws_tz
+        out["hubProject"] = status.get("hubProject")
+        out["hubRegion"] = status.get("hubRegion")
+        out["serviceName"] = status.get("serviceName")
+    return out
+
+
+def sync_caps_timezone(ctx, body=None):
+    """POST /api/v1/system/caps-timezone: aligns the Caps API workspace_timezone & reset_timezone with the target
+    timezone (default: current ACP workspace.timezone). Returns {synced: True, timezone, capsApi} on Caps API v1.7.2+,
+    or {synced: False, reason: "caps_api_env_required", targetTimezone, currentTimezone, command, capsApi} when the
+    connected Caps API is an older version (< 1.7.2) that ignores runtime workspace_timezone updates."""
+    payload = ctx.body if body is None else body
+    if payload is None:
+        payload = {}
+    if not isinstance(payload, dict):
+        raise ApiError("bad_request", "The request body must be a JSON object.")
+    raw_tz = payload.get("timezone")
+    if raw_tz is None or (isinstance(raw_tz, str) and not raw_tz.strip()):
+        target_tz = ((getattr(ctx, "settings", None) or {}).get("workspace") or {}).get("timezone") or "UTC"
+    elif isinstance(raw_tz, str):
+        target_tz = raw_tz.strip()
+    else:
+        raise ApiError("bad_request", "Field 'timezone' must be a valid IANA time zone name.")
+    if not config.valid_timezone(target_tz):
+        raise ApiError("bad_request", "Invalid value for timezone: must be a valid IANA time zone.")
+
+    client = _require_client(ctx)
+    prev_status = caps_api_status(ctx, probe=False)
+    if not prev_status.get("reachable"):
+        prev_status = caps_api_status(ctx, probe=True)
+    prev_tz = (prev_status.get("timezone") or getattr(client, "caps_timezone", None)
+               or getattr(client, "caps_timezone_hint", None))
+    health_confirmed_runtime_tz = bool(getattr(client, "caps_supports_runtime_tz", False))
+
+    fw = Forwarder(ctx)
+    rejected_ws_tz = False
+    policy_resp = {}
+    # Only send reset_timezone alongside workspace_timezone when /v1/health already confirmed v1.7.2+ runtime
+    # workspace_timezone support. Against older Caps APIs (< 1.7.2), probing with workspace_timezone alone prevents
+    # mutating reset_timezone on a failed sync (which would hide the mismatch on cold/restarted ACP instances).
+    put_body = (
+        {"workspace_timezone": target_tz, "reset_timezone": target_tz}
+        if health_confirmed_runtime_tz
+        else {"workspace_timezone": target_tz}
+    )
+    try:
+        policy_resp = fw.call("PUT", POLICY_PATH, body=put_body)
+    except CapsApiError as err:
+        msg_l = (err.message or "").lower()
+        if err.status == 400 and (not health_confirmed_runtime_tz or "workspace_timezone" in msg_l or "unknown" in msg_l):
+            rejected_ws_tz = True
+        else:
+            raise fw.fail("caps_timezone.synced", "global", err, {"targetTimezone": target_tz})
+
+    pol = policy_resp.get("policy") if isinstance(policy_resp.get("policy"), dict) else policy_resp
+    raw_confirmed = pol.get("workspace_timezone") if isinstance(pol, dict) else None
+    confirmed_tz = raw_confirmed.strip() if isinstance(raw_confirmed, str) and raw_confirmed.strip() else None
+
+    if confirmed_tz == target_tz and not health_confirmed_runtime_tz:
+        # Rare case: Caps API confirmed workspace_timezone on PUT even though /v1/health did not expose it yet.
+        try:
+            fw.call("PUT", POLICY_PATH, body={"reset_timezone": target_tz})
+        except CapsApiError as err:
+            LOG.warning("reset_timezone follow-up failed after workspace_timezone sync: %s", err.code)
+
+    if confirmed_tz == target_tz:
+        try:
+            client.caps_timezone = target_tz
+            client.caps_timezone_hint = target_tz
+        except AttributeError:  # pragma: no cover
+            pass
+    elif prev_tz and prev_tz != target_tz:
+        # Preserve known pre-write timezone so a legacy Caps API's updated reset_timezone is never misread as
+        # workspace_timezone.
+        try:
+            client.caps_timezone_hint = prev_tz
+        except AttributeError:  # pragma: no cover
+            pass
+
+    cache = getattr(getattr(ctx, "app", None), "cache", None)
+    if cache is not None and hasattr(cache, "delete"):
+        cache.delete(("caps_api_health",))
+        cache.delete(("health", getattr(ctx, "version", 1)))
+    after_write(ctx)
+
+    status = caps_api_status(ctx, probe=True, fresh=True, probe_usage_tz=(confirmed_tz != target_tz))
+    aligned = (
+        not rejected_ws_tz
+        and bool(status.get("reachable"))
+        and status.get("timezone") == target_tz
+        and (confirmed_tz == target_tz or getattr(client, "caps_timezone", None) == target_tz)
+    )
+
+    if aligned:
+        fw.audit("caps_timezone.synced", {
+            "result": "success",
+            "target": "global",
+            "previousTimezone": prev_tz,
+            "timezone": target_tz,
+        })
+        return {
+            "synced": True,
+            "timezone": target_tz,
+            "capsApi": _public_caps_status(ctx, status, admin=True),
+        }
+
+    current_tz = status.get("timezone") or prev_tz or "UTC"
+    if current_tz == target_tz and (rejected_ws_tz or confirmed_tz != target_tz):
+        current_tz = prev_tz if (prev_tz and prev_tz != target_tz) else "UTC"
+    ws_tz = ((getattr(ctx, "settings", None) or {}).get("workspace") or {}).get("timezone")
+    status = dict(status, timezone=current_tz, timezoneMismatch=bool(ws_tz) and current_tz != ws_tz)
+    cmd = _caps_timezone_command(
+        status.get("serviceName") or prev_status.get("serviceName"),
+        status.get("hubProject") or prev_status.get("hubProject"),
+        status.get("hubRegion") or prev_status.get("hubRegion"),
+        target_tz,
+        base_url=getattr(client, "base_url", "") or "",
+    )
+    return {
+        "synced": False,
+        "reason": "caps_api_env_required",
+        "targetTimezone": target_tz,
+        "currentTimezone": current_tz,
+        "command": cmd,
+        "capsApi": _public_caps_status(ctx, status, admin=True),
+    }
 
 
 # ---------------------------------------------------------------------------------------------------------------

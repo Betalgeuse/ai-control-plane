@@ -17,9 +17,9 @@ from controlplane.services import caps_budgets, caps_chargeback, caps_governance
 SPEC_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "caps_api_openapi.yaml")
 # Writes exercised by the client tests (test_caps_client.py).
 CLIENT_WRITES = (("PUT", "/v1/caps/policy"), ("POST", "/v1/users/{email}/block"))
-# Body fields the Caps API v1.4.9 implementation accepts but its OpenAPI document does not declare (sent only for custom
-# cap periods; see caps_governance.policy_body).
-KNOWN_UNDECLARED = {("PUT", "/v1/caps/policy"): {"cycle_days", "cycle_start"}}
+# Body fields the Caps API v1.4.9/v1.7.2 implementation accepts beyond the v1.6.0 OpenAPI fixture (custom periods and
+# runtime workspace_timezone sync).
+KNOWN_UNDECLARED = {("PUT", "/v1/caps/policy"): {"cycle_days", "cycle_start", "workspace_timezone"}}
 # Every Caps API operation the control plane calls (S2 reads, S4 writes, S7 chargeback, groups).
 DECLARED = tuple(caps_usage.ENDPOINTS) + tuple(caps_governance.ENDPOINTS) + tuple(caps_groups.ENDPOINTS) + \
     tuple(caps_budgets.ENDPOINTS) + tuple(caps_chargeback.ENDPOINTS) + tuple(caps_wtu.ENDPOINTS)

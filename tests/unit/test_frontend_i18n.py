@@ -447,6 +447,59 @@ class FrontendHygieneTest(unittest.TestCase):
         self.assertIn("password_change_required", main_js)
         self.assertIn("/login?", main_js)
 
+    def test_caps_timezone_mismatch_modal_and_banner_contracts(self):
+        main_js = (JS_ROOT / "main.js").read_text(encoding="utf-8")
+        css = (WEB_ROOT / "assets" / "css" / "app.css").read_text(encoding="utf-8")
+        ko = KO_PATH.read_text(encoding="utf-8")
+
+        # Modal wiring, sessionStorage dismiss key + in-memory fallback, 1-click sync + workspace fallback + legacy CLI fallback
+        for marker in (
+            "const tzDismissedMem = new Set();",
+            "tzDismissedMem.has(key)",
+            "tzDismissedMem.add(key)",
+            "acp.tzMismatchDismissed.",
+            "capsTimezoneMismatchState(",
+            "maybeOpenCapsTimezoneModal(",
+            "openCapsTimezoneModal(",
+            "/api/v1/system/caps-timezone",
+            "/api/v1/settings",
+            "section: 'workspace'",
+            "tz-mismatch-modal",
+            "tz-mismatch-banner",
+            "tz-compare",
+            "tz-fallback",
+            "ci-actions",
+        ):
+            self.assertIn(marker, main_js, f"Missing marker {marker!r} in main.js")
+
+        # CSS classes present for modal comparison, fallback command, clickable banner, and health drawer action
+        for css_sel in (
+            "dialog.tz-mismatch-modal",
+            ".tz-compare",
+            ".tz-card-warn",
+            ".tz-card-target",
+            ".tz-fallback",
+            ".banner-clickable",
+            ".check-item .ci-actions",
+        ):
+            self.assertIn(css_sel, css, f"Missing selector {css_sel!r} in app.css")
+
+        # Exact Korean translations for modal title, buttons, and legacy fallback
+        for ko_pair in (
+            '"Caps API time zone mismatch": "Caps API 시간대 불일치"',
+            '"Sync Caps API to {tz} now": "Caps API를 {tz}(으)로 지금 맞추기"',
+            '"Set this workspace to {tz}": "이 워크스페이스를 {tz}(으)로 맞추기"',
+            '"Later": "나중에 하기"',
+            '"Fix now": "지금 맞추기"',
+            '"Re-check": "다시 확인"',
+        ):
+            self.assertIn(ko_pair, ko, f"Missing Korean entry {ko_pair!r} in ko.js")
+
+        # Zero emojis in main.js / app.css
+        emoji_re = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]")
+        self.assertIsNone(emoji_re.search(main_js), "Emoji found in main.js")
+        self.assertIsNone(emoji_re.search(css), "Emoji found in app.css")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -349,6 +349,7 @@ ACP_REF=<릴리스 태그> bash <(curl -fsSL https://github.com/ldu1225/ai-contr
 | `teardown.sh` 비대화형 가드 | `--dry-run` 성공, `--yes` 없이 비대화형 중단(exit 1), `--yes` 삭제 성공 | 일치 | |
 | Caps API 자동 업그레이드 소스 고정 | 고정 태그·커밋(`CAPS_UPGRADE_TAG`/`CAPS_UPGRADE_COMMIT`) 단위 테스트 고정 | — | `refs/heads/main` 제거 |
 | 빈 프로젝트 종단간 실환경 검증(2.8.1) | 다중 조직 DRS·외부 도메인 IAP `ServiceNotAllowed (application=995920231026)` 사전 감지 및 Redirect URI·콘솔 링크·`--oauth-client-json` 명령 사전 출력; ACM 조회 불가 시 런타임 참고 항목 유지 | 전체 설치 성공(`SERVICE_DISABLED` API 전파 자동 재시도, `telemetry_routed` 미생성 404 WARNING 0건, `/login` 계정 전환·초기 비밀번호·IAP 도움말 표시) | 빈 프로젝트 라이브 검증 피드백 반영 |
+| Caps API 시간대 자동 정렬 및 1-클릭 동기화(2.8.2) | 다른 프로젝트 Caps API 시간대 불일치 시 `[주의]` 경고 및 정렬 명령 출력 | 같은 프로젝트 Caps API(`CAPS_API_PROJECT == PROJECT_ID`) 배포 시 `WORKSPACE_TIMEZONE` 서비스·enforcer 잡 자동 정렬(`maybe_align_hub_caps_timezone`) | 대시보드 관리자 접속 시 시간대 불일치 자동 모달 및 `POST /api/v1/system/caps-timezone` 1-클릭 동기화 제공 |
 
 ### 실환경 검증이 남은 항목
 

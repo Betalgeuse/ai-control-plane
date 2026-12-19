@@ -84,8 +84,17 @@ class HealthStatusTest(CapsBase):
     def test_health_check_row_and_capsapi_object(self):
         ctx = self.ctx()
         system_status = system._caps_status(ctx)   # pylint: disable=protected-access
-        self.assertEqual(set(system_status), {"configured", "reachable", "version", "timezone", "timezoneMismatch"})
+        self.assertEqual(
+            set(system_status),
+            {"configured", "reachable", "version", "timezone", "timezoneMismatch",
+             "workspaceTimezone", "hubProject", "hubRegion", "serviceName"},
+        )
         self.assertTrue(system_status["reachable"])
+        # Viewer callers receive only the minimal 5-key shape (no hub deployment identifiers).
+        viewer_ctx = self.ctx()
+        viewer_ctx.identity = Identity("viewer@example.com", "viewer", "iap", "iap:viewer@example.com")
+        viewer_status = system._caps_status(viewer_ctx, probe=False)   # pylint: disable=protected-access
+        self.assertEqual(set(viewer_status), {"configured", "reachable", "version", "timezone", "timezoneMismatch"})
 
     def test_not_configured_message_has_a_remediation(self):
         err = caps_governance.not_configured_error()

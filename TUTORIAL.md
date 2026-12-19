@@ -31,7 +31,7 @@ Antigravity 사용자별 사용량, 한도, 차단, 집행은 **Caps API**(`gcp-
   --caps-api-url https://CAPS_API_URL --caps-api-project {{project-id}}
 ```
 
-배포는 먼저 Caps API가 응답하는지(`GET /v1/health`)와 키로 정책을 읽을 수 있는지(`GET /v1/caps/policy`) 확인합니다.
+배포는 먼저 Caps API가 응답하는지(`GET /v1/health`)와 키로 정책을 읽을 수 있는지(`GET /v1/caps/policy`) 확인합니다. 같은 프로젝트에 설치된 Caps API라면 `WORKSPACE_TIMEZONE`(기본 `Asia/Seoul`)도 자동으로 맞춥니다. 다른 프로젝트의 Caps API와 시간대가 다르면 대시보드 관리자 로그인 시 열리는 시간대 동기화 창에서 1-클릭으로 맞출 수 있습니다.
 
 > **팁 — 다른 방법으로 실행하기** (어느 방법이든 `--caps-api-url`과, 키를 발급하려면 `--caps-api-project`를 함께 줍니다)
 > - **질문에 답하면서 설치** (프로젝트 번호, 함께 볼 프로젝트, 리전, 관리자, 뷰어를 차례로 묻습니다. Enter는 기본값):

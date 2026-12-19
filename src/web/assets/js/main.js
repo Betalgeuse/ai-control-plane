@@ -1,7 +1,7 @@
 /**
  * AI Control Plane - application shell and router.
  */
-import { h, mount, append } from './core/dom.js';
+import { h, mount, append, copyText } from './core/dom.js';
 import { icon } from './core/icons.js';
 import { t, setLocale, getLocale } from './core/i18n.js';
 import { fmt, isNum, setTimezone } from './core/format.js';
@@ -11,7 +11,7 @@ import {
 } from './core/state.js';
 import {
   button, iconButton, segmented, openPopover, closePopover, menuItem, badge, banner, toast, initTooltips, statusBadge, errorState,
-  alertPermissionRequired, requireAdmin, dateRangeControl, openModal, withExitMotion, initStickyTableHeads,
+  alertPermissionRequired, requireAdmin, dateRangeControl, openModal, withExitMotion, initStickyTableHeads, setBusy,
 } from './core/components.js';
 import { errorText, serverText } from './core/messages.js';
 import { applyAccent, brandMark as brandMarkFor, accountAvatar } from './core/brand.js';
@@ -166,6 +166,7 @@ async function boot() {
   window.addEventListener('cp:clear-project', () => selectProject('all', connectedProjects(store.boot.workspace || {})));
   document.addEventListener('keydown', onGlobalKey);
   route();
+  maybeOpenCapsTimezoneModal();
   loadHealth(false);
   loadAvailableMonths();
 }
@@ -474,6 +475,33 @@ function renderBanners() {
       actions: button({ label: t('Telemetry Extensions'), size: 'sm', variant: 'primary', onClick: () => { window.location.hash = '#/extensions'; } }),
     }));
   }
+  const tzMm = capsTimezoneMismatchState();
+  if (tzMm && isTzMismatchDismissed(tzMm.capsTz, tzMm.wsTz)) {
+    const notice = banner({
+      tone: 'warning',
+      iconName: 'clock',
+      title: t('Caps API time zone mismatch'),
+      text: t('Caps API ({capsTz}) differs from this workspace ({wsTz}). Daily usage and cost totals may cover different hours.', { capsTz: tzMm.capsTz, wsTz: tzMm.wsTz }),
+      actions: button({
+        label: t('Fix now'),
+        size: 'sm',
+        variant: 'primary',
+        onClick: (e) => { e.stopPropagation(); openCapsTimezoneModal({ auto: false }); },
+      }),
+    });
+    notice.classList.add('banner-clickable', 'tz-mismatch-banner');
+    notice.tabIndex = 0;
+    notice.addEventListener('click', (e) => {
+      if (!e.target.closest('button, a')) openCapsTimezoneModal({ auto: false });
+    });
+    notice.addEventListener('keydown', (e) => {
+      if ((e.key === 'Enter' || e.key === ' ') && e.target === notice) {
+        e.preventDefault();
+        openCapsTimezoneModal({ auto: false });
+      }
+    });
+    list.push(notice);
+  }
   const s = session();
   if (s.piiMasked) {
     list.push(banner({ tone: 'neutral', iconName: 'eye-off', title: t('Viewer mode'), text: t('Personal data such as user emails and prompt text is masked for your role.') }));
@@ -525,6 +553,225 @@ async function loadHealth(force) {
     healthState = [{ id: 'server', label: t('Control plane server'), status: 'error', detail: errorText(e) }];
   }
   updateHealthButton();
+  renderBanners();
+  maybeOpenCapsTimezoneModal();
+}
+
+/* ------------------------------------------------------------------ Caps API timezone sync */
+
+function capsTimezoneMismatchState() {
+  if (!isAdmin()) return null;
+  const caps = store.boot && store.boot.capsApi;
+  const wsTz = (caps && caps.workspaceTimezone) || (store.boot && store.boot.workspace && store.boot.workspace.timezone) || '';
+  const capsTz = (caps && caps.timezone) || '';
+  if (!caps || !caps.configured || !caps.reachable || !caps.timezoneMismatch || !capsTz || !wsTz || capsTz === wsTz) {
+    return null;
+  }
+  return { caps, capsTz, wsTz };
+}
+
+const tzDismissedMem = new Set();
+
+function tzDismissKey(capsTz, wsTz) {
+  return `acp.tzMismatchDismissed.${capsTz}.${wsTz}`;
+}
+
+function isTzMismatchDismissed(capsTz, wsTz) {
+  const key = tzDismissKey(capsTz, wsTz);
+  if (tzDismissedMem.has(key)) return true;
+  try { return sessionStorage.getItem(key) === '1'; } catch (e) { return false; }
+}
+
+function markTzMismatchDismissed(capsTz, wsTz) {
+  const key = tzDismissKey(capsTz, wsTz);
+  tzDismissedMem.add(key);
+  try { sessionStorage.setItem(key, '1'); } catch (e) { /* ignore */ }
+}
+
+function maybeOpenCapsTimezoneModal() {
+  const mm = capsTimezoneMismatchState();
+  if (!mm) return;
+  if (isTzMismatchDismissed(mm.capsTz, mm.wsTz)) return;
+  if (document.querySelector('dialog[open]')) return;
+  openCapsTimezoneModal({ auto: true });
+}
+
+function openCapsTimezoneModal({ auto = false } = {}) {
+  const mm = capsTimezoneMismatchState();
+  if (!mm) return null;
+  if (document.querySelector('dialog.tz-mismatch-modal[open]')) return null;
+  const { caps, capsTz, wsTz } = mm;
+  let resolved = false;
+  let fallbackBox = null;
+
+  const syncBtn = button({
+    label: t('Sync Caps API to {tz} now', { tz: wsTz }),
+    icon: 'refresh',
+    variant: 'primary',
+    cls: 'btn-block',
+  });
+  const wsBtn = button({
+    label: t('Set this workspace to {tz}', { tz: capsTz }),
+    icon: 'clock',
+    variant: 'secondary',
+    cls: 'btn-block',
+  });
+  const laterBtn = button({
+    label: t('Later'),
+    variant: 'ghost',
+  });
+
+  const modal = openModal({
+    title: t('Caps API time zone mismatch'),
+    subtitle: t('Daily usage and cost totals may cover different hours.'),
+    dismissible: true,
+    onClose: () => {
+      if (!resolved) {
+        markTzMismatchDismissed(capsTz, wsTz);
+        renderBanners();
+      }
+    },
+    body: (el, dialog) => {
+      dialog.classList.add('tz-mismatch-modal');
+      if (auto) dialog.dataset.autoOpened = '1';
+
+      const compare = h('div', { class: 'tz-compare' },
+        h('div', { class: ['tz-card', 'tz-card-warn'] },
+          h('div', { class: 'tz-card-head' },
+            h('span', { class: 'tz-card-label' }, t('Caps API')),
+            caps.version ? badge(`v${caps.version}`, 'neutral', { size: 'sm' }) : null),
+          h('div', { class: ['tz-card-value', 'mono'] }, capsTz),
+          h('div', { class: 'tz-card-meta' }, t('Usage day boundary'))),
+        h('div', { class: 'tz-compare-arrow', 'aria-hidden': 'true' }, icon('arrow-right', { size: 16 })),
+        h('div', { class: ['tz-card', 'tz-card-target'] },
+          h('div', { class: 'tz-card-head' },
+            h('span', { class: 'tz-card-label' }, t('Workspace'))),
+          h('div', { class: ['tz-card-value', 'mono'] }, wsTz),
+          h('div', { class: 'tz-card-meta' }, t('Dashboard display & range'))));
+
+      const explain = h('p', { class: 'tz-explain' },
+        t('The Caps API counts daily usage in {capsTz}, while this workspace displays dates in {wsTz}. Align both to the same time zone so daily usage, cost, and cap totals match.', { capsTz, wsTz }));
+
+      const actions = h('div', { class: 'tz-actions' }, syncBtn, wsBtn);
+      fallbackBox = h('div', { class: 'tz-fallback', hidden: true });
+
+      append(el, [compare, explain, actions, fallbackBox]);
+    },
+    footer: (el, dialog) => {
+      laterBtn.addEventListener('click', () => dialog.close('later'));
+      append(el, [laterBtn]);
+    },
+  });
+
+  const renderFallback = (command) => {
+    if (!fallbackBox) return;
+    const cmdText = String(command || '');
+    const copyBtn = button({
+      label: t('Copy'),
+      icon: 'copy',
+      size: 'sm',
+      onClick: async () => {
+        try {
+          await copyText(cmdText);
+          toast({ title: t('Copied to clipboard'), tone: 'success', timeout: 2200 });
+        } catch (err) {
+          toast({ title: t('Copy failed'), tone: 'danger' });
+        }
+      },
+    });
+    const recheckBtn = button({
+      label: t('Re-check'),
+      icon: 'refresh',
+      size: 'sm',
+      variant: 'primary',
+      onClick: async () => {
+        setBusy(recheckBtn, true, t('Checking'));
+        try {
+          await loadHealth(true);
+          if (!capsTimezoneMismatchState()) {
+            resolved = true;
+            modal.close('rechecked');
+            toast({ title: t('Caps API time zone aligned'), text: t('Caps API is now aligned to {tz}.', { tz: wsTz }), tone: 'success' });
+            renderBanners();
+            renderPage(true);
+          } else {
+            const curTz = (store.boot && store.boot.capsApi && store.boot.capsApi.timezone) || capsTz;
+            toast({
+              title: t('Caps API time zone mismatch'),
+              text: t('Caps API is still reporting {tz}. Wait a moment after updating Cloud Run and try again.', { tz: curTz }),
+              tone: 'warning',
+            });
+          }
+        } finally {
+          setBusy(recheckBtn, false);
+        }
+      },
+    });
+    mount(fallbackBox,
+      banner({
+        tone: 'warning',
+        title: t('Caps API environment update required'),
+        text: t('This Caps API version does not support runtime time zone updates. Run the command below in Cloud Shell or a terminal, then select Re-check.'),
+      }),
+      h('pre', { class: ['code-block', 'wrap', 'tz-cmd'] }, cmdText),
+      h('div', { class: ['row', 'tz-fallback-actions'] }, copyBtn, recheckBtn));
+    fallbackBox.hidden = false;
+  };
+
+  syncBtn.addEventListener('click', async () => {
+    setBusy(syncBtn, true, t('Syncing'));
+    wsBtn.disabled = true;
+    try {
+      const res = await api.post('/api/v1/system/caps-timezone', { timezone: wsTz });
+      const data = (res && res.data) || {};
+      if (data.capsApi && store.boot) store.boot.capsApi = data.capsApi;
+      if (data.synced) {
+        resolved = true;
+        modal.close('synced');
+        toast({
+          title: t('Caps API time zone synced'),
+          text: t('Caps API is now aligned to {tz}.', { tz: data.timezone || wsTz }),
+          tone: 'success',
+        });
+        await loadHealth(true);
+        renderBanners();
+        renderPage(true);
+      } else {
+        renderFallback(data.command || '');
+      }
+    } catch (err) {
+      toast({ title: t('Update failed'), text: errorText(err), tone: 'danger' });
+    } finally {
+      setBusy(syncBtn, false);
+      wsBtn.disabled = false;
+    }
+  });
+
+  wsBtn.addEventListener('click', async () => {
+    setBusy(wsBtn, true, t('Saving'));
+    syncBtn.disabled = true;
+    try {
+      await api.post('/api/v1/settings', { section: 'workspace', values: { timezone: capsTz } });
+      resolved = true;
+      modal.close('workspace_updated');
+      toast({
+        title: t('Workspace time zone updated'),
+        text: t('This workspace now uses {tz}.', { tz: capsTz }),
+        tone: 'success',
+      });
+      await reloadBootstrap();
+      await loadHealth(true);
+      renderBanners();
+      renderPage(true);
+    } catch (err) {
+      toast({ title: t('Update failed'), text: errorText(err), tone: 'danger' });
+    } finally {
+      setBusy(wsBtn, false);
+      syncBtn.disabled = false;
+    }
+  });
+
+  return modal;
 }
 
 function healthTone() {
@@ -550,7 +797,17 @@ function openHealth(anchor) {
           icon(c.status === 'ok' ? 'check-circle' : c.status === 'error' ? 'x-circle' : c.status === 'unconfigured' ? 'minus' : 'alert-triangle', { size: 15 })),
         h('div', { class: 'ci-text' },
           h('div', null, t(c.label || c.id)),
-          c.detail ? h('div', { class: 'ci-sub' }, serverText(c.detail)) : null),
+          c.detail ? h('div', { class: 'ci-sub' }, serverText(c.detail)) : null,
+          c.id === 'caps_api' && capsTimezoneMismatchState()
+            ? h('div', { class: 'ci-actions' },
+              button({
+                label: t('Fix now'),
+                icon: 'clock',
+                size: 'xs',
+                variant: 'primary',
+                onClick: () => { close(); openCapsTimezoneModal({ auto: false }); },
+              }))
+            : null),
         typeof c.latencyMs === 'number' ? h('span', { class: 'muted tabular' }, fmt.duration(c.latencyMs)) : null)));
     };
     renderList();

@@ -9,7 +9,7 @@ A governance console for generative AI usage, cost, security and access control 
 Gemini Enterprise · Gemini Platform · Gemini Notebook · Antigravity · Model Armor · FinOps
 
 [![CI Tests](https://github.com/ldu1225/ai-control-plane/actions/workflows/tests.yml/badge.svg)](https://github.com/ldu1225/ai-control-plane/actions/workflows/tests.yml)
-[![Release](https://img.shields.io/badge/release-v2.8.1-18181B?style=flat-square)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v2.8.2-18181B?style=flat-square)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-Apache%202.0-18181B?style=flat-square)](LICENSE)
 [![Cloud Run](https://img.shields.io/badge/Google%20Cloud-Cloud%20Run-18181B?style=flat-square&logo=googlecloud&logoColor=white)](#3-quick-start-deploy-with-one-command)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-18181B?style=flat-square&logo=python&logoColor=white)](#2-architecture)
@@ -479,7 +479,7 @@ bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/i
 | `SERVICE_NAME` | `ai-control-plane` | Cloud Run service name (`--service-name`). Also used in the names of the service accounts, bucket, secrets, sinks and scheduler jobs. |
 | `ORGANIZATION_NAME` | `Your Organization` (auto-detected from the Google Cloud organization or project name) | Organization name shown in the header and on the sign-in page (`--org-name`) |
 | `DEFAULT_LOCALE` | `ko` | Default language, `ko` or `en`. Users can change it in the UI. |
-| `WORKSPACE_TIMEZONE` | `Asia/Seoul` | Time zone for date display and daily totals. Antigravity settlement periods and the reset time zone follow the Caps API policy; when the Caps API time zone differs, the health page says so once ([8.6](#86-when-the-caps-api-is-not-configured-or-unreachable)). |
+| `WORKSPACE_TIMEZONE` | `Asia/Seoul` | Time zone for date display and daily totals. During deployment, a same-project Caps API (`CAPS_API_PROJECT == PROJECT_ID`) is automatically aligned to this value; when a remote Caps API differs, administrators get an auto-popup 1-click sync modal and a Data Source Health fix action ([8.6](#86-when-the-caps-api-is-not-configured-or-unreachable)). |
 | `PRODUCT_NAME` | Empty | Changes the product name (white label). If empty, `AI Control Plane` |
 | `DISABLED_MODULES` | Empty | Modules hidden at deploy time (comma separated). Settings > Modules can switch them back on. Module IDs: `overview`, `gemini_enterprise`, `notebooklm`, `model_usage`, `agent_gateway`, `agent_registry`, `agent_deployments`, `model_armor`, `users`, `antigravity`, `finops`, `chargeback`, `telemetry`, `analyst` |
 
@@ -1043,8 +1043,8 @@ These three behaviors do not exist in the Caps API. AI Control Plane computes th
 - Without `CAPS_API_BASE_URL` and the API key, these screens answer `HTTP 503` with the code `caps_api_not_configured` and a remediation message: Antigravity Controls (status, rules, review, Run enforcement now, enforcement card, audit log), monthly budgets, project hard caps, the open month of Chargeback, and the access actions on the Users pages.
 - Pages that combine several sources, such as Overview, Users and Models, keep working and show a `caps_api_not_configured` warning for the Antigravity part only.
 - The access state on the Users pages comes from the Caps API rows for everyone: `active` and `over_cap` → allowed, `suspended` or a time-limited manual block → capped, `block` → blocked, no row → allowed. When the Caps API cannot be read, the state is `UNKNOWN` with reason `CAPS_API_UNAVAILABLE`.
-- `GET /api/v1/health` has a Caps API check and a `capsApi` object (`configured`, `reachable`, `version`, `timezone`, `timezoneMismatch`). `GET /api/v1/bootstrap` returns the same object from the last check.
-- The Caps API counts days (dates only) in its own workspace time zone. When it differs from the AI Control Plane `WORKSPACE_TIMEZONE`, the health page reports it once instead of every page warning about it.
+- `GET /api/v1/health` has a Caps API check and a `capsApi` object (`configured`, `reachable`, `version`, `timezone`, `timezoneMismatch`; admin callers also receive `workspaceTimezone`, `hubProject`, `hubRegion`, and `serviceName`). `GET /api/v1/bootstrap` returns the same object from the last check.
+- The Caps API counts days (dates only) in its own workspace time zone. When it differs from the AI Control Plane `WORKSPACE_TIMEZONE`, administrators see an auto-popup dialog once per browser session with 1-click sync (`POST /api/v1/system/caps-timezone`, Caps API `v1.7.2+`) or a copyable `gcloud` fallback + Re-check for older Caps APIs, plus a workspace-side option, a persistent "Fix now" action in Data Source Health, and a clickable top notice bar when dismissed.
 - Antigravity Controls shows the settlement period, the reset time and the last activity and enforcement times in the Caps policy reset time zone (`reset_timezone`). With `Asia/Seoul`, for example, the reset reads `00:00 KST`.
 - Token prices come from the Caps API price list (`GET /v1/pricing`); the Policy & operations tab shows "Caps API price list · N models", and the usage source reads "Caps API".
 
@@ -1160,7 +1160,7 @@ If `workspace.project_id` is empty or starts with `your-`, the data APIs return 
 # 1. build the image
 gcloud artifacts repositories create ai-control-plane --repository-format=docker --location=REGION --project=PROJECT_ID
 gcloud builds submit --project=PROJECT_ID --region=REGION \
-  --tag REGION-docker.pkg.dev/PROJECT_ID/ai-control-plane/ai-control-plane:2.8.1 .
+  --tag REGION-docker.pkg.dev/PROJECT_ID/ai-control-plane/ai-control-plane:2.8.2 .
 
 # 2. write the variables file, then apply (terraform.tfvars is excluded from Git)
 cd terraform
@@ -1528,7 +1528,8 @@ It scans the files Git would publish and fails on secrets (private keys, API key
 | `GET /api/v1/auth/state`, `POST /api/v1/auth/login` | Public | Sign-in state (also the deployment's readiness check), ID/password sign-in |
 | `POST /api/v1/auth/logout` | Signed in | Sign out |
 | `GET /api/v1/bootstrap`, `GET /api/v1/session` | Signed in | UI startup data (project list, currencies and the last `capsApi` check included), session and CSRF token |
-| `GET /api/v1/health` | Signed in | Data source health, including the Caps API check and the `capsApi` object (`configured`, `reachable`, `version`, `timezone`, `timezoneMismatch`) |
+| `GET /api/v1/health` | Signed in | Data source health, including the Caps API check and the `capsApi` object (`configured`, `reachable`, `version`, `timezone`, `timezoneMismatch`; admins also get `workspaceTimezone` and hub metadata) |
+| `POST /api/v1/system/caps-timezone` | Admin | 1-click sync of Caps API workspace/reset time zone (returns a copyable `gcloud` command for older Caps APIs) |
 | `GET /api/v1/settings` | Signed in | Read settings (viewers get a read-only view without deployment identifiers) |
 | `POST /api/v1/settings`, `POST /api/v1/settings/reset` | Admin | Save settings, reset a section |
 | `GET /api/v1/ai/models` | Signed in | Models available to the AI engine |
