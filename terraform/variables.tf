@@ -25,7 +25,7 @@ variable "service_account_id" {
 
 variable "container_image" {
   type        = string
-  description = "Container image to deploy, for example REGION-docker.pkg.dev/PROJECT/REPOSITORY/ai-control-plane:2.9.1."
+  description = "Container image to deploy, for example REGION-docker.pkg.dev/PROJECT/REPOSITORY/ai-control-plane:2.9.2."
 }
 
 variable "audit_dataset_id" {

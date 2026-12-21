@@ -28,7 +28,7 @@ const GATE_TEXT = {
   G3_TELEMETRY_HEALTHY: ['Telemetry healthy', 'Usage telemetry returned records. When degraded, automatic restores are withheld.'],
   G4_CHANGE_BUDGET: ['Change budget', 'At most this many people are suspended in one run (circuit breaker); the rest follow in the next runs. Restores are never limited.'],
   G5_NON_USER_GRANT_ABSENT: ['No group or domain grants', 'Access is not granted through groups or domains. Affected users require manual action.'],
-  G6_DENY_CAPACITY: ['Deny capacity', 'Google Cloud allows 2,500 people per project in deny policies. Beyond that, the Caps API adds the extra people on the folder or organization with a rule that applies only to their project, so other projects are not affected. A warning starts at 80% of the capacity, and only suspensions beyond the total capacity wait.'],
+  G6_DENY_CAPACITY: ['Deny capacity', 'Google Cloud limits deny policies to 2,500 people and ~300 KiB per resource. Beyond that, the Caps API automatically shards policies and overflows extra people to folders/organization with a project-scoped tag rule (or downward to managed projects in organization/folder mode), so unrelated projects are unaffected. A warning starts at 80% of the capacity, and only suspensions beyond the total capacity wait.'],
   G7_SURGE_GUARD: ['Surge guard', 'When one run would newly suspend at least the number and the share of people set in the Caps API, nobody is suspended and the run asks for a review.'],
   // G1 as the IAM deny policy method checks it (the gate id stays G1_POLICY_READABLE).
   G1_DENY_POLICY_READABLE: ['Deny policies readable', 'The deny policy can be read at every attachment point. Failure aborts the run.'],
@@ -2633,11 +2633,14 @@ function projectCoverageSection(ctx, cov, onChanged) {
     }));
 }
 
-/** People the Caps API can deny at once (2,500 per resource + tag-scoped/downward overflow). */
+/** People the Caps API can deny at once (2,500 & ~300 KiB per resource + tag-scoped/downward overflow). */
 function capacityLabel(c) {
   if (!c || !isNum(c.min_capacity)) return DASH;
-  if (c.attachment_mode === 'organization') return t('{n} people organization-wide', { n: fmt.int(c.min_capacity) });
+  if (c.attachment_mode === 'organization' || c.attachment_mode === 'auto') {
+    return t('{n} people organization-wide', { n: fmt.int(c.min_capacity) });
+  }
   if (c.attachment_mode === 'folder') return t('{n} people per folder', { n: fmt.int(c.min_capacity) });
+  if (c.attachment_mode === 'scope') return t('{n} people per scope', { n: fmt.int(c.min_capacity) });
   return t('{n} people per project', { n: fmt.int(c.min_capacity) });
 }
 
@@ -2645,18 +2648,24 @@ function capacitySub(c) {
   if (!c) return null;
   const mode = c.attachment_mode;
   let base;
-  if (c.overflow_enabled) {
-    if (mode === 'organization') {
+  if (c.min_capacity === 0) {
+    base = t('No available deny capacity remains (occupied by existing deny policies, reserved headroom, or the ~300 KiB per-resource byte limit).');
+  } else if (c.overflow_enabled) {
+    if (mode === 'organization' || mode === 'auto') {
       base = t('2,500 on the organization; extra people overflow to folders or managed projects below.');
     } else if (mode === 'folder') {
       base = t('2,500 on the folder; extra people overflow to the organization above or managed projects below.');
+    } else if (mode === 'scope') {
+      base = t('2,500 per scope resource; extra people overflow to the organization above or managed projects below.');
     } else {
       base = t('2,500 per project in Google Cloud; the rest go to the folder or organization with a rule that applies only to that project.');
     }
-  } else if (mode === 'organization') {
+  } else if (mode === 'organization' || mode === 'auto') {
     base = t('2,500 on the organization. Overflow is disabled or the organization tag key gcp-ai-caps is not configured.');
   } else if (mode === 'folder') {
     base = t('2,500 on the folder. Overflow is disabled or the organization tag key gcp-ai-caps is not configured.');
+  } else if (mode === 'scope') {
+    base = t('2,500 per scope resource. Overflow is disabled or the organization tag key gcp-ai-caps is not configured.');
   } else {
     base = t('2,500 per project. Overflow is disabled or the organization / tag key gcp-ai-caps is not configured.');
   }

@@ -173,7 +173,7 @@ def caps_api_status(ctx, probe=True, fresh=False, probe_usage_tz=True):
            "managedProjects": None, "scanAllProjects": None,
            "hubProject": None, "hubRegion": None, "serviceName": None, "orgId": None,
            "runtimeServiceAccount": None, "enforcerServiceAccount": None,
-           "auditProject": None, "auditDataset": None, "denyAttachment": None}
+           "auditProject": None, "auditDataset": None, "denyAttachment": None, "denyPolicyId": None}
     if client is None:
         out["error"] = "caps_api_not_configured"
         return out
@@ -230,6 +230,8 @@ def caps_api_status(ctx, probe=True, fresh=False, probe_usage_tz=True):
                 "auditDataset": _str_or_none(data.get("audit_dataset")),
                 "denyAttachment": _str_or_none((data.get("enforcement") or {}).get("deny_attachment")
                                                if isinstance(data.get("enforcement"), dict) else None),
+                "denyPolicyId": _str_or_none((data.get("enforcement") or {}).get("deny_policy_id")
+                                             if isinstance(data.get("enforcement"), dict) else None),
                 "_timezone": _str_or_none(data.get("workspace_timezone") or data.get("timezone")),
                 "_healthWorkspaceTz": _str_or_none(data.get("workspace_timezone"))}
     if cache is None:
@@ -3865,17 +3867,20 @@ def _capacity_attachment_mode(raw: dict, hint: str | None = None) -> str | None:
         if any("/projects/" in k for k in keys):
             return "projects"
     h = str(hint or "").strip().lower()
-    if h in ("organization", "folder", "projects"):
+    if h in ("organization", "folder", "projects", "auto", "scope"):
         return h
     return None
 
 
 def _capacity_view(raw, *, attachment_hint: str | None = None) -> dict | None:
-    """Caps API `enforcement_capacity` (v1.8.0+): people deniable at once, overflow readiness."""
+    """Caps API `enforcement_capacity` (v1.8.0+): people deniable at once, byte budget, overflow readiness."""
     if not isinstance(raw, dict):
         return None
     out = {
         "per_resource_principal_limit": _opt_nonneg_int(raw.get("per_resource_principal_limit")),
+        "per_resource_bytes_limit": _opt_nonneg_int(raw.get("per_resource_bytes_limit")),
+        "effective_resource_bytes": _opt_nonneg_int(raw.get("effective_resource_bytes")),
+        "reserve": _opt_nonneg_int(raw.get("reserve")),
         "min_capacity": _opt_nonneg_int(raw.get("min_capacity")),
         "overflow_enabled": bool(raw.get("overflow_enabled")),
         "overflow_tag_key": raw.get("overflow_tag_key") if isinstance(raw.get("overflow_tag_key"), str) else None,
@@ -3916,8 +3921,9 @@ def enforcement_status(ctx):
     cap_scope = p.get("cap_scope") if p.get("cap_scope") in ("total", "per_project") else (
         ag.get("cap_scope") if ag.get("cap_scope") in ("total", "per_project") else "total"
     )
+    health_policy_id = health.get("denyPolicyId") if isinstance(health, dict) else None
     out = {"backend": p.get("enforcement_backend") or None, "attachment": derived_attachment,
-           "policyId": "gcp-ai-caps-managed", "permissions": [], "geApp": "gemini_enterprise" in services,
+           "policyId": health_policy_id or "gcp-ai-caps-managed", "permissions": [], "geApp": "gemini_enterprise" in services,
            "agentPlatform": "gemini_platform" in services, "services": services,
            "meteredSurfaces": list(p.get("metered_surfaces") or []),
            "capScope": cap_scope, "projectCoverage": None,

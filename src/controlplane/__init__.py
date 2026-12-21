@@ -1,3 +1,3 @@
 """AI Control Plane: white-label governance backend for Gemini Enterprise and Gemini Platform."""
 
-__version__ = "2.9.1"
+__version__ = "2.9.2"

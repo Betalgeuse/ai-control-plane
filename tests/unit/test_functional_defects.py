@@ -30,8 +30,8 @@ class Def01MultiCurrencyProjectCapsTest(unittest.TestCase):
         return _StubCapsClient(responses={
             "/v1/health": {
                 "status": "ok",
-                "hub_project": "duleetest",
-                "managed_projects": ["caps-money-e2e-5335", "dulee-ai-test", "duleetest"],
+                "hub_project": "acme-hub-proj",
+                "managed_projects": ["acme-money-spoke", "acme-ai-spoke", "acme-hub-proj"],
             },
             "/v1/caps/policy": {"currency": "USD"},
             "/v1/caps/projects": {
@@ -40,7 +40,7 @@ class Def01MultiCurrencyProjectCapsTest(unittest.TestCase):
                 "data": [
                     # Deliberately listed first to reproduce the original DEF-01 bug where KRW became top-level currency
                     {
-                        "project_id": "caps-money-e2e-5335",
+                        "project_id": "acme-money-spoke",
                         "configured": {"amount": 888888.0, "currency": "KRW", "services": ["antigravity"]},
                         "iam_deny_cap": {
                             "state": "CONFIGURED", "enforcement_status": "none",
@@ -48,7 +48,7 @@ class Def01MultiCurrencyProjectCapsTest(unittest.TestCase):
                         },
                     },
                     {
-                        "project_id": "dulee-ai-test",
+                        "project_id": "acme-ai-spoke",
                         "configured": {"amount": 100.0, "currency": "USD", "services": ["antigravity"]},
                         "iam_deny_cap": {
                             "state": "CONFIGURED", "enforcement_status": "none",
@@ -57,7 +57,7 @@ class Def01MultiCurrencyProjectCapsTest(unittest.TestCase):
                         },
                     },
                     {
-                        "project_id": "duleetest",
+                        "project_id": "acme-hub-proj",
                         "configured": None,
                         "iam_deny_cap": {
                             "state": None, "enforcement_status": "none",
@@ -107,7 +107,7 @@ class Def01MultiCurrencyProjectCapsTest(unittest.TestCase):
         self.assertAlmostEqual(summary["totalBudget"], round(100.0 + 888888.0 / 1400.0, 2), places=2)
         # USD 55.53 + USD 234.88 + KRW 14000 / 1400 (USD 10) = 300.41
         self.assertAlmostEqual(summary["totalSpent"], 300.41, places=2)
-        # Capped projects: dulee-ai-test (55.53) + caps-money-e2e-5335 (10.0) = 65.53
+        # Capped projects: acme-ai-spoke (55.53) + acme-money-spoke (10.0) = 65.53
         self.assertAlmostEqual(summary["cappedSpent"], 65.53, places=2)
         self.assertEqual(summary["totalsByCurrency"]["KRW"]["budget"], 888888.0)
         self.assertEqual(summary["totalsByCurrency"]["KRW"]["spent"], 14000.0)
@@ -179,8 +179,8 @@ class Def03CapsRowViewBlockedProjectsTest(unittest.TestCase):
             "status_scope": "projects",
             "blocked_services": [],
             "blocked_projects": {
-                "duleetest": ["gemini_platform"],
-                "dulee-ai-test": ["antigravity", "gemini_platform"],
+                "acme-hub-proj": ["gemini_platform"],
+                "acme-ai-spoke": ["antigravity", "gemini_platform"],
             },
             "enforcement_status": "enforced",
             "restore_at": "2026-12-19T00:00:00Z",
@@ -188,8 +188,8 @@ class Def03CapsRowViewBlockedProjectsTest(unittest.TestCase):
         view = caps_governance.caps_row_view(row)
         self.assertEqual(view["blockedServices"], ["antigravity", "gemini_platform"])
         self.assertEqual(view["blockedProjects"], {
-            "duleetest": ["gemini_platform"],
-            "dulee-ai-test": ["antigravity", "gemini_platform"],
+            "acme-hub-proj": ["gemini_platform"],
+            "acme-ai-spoke": ["antigravity", "gemini_platform"],
         })
 
     def test_caps_row_view_includes_effective_blocked_services_without_duplicates(self):
@@ -205,7 +205,7 @@ class Def03CapsRowViewBlockedProjectsTest(unittest.TestCase):
 
 class Def04EnforceServiceAccountFilterTest(unittest.TestCase):
     def test_map_enforce_result_excludes_service_accounts_from_plan_and_changes(self):
-        sa = "caps-e2e-tester@duleetest.iam.gserviceaccount.com"
+        sa = "caps-tester@acme-hub-proj.iam.gserviceaccount.com"
         alice = "alice@example.com"
         workforce = "principal://iam.googleapis.com/locations/global/workforcePools/corp/subject/bob"
         raw = {

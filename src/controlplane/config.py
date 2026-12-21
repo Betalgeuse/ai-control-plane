@@ -966,7 +966,7 @@ VALIDATORS = {
     "chargeback.close_dataset": _dataset_ref_or_empty,
     "governance.antigravity.scheduler_invokers": _list(_regex(EMAIL_RE, "service account email", lower=True), 10),
     "governance.antigravity.enforcement_backend": _enum("iam_allow_swap", "iam_deny", "notify_only"),
-    "governance.antigravity.deny_attachment": _enum("projects", "scope"),
+    "governance.antigravity.deny_attachment": _enum("projects", "scope", "auto"),
     "governance.antigravity.deny_policy_id": _regex(DENY_POLICY_ID_RE, "deny policy id starting with "
                                                                       "'ai-control-plane-'"),
     "governance.antigravity.deny_ge_app": _bool,

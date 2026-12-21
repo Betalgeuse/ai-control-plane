@@ -44,9 +44,10 @@ class CapacityViewTest(unittest.TestCase):
 
 class Version290Test(unittest.TestCase):
     def test_version_and_texts(self):
-        self.assertEqual(controlplane.__version__, "2.9.1")
+        self.assertEqual(controlplane.__version__, "2.9.2")
         with open(os.path.join(ROOT, "CHANGELOG.md"), encoding="utf-8") as fh:
             text = fh.read()
+            self.assertIn("## 2.9.2", text)
             self.assertIn("## 2.9.1", text)
             self.assertIn("## 2.9.0", text)
         with open(os.path.join(ROOT, "src/web/assets/js/pages/antigravity.js"), encoding="utf-8") as fh:
@@ -271,6 +272,90 @@ class LiveBug4ComputeStatusG6CapacityTest(unittest.TestCase):
         _, g6 = self._run_compute_status(blocked_count=2100, enforcement_capacity=None)
         self.assertEqual(g6["status"], "warn", g6)
         self.assertEqual(g6["detail"], "2100 people at -; a warning starts at 2000 and the limit is 2500.")
+
+
+class Round2AuditRegressionTest(unittest.TestCase):
+    """Round-2 Red-Team Audit regressions (P1-5, P2-4): dynamic policyId, byte/reserve fields, auto/scope hint,
+    config enum auto, updated settings/G6 copy & min_capacity==0 subtitle, synced OpenAPI fixture."""
+
+    def test_capacity_view_exposes_bytes_and_reserve_and_preserves_auto_scope_hint(self):
+        raw = {
+            "per_resource_principal_limit": 2500,
+            "per_resource_bytes_limit": 280000,
+            "effective_resource_bytes": 240000,
+            "reserve": 50,
+            "min_capacity": 4900,
+            "overflow_enabled": True,
+            "capacity_per_attachment": {},
+        }
+        v_auto = caps_governance._capacity_view(raw, attachment_hint="auto")  # pylint: disable=protected-access
+        self.assertEqual(v_auto["attachment_mode"], "auto")
+        self.assertEqual(v_auto["per_resource_bytes_limit"], 280000)
+        self.assertEqual(v_auto["effective_resource_bytes"], 240000)
+        self.assertEqual(v_auto["reserve"], 50)
+        v_scope = caps_governance._capacity_view(raw, attachment_hint="scope")  # pylint: disable=protected-access
+        self.assertEqual(v_scope["attachment_mode"], "scope")
+
+    def test_enforcement_status_uses_caps_health_deny_policy_id(self):
+        import types
+        from unittest import mock
+        from controlplane.caps_client import CapsReply
+
+        class FakeClient:
+            def get(self, path, params=None, fresh=False):
+                if path == caps_governance.POLICY_PATH:
+                    return CapsReply({
+                        "enforcement_backend": "iam_deny",
+                        "default_block_services": ["antigravity"],
+                        "enforcement_capacity": {"per_resource_principal_limit": 2500, "min_capacity": 5000,
+                                                 "overflow_enabled": True},
+                    }, False, 0.0)
+                return CapsReply({}, False, 0.0)
+
+        ctx = types.SimpleNamespace(
+            settings={"governance": {"antigravity": {"deny_attachment": "projects", "cap_scope": "total"}},
+                      "workspace": {"timezone": "Asia/Seoul"}},
+            app=types.SimpleNamespace(cache=None),
+            add_source=lambda *a, **k: None,
+            warn=lambda *a, **k: None,
+        )
+        with mock.patch("controlplane.caps_client.client_for", return_value=FakeClient()), \
+             mock.patch.object(caps_governance.governance, "governance_state", return_value={}), \
+             mock.patch.object(caps_governance, "project_coverage", return_value=None), \
+             mock.patch.object(caps_governance, "caps_api_status",
+                               return_value={"configured": True, "denyAttachment": "auto",
+                                             "denyPolicyId": "gcp-ai-caps-custom"}), \
+             mock.patch("controlplane.services.caps_budgets.spend_caps_status", return_value=None):
+            res = caps_governance.enforcement_status(ctx)
+        self.assertEqual(res["policyId"], "gcp-ai-caps-custom")
+        self.assertEqual(res["attachment"], "auto")
+
+    def test_config_allows_auto_deny_attachment_and_ui_copy_is_updated(self):
+        from controlplane import config as cp_config
+        v = cp_config.VALIDATORS["governance.antigravity.deny_attachment"]
+        self.assertEqual(v("auto"), "auto")
+        self.assertEqual(v("scope"), "scope")
+        self.assertEqual(v("projects"), "projects")
+        with self.assertRaises(ValueError):
+            v("invalid_mode")
+        with open(os.path.join(ROOT, "src/web/assets/js/pages/settings.js"), encoding="utf-8") as fh:
+            settings_js = fh.read()
+        self.assertNotIn("A deny policy lists at most 2,500 people per attachment point.", settings_js)
+        self.assertIn("~300 KiB", settings_js)
+        with open(os.path.join(ROOT, "src/web/assets/js/pages/antigravity.js"), encoding="utf-8") as fh:
+            ag_js = fh.read()
+        self.assertIn("c.min_capacity === 0", ag_js)
+        self.assertIn("No available deny capacity remains", ag_js)
+        self.assertIn("~300 KiB", ag_js)
+        with open(os.path.join(ROOT, "src/web/assets/js/i18n/ko.js"), encoding="utf-8") as fh:
+            ko = fh.read()
+        self.assertNotIn("2,500 per project. Overflow to the organization is not set up", ko)
+        self.assertNotIn("A deny policy lists at most 2,500 people per attachment point.", ko)
+        self.assertIn("사용 가능한 차단 용량이 없습니다", ko)
+        with open(os.path.join(ROOT, "tests/unit/fixtures/caps_api_openapi.yaml"), encoding="utf-8") as fh:
+            spec = fh.read()
+        self.assertIn("enforcement_capacity", spec)
+        self.assertIn("retried_items", spec)
 
 
 if __name__ == "__main__":

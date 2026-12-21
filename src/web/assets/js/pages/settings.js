@@ -1633,7 +1633,7 @@ function denyWarning() {
     title: t('Before you use the deny policy'),
     text: h('ul', { class: 'stack-sm' },
       h('li', null, t('The Caps API enforcer job holds Deny Admin (roles/iam.denyAdmin) on the organization; the Caps API installer grants it. This control plane holds no IAM deny role.')),
-      h('li', null, t('A deny policy lists at most 2,500 people per attachment point.')),
+      h('li', null, t('Google Cloud limits deny policies to 2,500 people and ~300 KiB per resource; beyond that, the Caps API automatically shards policies and overflows extra people to folders or the organization with a project-scoped tag condition.')),
       h('li', null, t('Changes take a few minutes to reach every Google Cloud service.'))),
   });
 }

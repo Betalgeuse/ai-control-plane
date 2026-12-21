@@ -2349,8 +2349,8 @@ class TerraformAndTutorialTest(unittest.TestCase):
         for name in ("public_base_url", "enable_optional_apis", "caps_api_base_url", "caps_api_key_secret"):
             self.assertIn('variable "%s"' % name, variables)
             self.assertRegex(example, r"(?m)^%s\s+=" % name)
-        self.assertIn("ai-control-plane:2.9.1", variables)
-        self.assertIn("ai-control-plane:2.9.1", example)
+        self.assertIn("ai-control-plane:2.9.2", variables)
+        self.assertIn("ai-control-plane:2.9.2", example)
         self.assertIn("Not created by this module", tf)
         # Caps API: required https URL, key from an existing secret mounted as CAPS_API_KEY, accessor for the runtime only.
         caps_var = variables[variables.index('variable "caps_api_base_url"'):]
@@ -3826,7 +3826,7 @@ class VpcScHardeningTest(unittest.TestCase):
 
 
 def running_service_json(region="us-central1", caps_url=None, extra_env=(), extra_secrets=()):
-    """`gcloud run services list --format=json` of a project where the dashboard already runs (QA WS2: duleetest, whose
+    """`gcloud run services list --format=json` of a project where the dashboard already runs (QA WS2: existing hub, whose
     settings were made by an earlier install on another machine)."""
     env = [{"name": k, "value": v} for k, v in (
         ("PROJECT_ID", "demo-hub-proj"), ("AUDIT_PROJECT", "demo-hub-proj"), ("AUDIT_DATASET_ID", "ge_analytics"),

@@ -75,9 +75,10 @@ class CapsContractTest(unittest.TestCase):
         cls.spec = load_spec()
         cls.ops = operations(cls.spec)
 
-    def test_fixture_is_the_v1_6_0_contract(self):
-        self.assertEqual(self.spec["info"]["version"], "1.6.0")
+    def test_fixture_is_the_v1_8_2_contract(self):
+        self.assertEqual(self.spec["info"]["version"], "1.8.2")
         self.assertIn("/v1/wtu/pools", self.spec["paths"])
+        self.assertIn("/v1/caps/users", self.spec["paths"])
 
     def test_declared_endpoints_exist(self):
         for method, template in DECLARED + CLIENT_WRITES:

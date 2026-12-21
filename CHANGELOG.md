@@ -2,6 +2,20 @@
 
 All notable changes to AI Control Plane are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## 2.9.2 — 2026-12-21
+
+Zero-Mercy 7-Gate red-team audit hardening for Caps API 1.8.2 parity, UI/i18n accuracy, and test hygiene.
+
+### Fixed
+
+- **Dynamic `policyId`, `auto`/`scope` hints & byte-budget metadata (`src/controlplane/services/caps_governance.py`, `src/controlplane/config.py`)**: Reads `deny_policy_id` from Caps API `/v1/health` instead of hardcoding `gcp-ai-caps-managed`; preserves `auto`/`scope` attachment hints when `capacity_per_attachment` is empty and accepts `auto` in `config.py`; forwards `per_resource_bytes_limit`, `effective_resource_bytes`, and `reserve` into the enforcement capacity view.
+- **UI & Korean i18n parity (`settings.js`, `antigravity.js`, `i18n/ko.js`)**: Replaced stale 2,500-only copy in Settings with Caps API 1.8.x automatic sharding/overflow guidance; fixed contradictory subtitle when `min_capacity === 0`; updated G6 tooltip to reflect downward overflow and the 300 KiB per-resource byte limit; removed orphan `ko.js` key.
+- **OpenAPI fixture & Gate-7 hygiene**: Synced `tests/unit/fixtures/caps_api_openapi.yaml` to Caps API v1.8.2 (byte-identical), removed all real GCP project IDs from tracked unit tests, and removed emojis from `README.md`.
+
+### Verification
+
+- Unit tests: **1,480/1,480 PASS**, `bash -n` OK, `prepublish_scan.py` clean (`340 files, 0 issues`), AI Analyst golden eval `698/698 PASS`.
+
 ## 2.9.1 — 2026-12-21
 
 Live-verified hardening for Caps API 1.8.1 large-scale IAM Deny (>2,500 principals) status, G6 capacity evaluation, and Korean localization.
