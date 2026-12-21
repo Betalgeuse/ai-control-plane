@@ -2,6 +2,21 @@
 
 All notable changes to AI Control Plane are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## 2.9.1 — 2026-12-21
+
+Live-verified hardening for Caps API 1.8.1 large-scale IAM Deny (>2,500 principals) status, G6 capacity evaluation, and Korean localization.
+
+### Fixed
+
+- **Dynamic G6 capacity evaluation in `GET /api/v1/governance/antigravity/status` (`src/controlplane/services/caps_governance.py`, `src/controlplane/services/governance.py`)**: Passes Caps API `enforcement_capacity.min_capacity` (preserving explicit `0`), dynamic 80% warning threshold, and tightest-first attachment names into `governance.evaluate()` so G6 no longer triggers false warnings or false holds above 2,500 principals when overflow capacity is active (e.g., 2,503 / 5,000 evaluates `pass`). Falls back cleanly to `2500`/`2000` on older Caps APIs.
+- **Explicit `min_capacity == 0` preservation & Caps-derived attachment mode (`caps_governance.py`, `antigravity.js`)**: Preserves `0` instead of coercing to `None`/`—`, derives `attachment` (`organization`/`folder`/`projects`) from Caps API `/v1/health` and `capacity_per_attachment`, and adapts UI copy across project/folder/org modes.
+- **Korean i18n parity for Caps API 1.8.x G6 messages (`src/web/assets/js/core/messages.js`, `src/web/assets/js/i18n/ko.js`)**: Added all 3 Caps API 1.8.x G6 detail regexes and Korean translations (retaining legacy regexes for backwards compatibility).
+
+### Verification
+
+- Unit tests: **1,477 tests PASS**, `prepublish_scan.py` clean (`340 files, 0 issues`), AI Analyst eval `698/698 PASS`.
+- Live end-to-end verified against live Caps API 1.8.1 server at 2,503 blocked principals (`G6_DENY_CAPACITY: pass`, `min_capacity: 5000`, `projects` and `organization` attachment modes).
+
 ## 2.9.0 — 2026-12-21
 
 Large-scale enforcement visibility for Caps API 1.8.0 (more than 2,500 people denied at once).

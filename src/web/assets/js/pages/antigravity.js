@@ -2192,6 +2192,9 @@ function backendSub(backend) {
 }
 
 function attachmentLabel(a) {
+  if (a === 'organization') return t('Organization');
+  if (a === 'folder') return t('Folder');
+  if (a === 'auto') return t('Organization (automatic)');
   if (a === 'scope') return t('The folders or organization of the workspace scope');
   if (a === 'projects') return t('Every workspace project');
   return a ? String(a) : DASH;
@@ -2630,18 +2633,39 @@ function projectCoverageSection(ctx, cov, onChanged) {
     }));
 }
 
-/** People the Caps API can deny at once per project (2,500 per resource + tag-scoped overflow on ancestors). */
+/** People the Caps API can deny at once (2,500 per resource + tag-scoped/downward overflow). */
 function capacityLabel(c) {
-  if (!c || !c.min_capacity) return DASH;
+  if (!c || !isNum(c.min_capacity)) return DASH;
+  if (c.attachment_mode === 'organization') return t('{n} people organization-wide', { n: fmt.int(c.min_capacity) });
+  if (c.attachment_mode === 'folder') return t('{n} people per folder', { n: fmt.int(c.min_capacity) });
   return t('{n} people per project', { n: fmt.int(c.min_capacity) });
 }
 
 function capacitySub(c) {
   if (!c) return null;
+  const mode = c.attachment_mode;
+  let base;
   if (c.overflow_enabled) {
-    return t('2,500 per project in Google Cloud; the rest go to the folder or organization with a rule that applies only to that project.');
+    if (mode === 'organization') {
+      base = t('2,500 on the organization; extra people overflow to folders or managed projects below.');
+    } else if (mode === 'folder') {
+      base = t('2,500 on the folder; extra people overflow to the organization above or managed projects below.');
+    } else {
+      base = t('2,500 per project in Google Cloud; the rest go to the folder or organization with a rule that applies only to that project.');
+    }
+  } else if (mode === 'organization') {
+    base = t('2,500 on the organization. Overflow is disabled or the organization tag key gcp-ai-caps is not configured.');
+  } else if (mode === 'folder') {
+    base = t('2,500 on the folder. Overflow is disabled or the organization tag key gcp-ai-caps is not configured.');
+  } else {
+    base = t('2,500 per project. Overflow is disabled or the organization / tag key gcp-ai-caps is not configured.');
   }
-  return t('2,500 per project. Overflow to the organization is not set up (organization or tag key gcp-ai-caps missing).');
+  const extra = [];
+  const sharded = c.sharded_attachments && typeof c.sharded_attachments === 'object' ? Object.keys(c.sharded_attachments).length : 0;
+  const hosts = Array.isArray(c.overflow_hosts) ? c.overflow_hosts.length : 0;
+  if (sharded > 0) extra.push(t('{n} sharded attachment(s)', { n: fmt.int(sharded) }));
+  if (hosts > 0) extra.push(t('{n} active overflow host(s)', { n: fmt.int(hosts) }));
+  return extra.length ? `${base} \u00b7 ${extra.join(' \u00b7 ')}` : base;
 }
 
 function renderEnforcementStatus(ctx, host, e, warnings, fallbackRealtime = null, onChanged = null) {

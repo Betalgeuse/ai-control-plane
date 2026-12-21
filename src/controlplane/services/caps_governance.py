@@ -173,7 +173,7 @@ def caps_api_status(ctx, probe=True, fresh=False, probe_usage_tz=True):
            "managedProjects": None, "scanAllProjects": None,
            "hubProject": None, "hubRegion": None, "serviceName": None, "orgId": None,
            "runtimeServiceAccount": None, "enforcerServiceAccount": None,
-           "auditProject": None, "auditDataset": None}
+           "auditProject": None, "auditDataset": None, "denyAttachment": None}
     if client is None:
         out["error"] = "caps_api_not_configured"
         return out
@@ -228,6 +228,8 @@ def caps_api_status(ctx, probe=True, fresh=False, probe_usage_tz=True):
                 "enforcerServiceAccount": _str_or_none(data.get("enforcer_service_account")),
                 "auditProject": ap,
                 "auditDataset": _str_or_none(data.get("audit_dataset")),
+                "denyAttachment": _str_or_none((data.get("enforcement") or {}).get("deny_attachment")
+                                               if isinstance(data.get("enforcement"), dict) else None),
                 "_timezone": _str_or_none(data.get("workspace_timezone") or data.get("timezone")),
                 "_healthWorkspaceTz": _str_or_none(data.get("workspace_timezone"))}
     if cache is None:
@@ -2311,10 +2313,28 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
         users.append(out)
 
     records = sum(u["requests"] or 0 for u in users) if usage_ok else 0
-    deny = {"attachments": [], "unreadable": 0, "foreign": 0,
+    cap_raw = p.get("enforcement_capacity") if isinstance(p.get("enforcement_capacity"), dict) else None
+    cap_view = _capacity_view(cap_raw)
+    cap_limit = (cap_view or {}).get("min_capacity")
+    cap_per_att = cap_raw.get("capacity_per_attachment") if isinstance(cap_raw, dict) else None
+    cap_attachments = []
+    if isinstance(cap_per_att, dict):
+        fallback_cap = cap_limit if cap_limit is not None else 0
+        cap_attachments = sorted(
+            (k for k in cap_per_att if isinstance(k, str)),
+            key=lambda ap: (
+                fallback_cap if _opt_nonneg_int(cap_per_att.get(ap)) is None else _opt_nonneg_int(cap_per_att.get(ap)),
+                ap,
+            ),
+        )
+    deny = {"attachments": cap_attachments, "unreadable": 0, "foreign": 0,
             "current": sum(1 for u in users if u["state"] in (CAPPED, BLOCKED)),
             "surgeMin": to_int(p.get("surge_guard_min")) or to_int(ag.get("surge_guard_min")) or 10,
             "surgeRatio": float(p.get("surge_guard_ratio") or ag.get("surge_guard_ratio") or 0.5)}
+    if cap_limit is not None:
+        deny["limit"] = cap_limit
+        deny["warnAt"] = max(1, int(cap_limit * 0.8)) if cap_limit > 0 else 0
+        deny["overflowEnabled"] = bool((cap_view or {}).get("overflow_enabled"))
     gates, plan, budget_n = governance.evaluate(
         users, readable, usage_ok, records, [], cfg, cfg.access_role,
         mode="manual" if backend == "notify_only" else mode, now=now, telemetry_truncated=False,
@@ -3824,17 +3844,44 @@ def review(ctx):
 # Enforcement status and audit log
 # ---------------------------------------------------------------------------------------------------------------
 
-def _capacity_view(raw) -> dict | None:
-    """Caps API `enforcement_capacity` (v1.8.0+): people deniable at once per project, overflow readiness."""
+def _opt_nonneg_int(val):
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        n = int(val)
+    except (TypeError, ValueError):
+        return None
+    return n if n >= 0 else None
+
+
+def _capacity_attachment_mode(raw: dict, hint: str | None = None) -> str | None:
+    per = raw.get("capacity_per_attachment")
+    if isinstance(per, dict) and per:
+        keys = [k for k in per if isinstance(k, str)]
+        if any("/organizations/" in k for k in keys):
+            return "organization"
+        if any("/folders/" in k for k in keys):
+            return "folder"
+        if any("/projects/" in k for k in keys):
+            return "projects"
+    h = str(hint or "").strip().lower()
+    if h in ("organization", "folder", "projects"):
+        return h
+    return None
+
+
+def _capacity_view(raw, *, attachment_hint: str | None = None) -> dict | None:
+    """Caps API `enforcement_capacity` (v1.8.0+): people deniable at once, overflow readiness."""
     if not isinstance(raw, dict):
         return None
     out = {
-        "per_resource_principal_limit": to_int(raw.get("per_resource_principal_limit")) or None,
-        "min_capacity": to_int(raw.get("min_capacity")) or None,
+        "per_resource_principal_limit": _opt_nonneg_int(raw.get("per_resource_principal_limit")),
+        "min_capacity": _opt_nonneg_int(raw.get("min_capacity")),
         "overflow_enabled": bool(raw.get("overflow_enabled")),
         "overflow_tag_key": raw.get("overflow_tag_key") if isinstance(raw.get("overflow_tag_key"), str) else None,
         "overflow_hosts": [h for h in raw.get("overflow_hosts") or [] if isinstance(h, str)][:50],
-        "shard_principals": to_int(raw.get("shard_principals")) or None,
+        "shard_principals": _opt_nonneg_int(raw.get("shard_principals")),
+        "attachment_mode": _capacity_attachment_mode(raw, attachment_hint),
     }
     sharded = raw.get("sharded_attachments")
     out["sharded_attachments"] = ({k: to_int(v) for k, v in sharded.items() if isinstance(k, str)}
@@ -3856,11 +3903,20 @@ def enforcement_status(ctx):
     except CapsApiError as err:
         _warn(ctx, POLICY_PATH, err)
         p = {}
+    health = caps_api_status(ctx, probe=False)
+    health_attachment = health.get("denyAttachment") if isinstance(health, dict) else None
+    cap_view = _capacity_view(p.get("enforcement_capacity"), attachment_hint=health_attachment)
+    derived_attachment = (
+        (cap_view or {}).get("attachment_mode")
+        or health_attachment
+        or ag.get("deny_attachment")
+        or "projects"
+    )
     services = list(p.get("default_block_services") or [])
     cap_scope = p.get("cap_scope") if p.get("cap_scope") in ("total", "per_project") else (
         ag.get("cap_scope") if ag.get("cap_scope") in ("total", "per_project") else "total"
     )
-    out = {"backend": p.get("enforcement_backend") or None, "attachment": ag.get("deny_attachment") or "projects",
+    out = {"backend": p.get("enforcement_backend") or None, "attachment": derived_attachment,
            "policyId": "gcp-ai-caps-managed", "permissions": [], "geApp": "gemini_enterprise" in services,
            "agentPlatform": "gemini_platform" in services, "services": services,
            "meteredSurfaces": list(p.get("metered_surfaces") or []),
@@ -3871,7 +3927,7 @@ def enforcement_status(ctx):
            "realtime": {"configured": None, "lastEventAt": None, "lastTriggerAt": None, "lastTriggerVia": None,
                         "triggers": 0},
            "deny": None, "leftover": None, "spendCaps": None, "source": SOURCE,
-           "capacity": _capacity_view(p.get("enforcement_capacity"))}
+           "capacity": cap_view}
     try:
         out["projectCoverage"] = project_coverage(ctx, policy=p)
     except (ApiError, CapsApiError) as err:

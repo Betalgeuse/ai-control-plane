@@ -552,12 +552,22 @@ def evaluate(users, policy_readable, telemetry_ok, telemetry_records, non_user_o
                       "detail": "No group or domain grants on %s." % access_role if not non_user_on_access else
                       "%d group or domain grant(s) on %s; affected users are not enforceable."
                       % (len(non_user_on_access), access_role)})
-    # G6 (iam_deny): one resource holds at most DENY_PRINCIPAL_LIMIT denied principals. Every attachment point lists
-    # the same people, so the count after this run is the people denied now, minus restores, plus new suspensions.
+    # G6 (iam_deny): one resource holds at most DENY_PRINCIPAL_LIMIT denied principals; with Caps API v1.8.0+
+    # sharding + ancestor overflow, `deny["limit"]` carries the dynamic `min_capacity` (preserving explicit 0).
     # New suspensions beyond the limit wait (the least severe first); restores always go through.
     held = []
     if backend == "iam_deny":
-        limit, warn_at = DENY_PRINCIPAL_LIMIT, DENY_WARN_AT
+        raw_limit = deny.get("limit") if isinstance(deny, dict) else None
+        has_dynamic_limit = isinstance(raw_limit, int) and not isinstance(raw_limit, bool)
+        limit = max(0, int(raw_limit)) if has_dynamic_limit else DENY_PRINCIPAL_LIMIT
+        raw_warn = deny.get("warnAt") if isinstance(deny, dict) else None
+        has_dynamic_warn = isinstance(raw_warn, int) and not isinstance(raw_warn, bool)
+        if has_dynamic_warn:
+            warn_at = max(0, int(raw_warn))
+        elif has_dynamic_limit:
+            warn_at = max(1, int(limit * 0.8)) if limit > 0 else 0
+        else:
+            warn_at = DENY_WARN_AT
         states = {u["uid"]: u["state"] for u in users}
         fresh = [uid for uid in disallow + block if states.get(uid) == EA]
         after = max(0, to_int(deny.get("current")) - len(restore)) + len(fresh)
@@ -572,7 +582,7 @@ def evaluate(users, policy_readable, telemetry_ok, telemetry_records, non_user_o
             gates.append({"id": "G6_DENY_CAPACITY", "status": "warn",
                           "detail": "%d new suspensions wait because %s would go over the limit of %d people."
                                     % (len(held), where, limit)})
-        elif after >= warn_at:
+        elif after > limit or limit == 0 or (warn_at > 0 and after >= warn_at):
             gates.append({"id": "G6_DENY_CAPACITY", "status": "warn",
                           "detail": "%d people at %s; a warning starts at %d and the limit is %d."
                                     % (after, where, warn_at, limit)})
