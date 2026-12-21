@@ -622,20 +622,21 @@ exit 1
 
 class Version282ConsistencyTest(unittest.TestCase):
     def test_version_bumped_to_2_8_2_and_docs_aligned(self):
-        self.assertEqual(controlplane.__version__, "2.8.2")
+        v = controlplane.__version__
+        self.assertGreaterEqual(tuple(int(x) for x in v.split(".")), (2, 8, 2))
         for rel, needle in (
             ("CHANGELOG.md", "## 2.8.2"),
-            ("README.md", "release-v2.8.2"),
-            ("README.md", "ai-control-plane:2.8.2"),
+            ("README.md", "release-v%s" % v),
+            ("README.md", "ai-control-plane:%s" % v),
             ("README.md", "/api/v1/system/caps-timezone"),
-            ("README.en.md", "release-v2.8.2"),
-            ("README.en.md", "ai-control-plane:2.8.2"),
+            ("README.en.md", "release-v%s" % v),
+            ("README.en.md", "ai-control-plane:%s" % v),
             ("README.en.md", "/api/v1/system/caps-timezone"),
             ("TUTORIAL.md", "WORKSPACE_TIMEZONE"),
             ("docs/install-requirements.md", "maybe_align_hub_caps_timezone"),
             ("deploy.env.example", "same-project Caps API auto-aligned"),
-            ("terraform/variables.tf", "ai-control-plane:2.8.2"),
-            ("terraform/terraform.tfvars.example", "ai-control-plane:2.8.2"),
+            ("terraform/variables.tf", "ai-control-plane:%s" % v),
+            ("terraform/terraform.tfvars.example", "ai-control-plane:%s" % v),
         ):
             with open(os.path.join(ROOT, rel), encoding="utf-8") as fh:
                 text = fh.read()

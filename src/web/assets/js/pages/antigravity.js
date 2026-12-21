@@ -28,7 +28,7 @@ const GATE_TEXT = {
   G3_TELEMETRY_HEALTHY: ['Telemetry healthy', 'Usage telemetry returned records. When degraded, automatic restores are withheld.'],
   G4_CHANGE_BUDGET: ['Change budget', 'At most this many people are suspended in one run (circuit breaker); the rest follow in the next runs. Restores are never limited.'],
   G5_NON_USER_GRANT_ABSENT: ['No group or domain grants', 'Access is not granted through groups or domains. Affected users require manual action.'],
-  G6_DENY_CAPACITY: ['Deny policy capacity', 'An attachment point lists at most 2,500 people. A warning starts at 2,000, and new suspensions that would go over the limit wait.'],
+  G6_DENY_CAPACITY: ['Deny capacity', 'Google Cloud allows 2,500 people per project in deny policies. Beyond that, the Caps API adds the extra people on the folder or organization with a rule that applies only to their project, so other projects are not affected. A warning starts at 80% of the capacity, and only suspensions beyond the total capacity wait.'],
   G7_SURGE_GUARD: ['Surge guard', 'When one run would newly suspend at least the number and the share of people set in the Caps API, nobody is suspended and the run asks for a review.'],
   // G1 as the IAM deny policy method checks it (the gate id stays G1_POLICY_READABLE).
   G1_DENY_POLICY_READABLE: ['Deny policies readable', 'The deny policy can be read at every attachment point. Failure aborts the run.'],
@@ -2630,6 +2630,20 @@ function projectCoverageSection(ctx, cov, onChanged) {
     }));
 }
 
+/** People the Caps API can deny at once per project (2,500 per resource + tag-scoped overflow on ancestors). */
+function capacityLabel(c) {
+  if (!c || !c.min_capacity) return DASH;
+  return t('{n} people per project', { n: fmt.int(c.min_capacity) });
+}
+
+function capacitySub(c) {
+  if (!c) return null;
+  if (c.overflow_enabled) {
+    return t('2,500 per project in Google Cloud; the rest go to the folder or organization with a rule that applies only to that project.');
+  }
+  return t('2,500 per project. Overflow to the organization is not set up (organization or tag key gcp-ai-caps missing).');
+}
+
 function renderEnforcementStatus(ctx, host, e, warnings, fallbackRealtime = null, onChanged = null) {
   const backend = e.backend || null;
   const perms = Array.isArray(e.permissions) ? e.permissions.filter(Boolean) : [];
@@ -2646,7 +2660,8 @@ function renderEnforcementStatus(ctx, host, e, warnings, fallbackRealtime = null
         enfItem(t('Enforcement method'), backendLabel(backend), backendSub(backend)),
         enfItem(t('Applied at'), where, whereSub),
         enfItem(t('Applied by'), t('Caps API enforcer job'), t('The Caps API applies suspensions with its own enforcer job and IAM deny policy; this control plane holds no IAM deny role.')),
-        enfItem(t('Real-time detection'), badge(t('Caps API'), 'success', { dot: true, size: 'sm' }), realtimeSub())),
+        enfItem(t('Real-time detection'), badge(t('Caps API'), 'success', { dot: true, size: 'sm' }), realtimeSub()),
+        backend === 'iam_deny' ? enfItem(t('Deny capacity'), capacityLabel(e.capacity), capacitySub(e.capacity)) : null),
       backend === 'iam_deny' && (perms.length || e.geApp || e.agentPlatform) ? h('div', { class: 'row wrap' },
         h('span', { class: 'muted' }, t('Denied permissions')),
         h('div', { class: 'chips' }, perms.map((p) => h('span', { class: 'chip cell-mono' }, p))),

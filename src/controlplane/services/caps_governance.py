@@ -3824,6 +3824,24 @@ def review(ctx):
 # Enforcement status and audit log
 # ---------------------------------------------------------------------------------------------------------------
 
+def _capacity_view(raw) -> dict | None:
+    """Caps API `enforcement_capacity` (v1.8.0+): people deniable at once per project, overflow readiness."""
+    if not isinstance(raw, dict):
+        return None
+    out = {
+        "per_resource_principal_limit": to_int(raw.get("per_resource_principal_limit")) or None,
+        "min_capacity": to_int(raw.get("min_capacity")) or None,
+        "overflow_enabled": bool(raw.get("overflow_enabled")),
+        "overflow_tag_key": raw.get("overflow_tag_key") if isinstance(raw.get("overflow_tag_key"), str) else None,
+        "overflow_hosts": [h for h in raw.get("overflow_hosts") or [] if isinstance(h, str)][:50],
+        "shard_principals": to_int(raw.get("shard_principals")) or None,
+    }
+    sharded = raw.get("sharded_attachments")
+    out["sharded_attachments"] = ({k: to_int(v) for k, v in sharded.items() if isinstance(k, str)}
+                                  if isinstance(sharded, dict) else {})
+    return out
+
+
 def enforcement_status(ctx):
     """GET .../enforcement in Caps mode: the Caps policy (backend, services, surge guard) and the project caps; deny
     policy counts and the job execution are not exposed by the Caps API (null). leftover lists the deny policy the
@@ -3852,7 +3870,8 @@ def enforcement_status(ctx):
            "job": {"configured": None, "job": None, "error": None, "latest": None},
            "realtime": {"configured": None, "lastEventAt": None, "lastTriggerAt": None, "lastTriggerVia": None,
                         "triggers": 0},
-           "deny": None, "leftover": None, "spendCaps": None, "source": SOURCE}
+           "deny": None, "leftover": None, "spendCaps": None, "source": SOURCE,
+           "capacity": _capacity_view(p.get("enforcement_capacity"))}
     try:
         out["projectCoverage"] = project_coverage(ctx, policy=p)
     except (ApiError, CapsApiError) as err:

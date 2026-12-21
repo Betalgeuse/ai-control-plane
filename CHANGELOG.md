@@ -2,6 +2,22 @@
 
 All notable changes to AI Control Plane are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## 2.9.0 — 2026-12-21
+
+Large-scale enforcement visibility for Caps API 1.8.0 (more than 2,500 people denied at once).
+
+### Added
+
+- **Deny capacity in the enforcement card (`src/web/assets/js/pages/antigravity.js`, `src/controlplane/services/caps_governance.py`)**: `GET /api/v1/governance/antigravity/enforcement` returns `capacity` from the Caps API `enforcement_capacity` (people deniable at once per project, shard size, overflow readiness, overflow hosts, sharded attachment points). The card shows "N people per project" and whether people beyond 2,500 go to the folder or organization with a rule that applies only to their project.
+
+### Changed
+
+- **G6 gate text**: describes the Caps API 1.8.0 capacity (2,500 per project in Google Cloud, plus tag-scoped overflow on ancestors; warning from 80% of the capacity) instead of a fixed 2,500 limit. Korean translations updated.
+
+### Compatibility
+
+- Requires Caps API 1.8.0 for the capacity row. With an older Caps API the row shows a dash and nothing else changes.
+
 ## 2.8.2 — 2026-12-19
 
 Caps API timezone auto-alignment, 1-click admin sync endpoint (`POST /api/v1/system/caps-timezone`), and prominent mismatch auto-popup modal with legacy CLI fallback.
