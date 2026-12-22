@@ -4,6 +4,11 @@ import pathlib
 import re
 import unittest
 
+import support  # noqa: F401  pylint: disable=unused-import  (puts src/ on sys.path)
+
+from controlplane import caps_client
+from controlplane.services import caps_identity, caps_policy, users
+
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 WEB_ROOT = REPO_ROOT / "src" / "web"
 JS_ROOT = WEB_ROOT / "assets" / "js"
@@ -84,6 +89,8 @@ class FrontendHygieneTest(unittest.TestCase):
             "core/components.js": ("STATUS_TONES",),
             "pages/antigravity.js": ("GATE_TEXT", "REASON_LABELS", "TRIGGER_LABELS", "RULE_HINTS", "PRICE_SOURCE_LABELS", "PERIODS", "WEEKDAYS"),
             "pages/_shared.js": ("CAP_REASON_LABELS", "ACTION_LABELS", "COMPARED_TO_DEFAULT_LABELS"),
+            "pages/_accounts.js": ("PREVIEW_REASONS", "PROTECTED_REASONS", "ON_LIMIT_LABELS", "ON_LIMIT_HELP"),
+            "pages/settings.js": ("PROTECTION_TEXT",),
             "pages/gemini_features.js": ("GROUPS", "FEATURES", "MODEL_GROUPS", "STATE_LABELS", "MODEL_STATE_LABELS",
                                          "ROW_ACTIONS", "MODEL_ROW_ACTIONS", "RESULT_LABELS", "ERROR_HINTS"),
             "pages/gemini_devtools.js": ("SETTING_GROUPS", "FILE_POLICY_LABELS", "TERMINAL_POLICY_LABELS",
@@ -162,6 +169,10 @@ class FrontendHygieneTest(unittest.TestCase):
             "The connected Caps API does not support the exclude_included_quota policy toggle (requires Caps API "
             "v1.5.0+). Other policy changes were applied.",
         ]
+        # Refusals of cap policy saves and service account writes (services/caps_policy.py, caps_identity.py, users.py).
+        fixed += list(caps_policy.MESSAGES.values()) + [m for m in caps_client.PASSED_CODES.values() if m]
+        fixed += [caps_identity.SUBJECTS_OFF_MESSAGE] + list(users.ACCOUNT_NOTES.values())
+        samples.append(caps_identity.PROTECTED_MESSAGE % "runner@demo-project.iam.gserviceaccount.com")
         unmatched = [s for s in samples
                      if s not in keys and not any(rx.search(s) and key in keys for rx, key in templates)]
         unmatched += [s for s in fixed if s not in keys]

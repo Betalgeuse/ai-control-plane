@@ -27,6 +27,7 @@ import time
 
 from ..httpkit import now_iso
 from ..settings_store import aux_docs
+from . import caps_identity
 from .base import parse_rfc3339, require_identity_admin
 
 LOG = logging.getLogger("controlplane.maintenance")
@@ -306,6 +307,9 @@ def tick(app, actor="system:maintenance", trigger="scheduled"):
             LOG.warning("scheduled price sync failed: %s", type(err).__name__)
             out["pricing_sync"] = {"error": type(err).__name__}
             _finish(app, "pricing_sync", False, error=type(err).__name__)
+
+    # 1a. The control plane's own service account stays registered as protected with the Caps API (caps_identity).
+    out["self_protection"] = caps_identity.ensure_self_protected(app)["status"]
 
     # 1b. Marker roles left by the allow-policy method after a switch to the deny policy or notify only: hourly, every
     #     tick while someone is waiting, and on every manual run (governance.release_markers).

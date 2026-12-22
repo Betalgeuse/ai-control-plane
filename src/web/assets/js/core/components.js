@@ -355,6 +355,7 @@ export function tabs(items, active, onChange) {
         tabindex: selected ? 0 : -1,
         'aria-selected': selected ? 'true' : 'false',
         'aria-controls': it.controls || null,
+        title: it.title || null,
         onclick: () => { if (it.id !== current) { render(it.id); onChange(it.id); } },
       }, it.label, isNum(it.count) ? h('span', { class: countClass }, fmt.int(it.count)) : null);
     });
@@ -1397,6 +1398,7 @@ export function toast({ title, text, tone = 'info', timeout = 4800, action = nul
   live.slice(0, Math.max(0, live.length - 3)).forEach((x) => x.dispatchEvent(new CustomEvent('toast-dismiss')));
   el.addEventListener('toast-dismiss', dismiss);
   arm();
+  return dismiss;
 }
 
 /* ------------------------------------------------------------------ tooltips */

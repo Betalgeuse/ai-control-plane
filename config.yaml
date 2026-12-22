@@ -281,7 +281,7 @@ pricing:
 caps_api:
   base_url: ""                    # CAPS_API_BASE_URL, https only (for example https://gcp-ai-usage-caps-api-....run.app)
   read_timeout_seconds: 15        # cold reads give up quickly; the last good answer is shown instead
-  write_timeout_seconds: 60
+  write_timeout_seconds: 180
   max_retries: 2                  # idempotent GETs only; timeouts and writes are never retried
   cache_ttl_seconds: 60
   stale_ttl_seconds: 3600         # Caps API down: the last answer is shown with a warning for up to 1 hour

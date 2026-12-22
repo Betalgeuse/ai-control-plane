@@ -2,6 +2,51 @@
 
 All notable changes to AI Control Plane are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## 2.10.0 — 2026-12-22
+
+Service accounts, a choice of services, and a preview before every change that can suspend someone. For Caps API 1.9.0; with 1.8.x everything that worked before still works.
+
+### Fixed
+
+- **Project cap details, "Parameter 'uid' is invalid."**: clicking a person or a service account opened no details. The project rows were sent without the ID that the details page needs, and the page sent the email instead (`caps_control.py`, `antigravity.js`). Every row that opens the details now carries it, and the email fallback is gone.
+- **Exception list**: a rule on a service account no longer disappears from the list.
+- **Budgets with a hard cap**: with Caps API 1.9.0 a budget never creates a hard cap that would stop service accounts without asking, and never one that would stop the project at once. Both are set under Project caps.
+
+### Added
+
+- **Services**: choose Antigravity, Gemini Platform and Gemini Enterprise for the caps, in the policy editor and in Settings.
+- **Preview before saving**: lists the people, service accounts and projects a change would stop. The server asks the Caps API again when it saves and refuses a save without a matching confirmation. This covers the policy, caps of a person or service account, group caps, project hard caps, and removed rules and groups.
+- **Service accounts**: own filter and badge; a cap with an action (only alert, ask for review, block), services, amounts per service and per project, and an end date. Only alert is preselected. Blocking shows who uses the account and needs a typed confirmation.
+- **Protected accounts**: lock badge, reason and no buttons; the server refuses too. The dashboard registers the account it runs as with the Caps API at deployment and at startup. Gemini Platform blocking stays off until that is confirmed.
+- **Project hard caps**: choose whether service accounts are stopped too, and see which identities a cap does not stop.
+- **Batch prediction** (`governance.antigravity.block_batch_prediction`): also denies batch jobs, which use another permission than online calls.
+- **What is not counted is named**: usage without an identity, calls without a token count, and agent identities. An amount that leaves calls out is marked.
+- **Unblocking a group** lists the members that something else still blocks. Unblocking never asks for a confirmation.
+- `scripts/deploy.sh` registers the runtime service account as protected. A failure is a warning and never stops the deployment.
+
+### Changed
+
+- Service accounts are no longer counted as people in the user metrics, and the dashboard sign-in block does not apply to them.
+- Labels say Antigravity only where nothing else is meant.
+- Saves wait up to 180 seconds for the Caps API instead of 60 (`caps_api.write_timeout_seconds`), because access policies are read first. When no answer comes, the page says that the result is unknown instead of "not applied".
+- In bulk (Caps API 1.9.0), a cap leaves out people who are already over it, and removing rules leaves out people it would suspend.
+- `scripts/migrate_acp_to_caps.py --apply-policy` no longer turns on a service that the Caps policy does not already block.
+
+### Upgrade
+
+- Upgrade the Caps API to 1.9.0 and this console right after it. With the older console, a project hard cap cannot be saved while service accounts are in use, because it cannot send the confirmation.
+- Read the upgrade notes of the Caps API 1.9.0 first: a person's counted amount can change, so someone can newly exceed a cap.
+
+### Known limits
+
+- Changes to the members and the priority of a group are saved without a preview. The group dialog says so.
+- The one-click time zone alignment is saved without a preview.
+- A cost cap is not a ceiling for all AI spend. See the table in README 8.8.
+
+### Verification
+
+- See the release notes for the test counts of the released build.
+
 ## 2.9.2 — 2026-12-21
 
 Zero-Mercy 7-Gate red-team audit hardening for Caps API 1.8.2 parity, UI/i18n accuracy, and test hygiene.

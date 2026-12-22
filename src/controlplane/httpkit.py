@@ -42,6 +42,16 @@ ERROR_STATUS = {
     "conflict": 409,
     # A block of an account the workspace has never seen (QA WS4-06): the page asks to confirm and resends.
     "unknown_principal": 409,
+    # Cap policy saves and service accounts (services/caps_policy.py, services/caps_identity.py).
+    "preview_required": 409,
+    "preview_stale": 409,
+    "preview_indeterminate": 409,
+    "self_protection_unconfirmed": 409,
+    "protected_principal": 409,
+    "caps_upgrade_required": 409,
+    # Blocking a service account can stop an application: the page shows error.details and resends with the consent.
+    "service_account_confirmation_required": 409,
+    "enforcer_not_ready": 409,
     "module_disabled": 409,
     "not_configured": 409,
     "gone": 410,
@@ -66,8 +76,9 @@ MAX_QUERY_FIELDS = 64
 class ApiError(Exception):
     """An error that is rendered as the API error envelope {"error": {"code", "message"}}."""
 
-    def __init__(self, code, message, status=None, headers=None):
+    def __init__(self, code, message, status=None, headers=None, details=None):
         super().__init__(message)
+        self.details = details if isinstance(details, dict) and details else None   # rendered as error.details
         self.code = code if code in ERROR_STATUS else "internal"
         self.message = message
         self.status = int(status or ERROR_STATUS[self.code])
@@ -571,6 +582,8 @@ class BaseHandler(BaseHTTPRequestHandler):
 
     def send_error_json(self, err, extra_headers=()):
         payload = {"error": {"code": err.code, "message": err.message}}
+        if getattr(err, "details", None):
+            payload["error"]["details"] = err.details
         self.send_json(err.status, payload, list(err.headers) + list(extra_headers))
 
     def read_body_bytes(self, limit=MAX_BODY_BYTES, drain_max=0, too_large=None):

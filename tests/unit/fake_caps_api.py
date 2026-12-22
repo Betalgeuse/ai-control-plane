@@ -12,6 +12,11 @@ A ThreadingHTTPServer on 127.0.0.1 that serves the endpoints the control plane r
 - GET /v1/billing/users (S7): per user and project chargeback of a month, credit on Antigravity Gemini models only
   (v1.4.9), cursor pages of at most 500.
 
+FakeCapsState(v190=True) speaks the 1.9.0 contract as well: `capabilities` and `service_account_subjects` on
+/v1/health, the policy field service_account_caps and `policy_revision` / `if_policy_revision`, protected service
+accounts (GET / PUT / DELETE /v1/caps/protected-service-accounts), POST /v1/caps/policy/preview, principal_type /
+protected / protected_reason on cap rows, and HTTP 409 protected_principal on a direct write to a protected identity.
+
 Every request is recorded in state.calls as (method, path, query dict) and every write body in state.writes; the
 Authorization header is checked and never recorded. Every answer carries X-Request-Id req_NNNN (state.request_ids).
 Fault injection: state.fail(status, times=1, retry_after=None, path_prefix="", body=None) queues error answers;
@@ -21,6 +26,7 @@ state.delay delays every answer (timeouts); state.redirect_to answers 302 to tha
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import http.server
 import json
 import threading
@@ -31,6 +37,17 @@ API_KEY = "gcpai_test_key_not_a_secret"
 COUNTERS = ("requests", "input_tokens", "output_tokens", "cached_tokens", "total_tokens")
 DIMENSION_FIELDS = {"user": "email", "surface": "surface", "project": "project", "model": "model",
                     "client": "client", "location": "location"}
+
+
+ALL_SERVICES = ("antigravity", "gemini_platform", "gemini_enterprise")
+CAPABILITIES_V190 = ("service_account_caps", "policy_preview", "protected_service_accounts", "rule_actions",
+                     "rule_metered_services", "service_caps", "group_service_account_action",
+                     "project_cap_service_accounts", "block_batch_prediction")
+
+
+def is_sa(email):
+    return isinstance(email, str) and not email.startswith("principal://") and \
+        email.endswith(".gserviceaccount.com")
 
 
 def hour(ts):
@@ -50,8 +67,17 @@ def fact(email, surface, model, ts, requests=1, input_tokens=0, output_tokens=0,
 
 
 class FakeCapsState:
-    def __init__(self, api_key=API_KEY, legacy_v1412=False, legacy_reject_surface=False):
+    def __init__(self, api_key=API_KEY, legacy_v1412=False, legacy_reject_surface=False, v190=False):
         self.api_key = api_key
+        self.v190 = bool(v190)
+        self.capabilities = list(CAPABILITIES_V190) if v190 else None
+        self.service_account_subjects = True
+        self.protected = {}            # registered exact emails -> {"note", ...}
+        self.protected_scope_ok = True  # False: the key lacks the scopes for PUT / DELETE (403)
+        self.exempt_identities = {}    # project -> [{email, reason, current_spend, currency}]
+        self.unmetered = {}            # email -> {kind: calls without a token count}, all in demo-project
+        self.preview_reasons = []      # non-empty: determinate false
+        self.preview_extra = {}        # overrides merged into the preview answer
         self.legacy_v1412 = bool(legacy_v1412)
         self.legacy_reject_surface = bool(legacy_reject_surface)
         self.lock = threading.Lock()
@@ -90,6 +116,9 @@ class FakeCapsState:
         if not self.legacy_v1412:
             self.policy["exclude_included_quota"] = False
             self.policy["antigravity_included_quota_values"] = ["REGULAR_QUOTA"]
+        if self.v190:
+            self.policy["service_account_caps"] = "explicit_only"
+            self.policy["block_batch_prediction"] = False   # an upgraded installation; a new one starts with True
         self.window = ("2026-11-01T00:00:00Z", "2026-12-01T00:00:00Z")   # current_window start / end (next reset)
         self.rules = {}
         self.blocks = {}
@@ -196,7 +225,7 @@ class FakeCapsState:
         for a in atoms:
             if not a["email"]:
                 continue
-            u = users.setdefault(a["email"], {"email": a["email"], "uid": "caps-uid-not-acp", "principal_type": "user",
+            u = users.setdefault(a["email"], {"email": a["email"], "uid": "caps-uid-not-acp", "principal_type": "service_account" if is_sa(a["email"]) else "user",
                                               "by_model": {}, "by_surface": {}, "by_project": {}, "projects": set(),
                                               "last_active": None, **{k: 0 for k in COUNTERS}})
             for k in COUNTERS:
@@ -352,12 +381,13 @@ class FakeCapsState:
             pooled = {"requests": 0, "input_tokens": 0, "output_tokens": 0, "cached_tokens": 0,
                       "total_tokens": 0, "estimated_cost": 0.0}
             for e in eff:
-                u = usage.get(e)
+                cr = cap_by_email.get(e)
+                u = (cr.get("usage") if isinstance(cr, dict) else None) or usage.get(e)
                 if not u:
                     continue
                 for k in COUNTERS:
-                    pooled[k] += u[k]
-                pooled["estimated_cost"] = round(pooled["estimated_cost"] + u["estimated_cost"], 6)
+                    pooled[k] += u.get(k) or 0
+                pooled["estimated_cost"] = round(pooled["estimated_cost"] + (u.get("estimated_cost") or 0.0), 6)
             pool = (rule or {}).get("pool") if isinstance(rule, dict) else None
             over_cap = None
             util = None
@@ -384,6 +414,10 @@ class FakeCapsState:
                         if not self.legacy_v1412:
                             m_entry["effective_source"] = cr.get("effective_source", "policy")
                             m_entry["compared_to_default"] = cr.get("compared_to_default", "same")
+                        if self.v190:
+                            m_entry["principal_type"] = cr.get("principal_type")
+                            m_entry["protected"] = bool(cr.get("protected"))
+                            m_entry["on_limit"] = cr.get("on_limit")
                         members_out.append(m_entry)
             row = {
                 "object": "group_cap",
@@ -410,9 +444,151 @@ class FakeCapsState:
         return out
 
     # -- caps state ----------------------------------------------------------------------------------------------
+    def unmetered_view(self, emails):
+        kinds = {}
+        for email in emails:
+            for kind, n in (self.unmetered.get(email) or {}).items():
+                kinds[kind] = kinds.get(kind, 0) + n
+        total = sum(kinds.values())
+        return {"total": total, "by_type": kinds, "by_project": {"demo-project": total} if total else {}}
+
+    def policy_revision(self):
+        raw = json.dumps(self.policy, sort_keys=True)
+        return "rev-%s" % hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+
     def policy_view(self):
-        return dict(self.policy, object="cap_policy",
-                    current_window={"start": self.window[0], "end": self.window[1], "next_reset": self.window[1]})
+        out = dict(self.policy, object="cap_policy",
+                   current_window={"start": self.window[0], "end": self.window[1], "next_reset": self.window[1]})
+        if self.v190:
+            out["policy_revision"] = self.policy_revision()
+        return out
+
+    # -- protected identities and the policy preview (v1.9.0) ------------------------------------------------------
+    def builtin_protected(self):
+        hub = sorted(self.managed_projects)[0] if self.managed_projects else "demo-project"
+        return {"ai-usage-caps-api@%s.iam.gserviceaccount.com" % hub: "caps_control_plane",
+                "ai-usage-caps-enforcer@%s.iam.gserviceaccount.com" % hub: "caps_control_plane"}
+
+    def protected_reason(self, email):
+        if not self.v190 or not is_sa(email):
+            return None
+        if email in self.builtin_protected():
+            return self.builtin_protected()[email]
+        if email.startswith("service-") and "@gcp-sa-" in email:
+            return "google_managed_service_agent"
+        return "registered" if email in self.protected else None
+
+    def protected_rows(self):
+        rows = [{"email": e, "source": "builtin", "reason": r, "note": None, "updated_at": None, "updated_by": None}
+                for e, r in sorted(self.builtin_protected().items())]
+        rows += [dict(rec, email=e, source="registered", reason="registered")
+                 for e, rec in sorted(self.protected.items())]
+        return rows
+
+    def on_limit(self, email, rule):
+        """What reaching the cap does: the rule's own action; else the enforcement mode for people, for a service
+        account named by an older rule and with service_account_caps=inherit; else an alert only."""
+        by_mode = "block" if self.policy.get("enforcement_mode") == "auto" else "review"
+        named = isinstance(rule, dict) and rule.get("type") == "limit"
+        if named and rule.get("on_limit"):
+            return rule["on_limit"]
+        if is_sa(email) and not named and self.policy.get("service_account_caps") != "inherit":
+            return "notify"
+        return by_mode
+
+    def held_by_policy(self, row):
+        """Whether the enforcement cycle would suspend a cap row that has nothing in effect yet."""
+        return row["status"] == "over_cap" and not row.get("protected") and row.get("on_limit") == "block"
+
+    def confirmation(self, emails):
+        out = []
+        for email in emails:
+            mine = [a for a in self.atoms if a["email"] == email]
+            out.append({"email": email, "projects": sorted({a["project"] for a in mine}),
+                        "requests_24h": sum(a["requests"] for a in mine) if mine else None,
+                        "last_used": max((a["bucket_start"] for a in mine), default=None)})
+        return {"service_accounts": out, "telemetry": "ok", "applies_to_future_service_accounts": False}
+
+    def preview(self, body):
+        """The answer for policy fields and / or one rule `change`, evaluated on copies: nothing is stored."""
+        body = dict(body)
+        change = body.pop("change", None)
+        kept = self.rules, self.group_caps, self.blocks
+        base = {r["email"] for r in self.cap_rows() if self.held_by_policy(r)}
+        self.rules, self.group_caps, self.blocks = dict(self.rules), dict(self.group_caps), dict(self.blocks)
+        projects, extra = [], {}
+        try:
+            if change:
+                projects, extra = self._apply_change(change)
+            out = self._preview(body)
+        finally:
+            self.rules, self.group_caps, self.blocks = kept
+        for name in ("would_suspend", "would_extend"):
+            for row in out[name]:
+                row["caused_by_change"] = not change or row["email"] not in base
+        out.update(would_block_projects=projects, **extra)
+        out.update(self.preview_extra)
+        return out
+
+    def _apply_change(self, change):
+        target, ident, method, rule = change["target"], change["id"], change["method"], dict(change.get("body") or {})
+        if target in ("user", "group"):
+            store = self.rules if target == "user" else self.group_caps
+            if target == "group" and ident not in self.groups:
+                raise KeyError(ident)
+            if method == "DELETE":
+                store.pop(ident, None)
+                return [], {}
+            rule["type"] = rule.get("type") or "limit"
+            if target == "user" and is_sa(ident) and rule["type"] == "limit":
+                rule.setdefault("on_limit", "notify")
+            store[ident] = rule
+            asks = target == "user" and is_sa(ident) and "block" in (rule["type"], rule.get("on_limit"))
+            return [], {"confirmation": dict(self.confirmation([ident]), required=True, what="rule")} if asks else {}
+        if target == "project" and rule.get("action") == "hard_cap":
+            services = rule.get("services") or list(ALL_SERVICES)
+            spent = sum(u["estimated_cost"] for u in self.user_rows(
+                [a for a in self.window_atoms(self.window[0], self.window[1])
+                 if a["project"] == ident and a["surface"] in services]))
+            if spent >= float(rule.get("amount") or 0):
+                return [{"project": ident, "services": services, "amount": rule.get("amount"),
+                         "currency": rule.get("currency"), "current_spend": round(spent, 6), "caused_by_change": True}], {}
+        return [], {}
+
+    def _preview(self, body):
+        saved = self.policy
+        before = {r["email"]: r for r in self.cap_rows()}
+        self.policy = dict(saved, **body)
+        try:
+            after = {r["email"]: r for r in self.cap_rows()}
+            enforcing = self.policy.get("enforcement_backend") != "notify_only"
+        finally:
+            self.policy = saved
+
+        def kind(email):
+            return "service_account" if is_sa(email) else ("workforce" if email.startswith("principal://") else "user")
+        suspend = [{"email": e, "uid": "caps-uid-not-acp", "principal_type": kind(e),
+                    "projects": [p["project"] for p in r["projects"]],
+                    "services": list((self.rules.get(e) or {}).get("metered_services") or
+                                     dict(saved, **body)["default_block_services"]),
+                    "cost": r["usage"]["estimated_cost"], "limit": r["limit"]["cost_cap"], "currency": self.currency}
+                   for e, r in sorted(after.items()) if enforcing and self.held_by_policy(r)]
+        restore = [{"email": e, "uid": "caps-uid-not-acp", "principal_type": kind(e)}
+                   for e, r in sorted(after.items()) if r["status"] == "suspended" and not r["over_cap"]]
+        added = [x for x in dict(saved, **body)["default_block_services"] if x not in saved["default_block_services"]]
+        extend = [{"email": e, "uid": "caps-uid-not-acp", "principal_type": kind(e), "added_services": added}
+                  for e, r in sorted(after.items()) if added and r["status"] == "suspended"]
+        skipped = [{"email": e, "reason": r["protected_reason"]} for e, r in sorted(after.items())
+                   if r.get("protected") and r["over_cap"]]
+
+        def counts(rows):
+            return {k: sum(1 for x in rows if x["principal_type"] == k) for k in ("user", "service_account", "workforce")}
+        out = {"object": "policy_preview", "determinate": not self.preview_reasons, "reasons": list(self.preview_reasons),
+               "enforcement_mode": dict(saved, **body)["enforcement_mode"], "policy_revision": self.policy_revision(),
+               "counts": {"suspend": counts(suspend), "restore": counts(restore), "protected_skipped": len(skipped)},
+               "would_suspend": suspend, "would_restore": restore, "would_extend": extend, "deferred": [], "held": [],
+               "review": [], "protected_skipped": skipped, "truncated": False, "already_over": sorted(before)[:0]}
+        return out
 
     def cap_rows(self, _from_group_caps=False, extra_emails=()):
         metered = set(self.policy.get("metered_surfaces") or ["antigravity"])
@@ -435,6 +611,11 @@ class FakeCapsState:
                                      "total_tokens": 0, "estimated_cost": 0.0, "last_active": None,
                                      "by_project": [], "projects": [], "multi_project": False}
             rule = self.rules.get(email)
+            if self.v190 and (rule or {}).get("metered_services"):   # the rule counts its own services
+                own = [a for a in self.window_atoms(self.window[0], self.window[1])
+                       if a["email"] == email and a["surface"] in rule["metered_services"]]
+                u = {r["email"]: r for r in self.user_rows(own)}.get(email) or dict(
+                    u, requests=0, input_tokens=0, output_tokens=0, cached_tokens=0, total_tokens=0, estimated_cost=0.0)
             u_groups = member_groups.get(email) or []
             u_gids = [g["id"] for g in u_groups]
             shared_pools = [g["id"] for g in u_groups
@@ -452,9 +633,10 @@ class FakeCapsState:
             effective_rule = rule or winning_grule
             rule_source = "user" if rule else (("group:%s" % winning_group) if winning_group else "policy")
             limit_rule = effective_rule if (effective_rule and effective_rule.get("type") == "limit") else {}
-            c = limit_rule.get("cost_cap") if limit_rule.get("cost_cap") is not None else self.policy["cost_cap"]
-            t = limit_rule.get("token_cap") if limit_rule.get("token_cap") is not None else self.policy["token_cap"]
-            r = limit_rule.get("request_cap") if limit_rule.get("request_cap") is not None else self.policy["request_cap"]
+            defaults = self.policy
+            c = limit_rule.get("cost_cap") if limit_rule.get("cost_cap") is not None else defaults["cost_cap"]
+            t = limit_rule.get("token_cap") if limit_rule.get("token_cap") is not None else defaults["token_cap"]
+            r = limit_rule.get("request_cap") if limit_rule.get("request_cap") is not None else defaults["request_cap"]
             eff_scope = (effective_rule or {}).get("scope") or cap_scope
             rule_pcaps = (limit_rule.get("project_caps") if isinstance(limit_rule.get("project_caps"), dict) else {})
 
@@ -558,6 +740,20 @@ class FakeCapsState:
                 row_out["matched_group_priority"] = mg["priority"] if mg else None
                 row_out["compared_to_default"] = self._compare_to_default(c, t, r, status, rule, winning_grule)
                 row_out["quota_breakdown"] = u.get("quota_breakdown") or self.quota_breakdown([])
+            if self.v190:
+                reason = self.protected_reason(email)
+                row_out["principal_type"] = "service_account" if is_sa(email) else (
+                    "workforce" if email.startswith("principal://") else "user")
+                row_out["protected"] = bool(reason)
+                row_out["protected_reason"] = reason
+                if (rule or {}).get("confirmation_pending"):
+                    row_out["confirmation_pending"] = True
+                row_out["unmetered_requests"] = self.unmetered_view([email])
+                row_out["amount_incomplete"] = bool(row_out["unmetered_requests"]["total"])
+                row_out["on_limit"] = self.on_limit(email, rule)
+                row_out["limit_actions"] = {"cost_cap": {"on_limit": row_out["on_limit"], "source": rule_source}}
+                row_out["metered_services"] = (rule or {}).get("metered_services") or sorted(metered)
+                row_out["unapplied_services"] = []
             rows.append(row_out)
         return rows
 
@@ -806,7 +1002,10 @@ def start_fake_caps(state=None):
             q = {k: v[0] for k, v in query.items()}
             if path == "/v1/health":
                 payload = {"status": "ok", "service": "gcp-ai-usage-caps-api",
-                           "version": "1.4.12" if state.legacy_v1412 else "1.5.0"}
+                           "version": "1.4.12" if state.legacy_v1412 else ("1.9.0" if state.v190 else "1.5.0")}
+                if state.capabilities is not None:
+                    payload["capabilities"] = list(state.capabilities)
+                    payload["service_account_subjects"] = bool(state.service_account_subjects)
                 if not state.legacy_v1412:
                     hub = sorted(state.managed_projects)[0] if state.managed_projects else "demo-project"
                     payload["workspace_configured"] = True
@@ -839,6 +1038,10 @@ def start_fake_caps(state=None):
                            "total_estimated_cost": round(sum(r["estimated_cost"] for r in rows), 6)}
                 if not state.legacy_v1412:
                     summary["quota_breakdown"] = state.quota_breakdown(atoms)
+                    loose = [a for a in atoms if not a["email"]]
+                    summary["unattributed_requests"] = sum(a["requests"] for a in loose)
+                    summary["unattributed_tokens"] = sum(a["total_tokens"] for a in loose)
+                    summary["unattributed_estimated_cost"] = round(sum(state.cost(a) for a in loose), 6) if loose else None
                 self._send(200, {"object": "list", "data": chunk, "has_more": more, "next_cursor": cursor,
                                  "total": len(chunk), "currency": state.currency,
                                  "range": {"start": start, "end": end, "granularity": "day",
@@ -908,6 +1111,11 @@ def start_fake_caps(state=None):
                 self._send(200, state.pricing)
             elif path == "/v1/caps/policy":
                 self._send(200, state.policy_view())
+            elif path == "/v1/caps/protected-service-accounts" and state.v190:
+                rows = state.protected_rows()
+                chunk, more, cursor = _page(rows, query, 100, state.page_size)
+                self._send(200, {"object": "list", "data": chunk, "has_more": more, "next_cursor": cursor,
+                                 "total": len(rows)})
             elif path == "/v1/caps/users":
                 rows = state.cap_rows()
                 if q.get("email"):
@@ -974,7 +1182,10 @@ def start_fake_caps(state=None):
             elif path == "/v1/caps/projects":
                 rows = [{"project_id": p, "in_workspace": True, "configured": rec,
                          "iam_deny_cap": {"amount": rec.get("monthly_usd"), "currency": "USD", "state": "CONFIGURED",
-                                          "enforcement_status": "none"}, "cloud_billing_spend_cap": None}
+                                          "enforcement_status": "none"}, "cloud_billing_spend_cap": None,
+                         **({"exempt_identities": list(state.exempt_identities.get(p, ())),
+                             "unmetered_requests": state.unmetered_view(
+                                 state.unmetered if p == "demo-project" else ())} if state.v190 else {})}
                         for p, rec in sorted(state.project_caps.items())]
                 self._send(200, {"object": "list", "data": rows, "enforcement_mode": "log_iam_deny",
                                  "billing_account_configured": False, "billing_currency": None,
@@ -1073,9 +1284,40 @@ def start_fake_caps(state=None):
             length = int(self.headers.get("Content-Length") or 0)
             body = json.loads(self.rfile.read(length).decode("utf-8")) if length else None
             with state.lock:
-                state.writes.append((method, path, body))
+                state.writes.append((method, path, dict(body) if isinstance(body, dict) else body))
             body = body if isinstance(body, dict) else {}
             parts = path.split("/")
+            if state.v190:
+                target = parts[4] if path.startswith("/v1/caps/users/") and method == "PUT" else (
+                    parts[3] if path.startswith("/v1/users/") and path.endswith("/block") else None)
+                confirmed = body.pop("confirm_service_account_impact", None) is True
+                blocks = body.get("type") == "block" or body.get("on_limit") == "block" or path.endswith("/block")
+                if target and is_sa(target) and not state.protected_reason(target):
+                    if method == "PUT" and body.get("type", "limit") == "limit":
+                        body.setdefault("on_limit", "notify")
+                    if blocks and not confirmed:
+                        self._send(409, {"error": {"type": "conflict", "code": "service_account_confirmation_required",
+                                                   "message": "Confirm the impact.",
+                                                   "details": state.confirmation([target])}})
+                        return
+                if target and state.protected_reason(target):
+                    self._error(409, "protected_principal", "%s is a protected service account (%s)."
+                                % (target, state.protected_reason(target)))
+                    return
+                if path.startswith("/v1/caps/protected-service-accounts/"):
+                    self._protected_write(method, parts[4])
+                    return
+                if method == "POST" and path == "/v1/caps/policy/preview":
+                    try:
+                        self._send(200, state.preview(body))
+                    except KeyError as err:
+                        self._error(404, "not_found", "Group not found: %s" % err)
+                    return
+                if method == "PUT" and path == "/v1/caps/policy":
+                    want = body.pop("if_policy_revision", None)
+                    if want is not None and want != state.policy_revision():
+                        self._error(409, "policy_revision_mismatch", "The policy changed since it was read.")
+                        return
             if method == "PUT" and path == "/v1/caps/policy":
                 if state.legacy_v1412 and ("exclude_included_quota" in body or "antigravity_included_quota_values" in body):
                     self._error(400, "bad_request", "Unknown field: exclude_included_quota")
@@ -1124,7 +1366,8 @@ def start_fake_caps(state=None):
                 dry = body.get("dryRun", True)    # the real API defaults to a dry run
                 rows = state.cap_rows()
                 auto = state.policy.get("enforcement_mode") == "auto"
-                suspend = [r["email"] for r in rows if r["status"] == "over_cap" and auto]
+                suspend = [r["email"] for r in rows if (state.held_by_policy(r) if state.v190
+                                                        else r["status"] == "over_cap" and auto)]
                 review = [r["email"] for r in rows if r["status"] == "over_cap" and not auto]
                 restore = [r["email"] for r in rows if r["status"] == "suspended" and not r["over_cap"]]
                 changes = []
@@ -1255,7 +1498,12 @@ def start_fake_caps(state=None):
                     if (state.group_caps.get(gid) or {}).get("type") == "block":
                         state.group_caps.pop(gid, None)
                     self._audit("group.unblocked", gid)
-                    self._send(200, {"object": "group_unblock", "group": gid, "unblocked": True})
+                    still = [r["email"] for r in state.cap_rows() if r["email"] in state.groups[gid]["members"]
+                             and r["status"] in ("blocked", "suspended")] if state.v190 else []
+                    self._send(200, dict({"object": "group_unblock", "group": gid, "unblocked": True}, **({
+                        "members_still_blocked": still, "still_blocked_checked": True, "still_blocked_details": [
+                            {"email": e, "when": "now", "source": "user_block" if e in state.blocks else "user_limit",
+                             "lift": "POST /v1/users/%s/unblock" % e} for e in still]} if state.v190 else {})))
                 else:
                     self._error(404, "not_found", "Unknown group action.")
             elif path.startswith("/v1/caps/groups/") and len(parts) == 5 and method in ("PUT", "DELETE"):
@@ -1335,6 +1583,8 @@ def start_fake_caps(state=None):
                         "services": svcs,
                         "exceptions": excs,
                     }
+                    if state.v190:
+                        state.project_caps[project]["service_accounts"] = body.get("service_accounts") or "block"
                     self._send(200, {"object": "project_cap", "project_id": project, "dry_run": bool(
                         body.get("dryRun")), "configured": state.project_caps[project],
                         "apply_result": {"status": "dry_run" if body.get("dryRun") else "configured"}
@@ -1359,6 +1609,22 @@ def start_fake_caps(state=None):
                     self._send(200, rec)
             else:
                 self._error(404, "not_found", "Unknown path.")
+
+        def _protected_write(self, method, email):
+            if not state.protected_scope_ok:
+                self._error(403, "forbidden", "The key lacks the scope users:write.")
+            elif method == "PUT":
+                if email not in state.builtin_protected():
+                    state.protected.setdefault(email, {"note": "", "updated_at": "2026-11-20T00:00:00Z",
+                                                       "updated_by": "key:acp-bff"})
+                self._send(200, {"object": "protected_service_account", "email": email, "protected": True})
+            elif email in state.builtin_protected():
+                self._error(409, "builtin_protected", "Built-in entries cannot be removed.")
+            elif email not in state.protected:
+                self._error(404, "not_found", "Not registered.")
+            else:
+                state.protected.pop(email)
+                self._send(200, {"email": email, "deleted": True})
 
         def do_PUT(self):  # noqa: N802
             self._write("PUT")

@@ -28,7 +28,7 @@ import logging
 
 from ..caps_client import CapsApiError, CapsClient
 from ..httpkit import ApiError
-from . import budgets, caps_governance
+from . import budgets, caps_governance, caps_identity, caps_policy
 
 LOG = logging.getLogger("controlplane.caps_budgets")
 
@@ -119,13 +119,41 @@ def _project_cap_body(amount, action, existing=None, explicit=None, apply=False,
         body["exceptions"] = list(explicit["exceptions"])
     elif isinstance(existing.get("exceptions"), list):
         body["exceptions"] = _clean_str_list(existing.get("exceptions")) or []
+    if existing.get("service_accounts") in ("block", "exempt"):
+        body["service_accounts"] = existing["service_accounts"]   # a budget save never changes who the cap stops
     return body
+
+
+HARD_CAP_CHOICE = ("Set the hard cap of %s under Antigravity Controls > Project caps first. That page asks whether the cap "
+                   "also stops service accounts.")
+HARD_CAP_IMPACT = ("The hard cap of %s would stop the project now, or its impact cannot be determined. Change it under "
+                   "Antigravity Controls > Project caps, where the impact is shown first.")
+
+
+def _guard_hard_cap(ctx, project, record, body):
+    """With a Caps API 1.9.0 a budget never creates a hard cap that stops service accounts unasked, and never one that
+    stops the project at once: both are decided on the project caps page. Raises ApiError; an older API is unchanged."""
+    feats = caps_identity.features(ctx)["capabilities"]
+    if body.get("action") != "hard_cap":
+        return
+    if caps_identity.PROJECT_ACCOUNTS in feats and record.get("action") != "hard_cap" and \
+            record.get("service_accounts") != "exempt":
+        raise ApiError("conflict", HARD_CAP_CHOICE % project)
+    amount = body.get("amount", body.get("monthly_usd"))
+    try:
+        caps_policy.confirm_change(ctx, "project", project, "PUT",
+                                   dict(body, amount=amount, currency=body.get("currency") or "USD"), record)
+    except ApiError as err:
+        if (err.details or {}).get("preview"):
+            raise ApiError("conflict", HARD_CAP_IMPACT % project)
+        raise
 
 
 def _call(fw, method, template, project, body=None, ok_statuses=()):
     """A project-cap write through the Forwarder (path template recorded for the audit entry)."""
     path = _path(template, project)
     rec = {"method": method, "path": template, "target": project}
+    body = fw.confirmed(body)
     try:
         data, request_id = fw.client.write_ex(method, path, body)
     except CapsApiError as err:
@@ -219,6 +247,12 @@ def save_budgets(ctx):
     written = {}
     fw = caps_governance.Forwarder(ctx)
     synced = {"put": 0, "deleted": 0, "unchanged": 0, "kept": []}
+    for project, node in sorted(wanted.items()):   # every hard cap is checked before anything is written
+        rec, amount = configured.get(project) or {}, round(float(node["monthlyPaidUsd"]), 2)
+        body = _project_cap_body(amount, caps_action(ctx, node), existing=rec, explicit=raw_extras.get(project) or {})
+        if not _cap_equals(rec, {"amount": amount, "action": body["action"]}) or \
+                body.get("services") != _clean_str_list(rec.get("services")):
+            _guard_hard_cap(ctx, project, rec, body)
     try:
         for project, node in sorted(wanted.items()):
             rec = configured.get(project) or {}
@@ -349,7 +383,12 @@ def apply_spend_caps(ctx):
         try:
             put_body = _project_cap_body(round(float(amount), 2), "hard_cap",
                                          existing=configured.get(project), apply=True, dry_run=bool(dry_run))
+            if not dry_run:
+                _guard_hard_cap(ctx, project, configured.get(project) or {}, put_body)
             data = _call(fw, "PUT", PROJECT_PATH, project, put_body)
+        except ApiError as err:
+            results.append({"project": project, "amount": amount, "status": "failed", "message": err.message})
+            continue
         except CapsApiError as err:
             if err.unavailable and not results:
                 raise fw.fail("spend_caps_apply", "%d projects" % len(desired), err)

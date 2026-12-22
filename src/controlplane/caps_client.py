@@ -40,7 +40,7 @@ from .cache import is_revalidating
 LOG = logging.getLogger("controlplane.caps_client")
 
 READ_TIMEOUT = 15    # a cold read gives up quickly: the last good answer (STALE_TTL) is shown instead of a minute's wait
-WRITE_TIMEOUT = 60
+WRITE_TIMEOUT = 180   # a write that enforces reads deny policies first, which Google Cloud limits per minute
 MAX_RETRIES = 2
 CACHE_TTL = 60
 STALE_TTL = 60 * 60   # degraded mode: last good answer served (marked stale) up to an hour
@@ -48,6 +48,8 @@ SWR_TTL = 10 * 60
 MAX_PARALLEL = 6
 MAX_RETRY_AFTER = 10
 RETRY_STATUSES = (429, 502, 503, 504)
+UNKNOWN_RESULT = ("The Caps API did not answer in time, so it is not known whether the change was saved. Reload the page and "
+                  "check before you try again.")
 # A failed upstream call is remembered this long, so requests that waited on it do not call again at once.
 FAILURE_MEMORY = 2.0
 MAX_CACHE_ENTRIES = 512
@@ -66,6 +68,8 @@ class CapsApiError(Exception):
         self.err_type = str(err_type)
         self.message = sanitize_message(message)
         self.request_id = None  # X-Request-Id of the failed answer, when the Caps API sent one
+        self.retry_after = None  # seconds named by a 429 answer
+        self.details = {}       # the other fields of the error object (for example what a refused block would affect)
 
     @property
     def unavailable(self):
@@ -356,7 +360,7 @@ class CapsClient:
         return CapsReply(out, stale, age)
 
     def write(self, method, path, body=None, headers=None):
-        """PUT / POST / DELETE: one attempt (never retried), 60 s timeout, raises CapsApiError on any failure
+        """PUT / POST / DELETE: one attempt (never retried), 180 s timeout, raises CapsApiError on any failure
         (fail closed). On success the read cache is invalidated."""
         return self.write_ex(method, path, body=body, headers=headers)[0]
 
@@ -505,8 +509,14 @@ class CapsClient:
             return CapsApiError(502, "caps_api_redirect_refused", "The Caps API answered with a redirect, which is "
                                                                    "refused.", "upstream_error")
         code = str(info.get("code") or "http_%d" % err.code)
-        return CapsApiError(err.code, code, info.get("message") or "The Caps API request failed (HTTP %d)." % err.code,
-                            str(info.get("type") or "api_error"))
+        out = CapsApiError(err.code, code, info.get("message") or "The Caps API request failed (HTTP %d)." % err.code,
+                           str(info.get("type") or "api_error"))
+        seconds = str((err.headers.get("Retry-After") if err.headers is not None else None) or "").strip()
+        out.retry_after = min(3600, int(seconds)) if seconds.isdigit() else None
+        out.details = {k: v for k, v in info.items() if k not in ("code", "message", "type", "details")}
+        if isinstance(info.get("details"), dict):
+            out.details.update(info["details"])
+        return out
 
 
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._:\-]{1,80}\Z")
@@ -518,7 +528,17 @@ def _request_id(headers):
     return raw if _REQUEST_ID_RE.match(raw) else None
 
 
-def api_error_for(err):
+# HTTP 409 codes of the Caps API that the pages act on, with the (translated) sentence to show; None = its own.
+PASSED_CODES = {
+    "protected_principal": None,
+    "service_account_confirmation_required": "This can stop an application that uses the service account. Confirm the "
+                                             "impact first.",
+    "enforcer_not_ready": "The Caps API enforcer job has not run since the upgrade to 1.9.0, so this change was "
+                          "refused. Run the enforcer job once, then try again.",
+}
+
+
+def api_error_for(err, saving=False):
     """The ACP API error for a failed Caps call made on behalf of a write route (fail closed): HTTP 503 when the Caps
     API is unreachable, rate limited, failing, not configured or refuses the control plane's own key (401/403); the
     caller's mistakes (400 / 404 / 409) keep their meaning. Messages never include the key."""
@@ -526,12 +546,20 @@ def api_error_for(err):
     # 412 (stale etag) and 422 (unprocessable, lockout_prevented, outside the workspace scope) are the caller's to
     # fix as well: answering them with "unavailable, try again later" sent administrators into pointless retries.
     caller = {400: "bad_request", 404: "not_found", 409: "conflict", 412: "conflict", 422: "bad_request"}
+    if isinstance(err, CapsApiError) and err.status == 409 and err.code in PASSED_CODES:
+        return ApiError(err.code, PASSED_CODES[err.code] or "Caps API: %s" % err.message, details=err.details)
     if isinstance(err, CapsApiError) and err.status in caller:
         return ApiError(caller[err.status], "Caps API: %s" % err.message)
     if isinstance(err, CapsApiError) and err.status in (401, 403):
         # Same (translated) message for the page; the log names the real cause for the operator.
         LOG.warning("caps api refused the control plane key status=%d code=%s (check CAPS_API_KEY and its "
                     "caps:write scope)", err.status, err.code)
+    if saving and isinstance(err, CapsApiError) and (err.code == "caps_api_timeout" or err.status == 504):
+        # The Caps API may have finished the write after the wait ended, so "not applied" would be a guess.
+        return ApiError("unavailable", UNKNOWN_RESULT, details={"resultUnknown": True})
+    if isinstance(err, CapsApiError) and err.status == 429:
+        return ApiError("unavailable", "The Caps API received too many requests, so nothing was saved. Try again in "
+                                       "%d seconds." % (err.retry_after or 60))
     return ApiError("unavailable", "The Caps API is unavailable, so the change was not applied. Try again later.")
 
 

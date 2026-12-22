@@ -173,10 +173,20 @@ def build_plan(settings_doc, budgets_doc, caps_policy, caps_rows, caps_projects,
     if not diff:
         skipped.append({"what": "policy", "reason": "the Caps policy already matches"})
     elif apply_policy:
+        added = sorted(set(wanted.get("default_block_services") or ()) -
+                       set((caps_policy or {}).get("default_block_services") or ["antigravity"]))
+        if added:
+            # Turning a service on can suspend people and stop applications, and nobody sees whom in this script. The
+            # dashboard shows it first (Settings > Governance > Enforcement), so the services of the Caps policy stay.
+            wanted = {k: v for k, v in wanted.items() if k not in ("default_block_services", "metered_surfaces")}
+            skipped.append({"what": "policy services", "reason": "%s would be newly blocked; turn it on in the "
+                            "dashboard, which shows who is affected first" % ", ".join(added)})
+        diff = {k: v for k, v in diff.items() if k in wanted}
+    if diff and apply_policy:
         steps.append(_step("PUT", "/v1/caps/policy", wanted, "policy: %s" % ", ".join(sorted(diff)), "global"))
         if "currency" in wanted:
             caps_currency = wanted["currency"]
-    else:
+    elif diff and not apply_policy:
         skipped.append({"what": "policy", "reason": "differs in %s; pass --apply-policy to overwrite the Caps policy"
                         % ", ".join(sorted(diff))})
 

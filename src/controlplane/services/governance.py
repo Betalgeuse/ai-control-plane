@@ -1048,7 +1048,8 @@ def public_exception(item):
             "until": item.get("until"), "tokenCap": item.get("tokenCap"), "requestCap": item.get("requestCap"),
             "costCap": item.get("costCap"), "paidBudget": item.get("paidBudget"),
             "creditMonth": item.get("creditMonth"), "note": item.get("note") or "",
-            "createdBy": item.get("createdBy") or None, "createdAt": item.get("createdAt")}
+            "createdBy": item.get("createdBy") or None, "createdAt": item.get("createdAt"),
+            **(item.get("fine") or {})}
 
 
 # Settings whose change can suspend or restore someone: saving one in automatic mode applies the policy at once.

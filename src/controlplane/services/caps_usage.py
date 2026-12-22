@@ -21,7 +21,7 @@ from __future__ import annotations
 import datetime as dt
 import logging
 
-from .. import caps_client
+from .. import caps_client, identity
 from ..caps_client import CapsApiError, CapsClient
 from ..security import uid_for
 from .base import parse_rfc3339, to_int
@@ -146,7 +146,17 @@ def user_rows(ctx, rng, email=None):
         mail = str(row.get("email") or "").strip().lower()
         if mail and (email is None or mail == email):
             rows[mail] = row
-    return {"rows": rows, "currency": data.get("currency"), "timezone": caps_tz or None}
+    return {"rows": rows, "currency": data.get("currency"), "timezone": caps_tz or None,
+            "noIdentity": unattributed_usage(data.get("summary"))}
+
+
+def unattributed_usage(summary):
+    """{"requests", "tokens", "cost"} of usage the logs name no caller for (API keys, for example), or None. No
+    person or service account cap can stop it, so the pages show it next to the listed callers."""
+    s = summary if isinstance(summary, dict) else {}
+    out = {"requests": to_int(s.get("unattributed_requests")), "tokens": to_int(s.get("unattributed_tokens")),
+           "cost": _num_or_none(s.get("unattributed_estimated_cost"))}
+    return out if (out["requests"] or out["tokens"]) else None
 
 
 def user_detail_row(ctx, rng, email, surface=None):
@@ -982,12 +992,13 @@ def usage_object(ctx, rng, surface="antigravity"):
         return usage
     usage.ok = True
     for email, row in caps["rows"].items():
-        if "@" not in email:
+        if "@" not in email and not email.startswith("principal://agents."):   # an agent's own identity has none
             continue
         counts = surface_counts(row, surface)
         if not counts["requests"] and not counts["tokens"]:
             continue
         rec = usage.user(email)
+        rec["person"] = identity.is_person_key(email)   # a service account's tokens count, but it is not a user
         rec["requests"] += counts["requests"]
         rec["tokens"] += counts["tokens"]
         rec["promptTokens"] += counts["promptTokens"]
@@ -1047,6 +1058,7 @@ def aggregate_project_drilldown(facts_rows=None, usage_rows=None, cap_rows=None,
             "cost": 0.0,
             "models": {},
             "users": {},
+            "noIdentity": {"tokens": 0, "requests": 0, "cost": 0.0},
         })
 
     def _add_slice(pid, email, model, reqs, toks, cost):
@@ -1065,6 +1077,11 @@ def aggregate_project_drilldown(facts_rows=None, usage_rows=None, cap_rows=None,
             mrec["tokens"] += toks
             mrec["requests"] += reqs
             mrec["cost"] += cost
+        if not email:
+            loose = prec["noIdentity"]
+            loose["tokens"] += toks
+            loose["requests"] += reqs
+            loose["cost"] += cost
         if email:
             urec = prec["users"].setdefault(email, {
                 "email": email,

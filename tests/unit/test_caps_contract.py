@@ -12,7 +12,8 @@ from fake_caps_api import API_KEY, FakeCapsState, fact, start_fake_caps
 
 from controlplane import timeutil
 from controlplane.caps_client import CapsClient
-from controlplane.services import caps_budgets, caps_chargeback, caps_governance, caps_groups, caps_usage, caps_wtu
+from controlplane.services import (caps_budgets, caps_chargeback, caps_governance, caps_groups, caps_identity,
+                                   caps_policy, caps_usage, caps_wtu)
 
 SPEC_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "caps_api_openapi.yaml")
 # Writes exercised by the client tests (test_caps_client.py).
@@ -22,7 +23,8 @@ CLIENT_WRITES = (("PUT", "/v1/caps/policy"), ("POST", "/v1/users/{email}/block")
 KNOWN_UNDECLARED = {("PUT", "/v1/caps/policy"): {"cycle_days", "cycle_start", "workspace_timezone"}}
 # Every Caps API operation the control plane calls (S2 reads, S4 writes, S7 chargeback, groups).
 DECLARED = tuple(caps_usage.ENDPOINTS) + tuple(caps_governance.ENDPOINTS) + tuple(caps_groups.ENDPOINTS) + \
-    tuple(caps_budgets.ENDPOINTS) + tuple(caps_chargeback.ENDPOINTS) + tuple(caps_wtu.ENDPOINTS)
+    tuple(caps_budgets.ENDPOINTS) + tuple(caps_chargeback.ENDPOINTS) + tuple(caps_wtu.ENDPOINTS) + \
+    tuple(caps_identity.ENDPOINTS) + tuple(caps_policy.ENDPOINTS)
 
 
 def load_spec():
@@ -76,7 +78,7 @@ class CapsContractTest(unittest.TestCase):
         cls.ops = operations(cls.spec)
 
     def test_fixture_is_the_v1_8_2_contract(self):
-        self.assertEqual(self.spec["info"]["version"], "1.8.2")
+        self.assertEqual(self.spec["info"]["version"], "1.9.0")
         self.assertIn("/v1/wtu/pools", self.spec["paths"])
         self.assertIn("/v1/caps/users", self.spec["paths"])
 

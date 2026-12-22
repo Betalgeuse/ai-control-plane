@@ -41,6 +41,7 @@ class FakeCaps:
 
     def __init__(self):
         self.lock = threading.Lock()
+        self.protect_status = 404   # the answer (404: before 1.9.0) to PUT /v1/caps/protected-service-accounts/{email}
         self.reset()
 
     def reset(self, health=200, health_body=None, health_seq=None, policy_seq=None, issue_seq=None):
@@ -50,6 +51,7 @@ class FakeCaps:
             self.health_seq = list(health_seq or [])
             self.policy_seq = list(policy_seq or [])
             self.issue_seq = list(issue_seq or [])
+            self.protected = []
 
 
 FAKE_CAPS = FakeCaps()
@@ -92,8 +94,17 @@ class _FakeCapsHandler(http.server.BaseHTTPRequestHandler):
                 ok = (auth or "").startswith("Bearer gcpai_") and auth != "Bearer " + CAPS_REVOKED_KEY
                 self._answer(200 if ok else 401, {"enforcement_mode": "auto"} if ok else
                              {"error": {"type": "auth", "code": "invalid_api_key", "message": "invalid key"}})
+        elif self.path == "/v1/caps/protected-service-accounts":
+            self._answer(200, {"data": [{"email": e, "source": "registered"} for e in FAKE_CAPS.protected]})
         else:
             self._answer(404, {"error": {"type": "not_found", "code": "not_found", "message": self.path}})
+
+    def do_PUT(self):  # pylint: disable=invalid-name
+        self._record()
+        prefix = "/v1/caps/protected-service-accounts/"
+        if self.path.startswith(prefix) and FAKE_CAPS.protect_status == 200:
+            FAKE_CAPS.protected.append(self.path[len(prefix):].replace("%40", "@"))
+        self._answer(FAKE_CAPS.protect_status, {})
 
     def do_POST(self):  # pylint: disable=invalid-name
         auth, _ = self._record()
@@ -1589,6 +1600,31 @@ class CapsApiRealRunTest(unittest.TestCase):
         self.assertNotIn("bootstrap-key", "\n".join(calls))
         self.assert_secret_kept(key, res, calls)
 
+    HEALTH_190 = {"status": "ok", "version": "1.9.0", "capabilities": ["protected_service_accounts"]}
+
+    def test_the_runtime_account_is_registered_as_protected(self):
+        key, account = "gcpai_env_test_key_not_a_secret", "ai-control-plane-sa@demo-hub-proj.iam.gserviceaccount.com"
+        FAKE_CAPS.protect_status = 200
+        self.addCleanup(setattr, FAKE_CAPS, "protect_status", 404)
+        res, calls, reqs = self.deploy(health_body=self.HEALTH_190, CAPS_API_KEY=key)
+        puts = [r for r in reqs if r[0] == "PUT"]
+        self.assertEqual([(p[1], p[2]) for p in puts],
+                         [("/v1/caps/protected-service-accounts/" + account.replace("@", "%40"), "Bearer " + key)])
+        self.assertIn("%s is protected in the Caps API" % account, res.stdout)
+        self.assert_secret_kept(key, res, calls)
+
+    def test_a_refused_protection_warns_and_the_deployment_goes_on(self):
+        FAKE_CAPS.protect_status = 403
+        self.addCleanup(setattr, FAKE_CAPS, "protect_status", 404)
+        res, _calls, _reqs = self.deploy(health_body=self.HEALTH_190, CAPS_API_KEY="gcpai_env_test_key_not_a_secret")
+        self.assertIn("could not confirm that", res.stdout + res.stderr)
+        self.assertNotIn("is protected in the Caps API: no cap", res.stdout)
+
+    def test_an_older_caps_api_is_named_and_the_deployment_goes_on(self):
+        res, _calls, _reqs = self.deploy(CAPS_API_KEY="gcpai_env_test_key_not_a_secret")
+        self.assertNotIn("could not confirm that", res.stdout + res.stderr)
+        self.assertIn("this Caps API has no protected service accounts", res.stdout)
+
     def test_rerun_reuses_the_stored_key(self):
         key = "gcpai_stored_test_key_not_a_secret"
         res, calls, reqs = self.deploy(FAKE_EXISTING=CAPS_KEY_SECRET, FAKE_CAPS_KEY=key)
@@ -2349,8 +2385,8 @@ class TerraformAndTutorialTest(unittest.TestCase):
         for name in ("public_base_url", "enable_optional_apis", "caps_api_base_url", "caps_api_key_secret"):
             self.assertIn('variable "%s"' % name, variables)
             self.assertRegex(example, r"(?m)^%s\s+=" % name)
-        self.assertIn("ai-control-plane:2.9.2", variables)
-        self.assertIn("ai-control-plane:2.9.2", example)
+        self.assertIn("ai-control-plane:2.10.0", variables)
+        self.assertIn("ai-control-plane:2.10.0", example)
         self.assertIn("Not created by this module", tf)
         # Caps API: required https URL, key from an existing secret mounted as CAPS_API_KEY, accessor for the runtime only.
         caps_var = variables[variables.index('variable "caps_api_base_url"'):]

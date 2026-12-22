@@ -15,7 +15,7 @@ from .gemini_enterprise import (ACTIVITY_UPLOAD_NOTE, AGENT_NAMES_CTE, act_ctes,
 from .model_armor import armor_ctes, attribution_ctes, events_query
 from .notebooklm import audit_fields, nb_ctes
 from .. import caps_client
-from . import caps_usage, credit_ledger
+from . import caps_identity, caps_rules, caps_usage, credit_ledger
 
 LOG = logging.getLogger("controlplane.users")
 
@@ -219,7 +219,7 @@ def _merge_caps_users(ctx, rng, users, available, caps_rows=None):
     if with_agy:
         available.update({"antigravityRequests", "antigravityTokens"})
     for email, row in caps["rows"].items():
-        if "@" not in email:
+        if not _identity(email):
             continue
         agy = caps_usage.surface_counts(row, "antigravity") if with_agy else {"requests": 0, "tokens": 0}
         gp = caps_usage.surface_counts(row, "gemini_platform")
@@ -252,11 +252,15 @@ def iam_context(ctx):
         return None, None
 
 
+# Why a service account has no buttons in the drawer (iam.serviceAccountNote -> caps_identity.account_controls).
 SERVICE_ACCOUNT_NOTE = ("Service accounts are capped and suspended by the Caps API too. Their Caps state is shown "
                         "read-only here; change their caps or blocks in the Caps API.")
+ACCOUNT_NOTES = {"upgrade": "Caps and blocks of service accounts need Caps API 1.9.0 or newer. " + SERVICE_ACCOUNT_NOTE,
+                 "subjects_off": caps_identity.SUBJECTS_OFF_MESSAGE,
+                 "unknown": SERVICE_ACCOUNT_NOTE}
 
 
-def caps_access_state(email, internal):
+def caps_access_state(email, internal, ctx=None):
     """Access state of a person or service account outside the status population, from the Caps API rows
     (/v1/caps/users: active / over_cap / suspended / blocked mapped onto the page's states; no row = allowed). When the
     Caps API could not be read: UNKNOWN with reason CAPS_API_UNAVAILABLE. The project allow policy is not read."""
@@ -268,12 +272,23 @@ def caps_access_state(email, internal):
         view = caps_governance.caps_row_view(row)
         out = {"state": view["state"], "reason": None, "capsStatus": view["capsStatus"],
                "restoreAt": view["restoreAt"], "blockedServices": view["blockedServices"],
-               "enforcementStatus": view["enforcementStatus"]}
+               "enforcementStatus": view["enforcementStatus"], **caps_rules.unmetered(row)}
     if caps_governance.is_service_account(email):
         out["serviceAccount"] = True
+        if ctx is not None:
+            rows = (internal or {}).get("capsServiceRows") or {}
+            out.update(caps_governance.account_state(ctx, email, rows.get(email)))
     return out
 
 
+def _identity(key):
+    """Whether a usage key names someone: an email or subject with an @, or an agent that runs with its own identity."""
+    from . import caps_governance
+    return "@" in key or caps_governance.principal_type(key) == "agent_identity"
+
+
+ACCOUNT_FIELDS = ("protected", "protectedReason", "onLimit", "meteredServices", "unappliedServices",
+                  "confirmationPending", "heldProjects")
 CAP_FIELDS = ("exception", "suspension", "restoreAt", "overCap", "overCapReasons", "capUsage", "estimatedCost",
               "caps", "credit", "ruleSource", "blockSource",
               "effectiveSource", "matchedGroupId", "matchedGroupName", "matchedGroupPriority", "comparedToDefault",
@@ -313,15 +328,21 @@ def iam_for(email, status_payload, internal, ctx=None, blocked_map=None, *,
             out["aiBlocked"] = ai_block
         return out
     u = users_by_email.get(email) if users_by_email is not None else next(
-        (row for row in (status_payload["users"] or []) if row["email"] == email), None
+        (row for row in (status_payload["users"] or []) + (status_payload.get("serviceAccounts") or [])
+         if row["email"] == email), None
     )
     if u is not None:
         out = {"state": u["state"], "reason": u["reason"]}
         out.update({k: u.get(k) for k in CAP_FIELDS})
+        if u.get("unmeteredRequests"):
+            out["unmeteredRequests"] = u["unmeteredRequests"]
+        if u.get("principalType") == "service_account":
+            out["serviceAccount"] = True
+            out.update({k: u.get(k) for k in ACCOUNT_FIELDS})
         if ai_block is not None:
             out["aiBlocked"] = ai_block
         return out
-    out = caps_access_state(email, internal)
+    out = caps_access_state(email, internal, ctx)
     if exceptions_by_email is not None:
         row = exceptions_by_email.get(email)
         if row is not None:
@@ -390,10 +411,12 @@ def _cost_basis(model_rows):
 
 
 def list_users(ctx):
+    from . import caps_governance
     rng = ctx.range
     out = {"kpis": {"activeUsers": None, "antigravityUsers": None, "overCap": None, "manualActionRequired": None,
                     "enforceableCoverage": None, "estimatedCost": None},
-           "currency": None, "users": None, "userModels": [], "iamAvailable": False}
+           "currency": None, "users": None, "serviceAccounts": None, "noIdentity": None, "userModels": [],
+           "iamAvailable": False}
     caps = caps_client.client_for(ctx) is not None
     tasks = {"rows": lambda: ctx.memo("user_table", rng, lambda c: user_table(c, rng)),
              "iam": lambda: iam_context(ctx)}
@@ -438,7 +461,7 @@ def list_users(ctx):
     entries_by_email = {}
     if caps_rows is not None:
         for email, crow in caps_rows["rows"].items():
-            if "@" not in email:
+            if not _identity(email):
                 continue
             entries = caps_usage.model_entries(crow, prefixes, ccy, email=email, price_map=pmap)
             if not ctx.settings["modules"].get("antigravity", True):
@@ -453,23 +476,28 @@ def list_users(ctx):
             models_by_email.setdefault(e["email"], set()).add(e["model"])
             entries_by_email.setdefault(e["email"], []).append(e)
     user_models.sort(key=_model_sort_key)
-    rows = []
-    total_cost = 0.0
+    rows, accounts = [], []
+    total_cost = account_cost = 0.0
     any_cost = False
     status_users_by_email = None
     status_exc_by_email = None
     if status_payload is not None and internal is not None:
-        status_users_by_email = {u["email"]: u for u in (status_payload.get("users") or []) if isinstance(u, dict) and u.get("email")}
+        status_users_by_email = {u["email"]: u for u in (status_payload.get("users") or []) +
+                                 (status_payload.get("serviceAccounts") or []) if isinstance(u, dict) and u.get("email")}
         status_exc_by_email = {r["email"]: r for r in (status_payload.get("exceptions") or []) if isinstance(r, dict) and r.get("email")}
     for email, m in table["users"].items():
         u_models = sorted(entries_by_email.get(email) or (), key=_model_sort_key)
         priced = [e["cost"] for e in u_models if e.get("cost") is not None]
         est_cost = round(sum(priced), 6) if priced else None
         cost_partial = any(bool(e.get("costPartial")) for e in u_models)
-        if est_cost is not None:
+        is_account = caps_governance.is_service_account(email)
+        if est_cost is not None and (is_account or caps_governance.principal_type(email) == "agent_identity"):
+            account_cost += est_cost
+        elif est_cost is not None:
             total_cost += est_cost
             any_cost = True
-        row = {"uid": uid_for(email), "email": email, "surfaces": surfaces_of(m),
+        row = {"uid": uid_for(email), "email": email, "principalType": caps_governance.principal_type(email),
+               "surfaces": surfaces_of(m),
                "models": sorted(models_by_email.get(email) or ()),
                "byModel": u_models,
                "estimatedCost": est_cost, "costPartial": cost_partial,
@@ -491,11 +519,17 @@ def list_users(ctx):
             qb = caps_usage.summarize_quota(u_models, fallback_cost=est_cost, caps_qb=crow.get("quota_breakdown"))
             row["quotaBreakdown"] = qb
             row["costBasis"] = qb["costBasis"] if (est_cost is not None or qb["hasIncluded"]) else None
-        rows.append(row)
-    rows.sort(key=lambda r: (-(r["estimatedCost"] if r["estimatedCost"] is not None else -1.0),
-                             -sum(r[k] or 0 for k in ("gePrompts", "agentCalls", "notebooklmPrompts",
-                                                      "antigravityRequests", "agentPlatformCalls")), r["email"]))
+        (accounts if is_account or row["principalType"] == "agent_identity" else rows).append(row)
+    for listed in (rows, accounts):
+        listed.sort(key=lambda r: (-(r["estimatedCost"] if r["estimatedCost"] is not None else -1.0),
+                                   -sum(r[k] or 0 for k in ("gePrompts", "agentCalls", "notebooklmPrompts",
+                                                            "antigravityRequests", "agentPlatformCalls")), r["email"]))
     out["users"] = rows
+    # Service accounts are listed, but no people figure of this page counts them.
+    out["serviceAccounts"] = accounts
+    out["noIdentity"] = caps_rows.get("noIdentity") if caps_rows is not None else None
+    out["kpis"]["serviceAccounts"] = sum(1 for r in accounts if r["principalType"] == "service_account")
+    out["kpis"]["serviceAccountCost"] = round(account_cost, 6) if accounts else None
     out["userModels"] = user_models
     out["kpis"]["activeUsers"] = len(rows)
     out["kpis"]["estimatedCost"] = round(total_cost, 6) if any_cost else None
@@ -514,7 +548,7 @@ def find_email(ctx, uid, rng):
             return email
     status_payload, internal = iam_context(ctx)
     if status_payload is not None:
-        for u in status_payload["users"] or []:
+        for u in (status_payload["users"] or []) + (status_payload.get("serviceAccounts") or []):
             if u["uid"] == uid:
                 return u["email"]
     return None
@@ -763,7 +797,8 @@ def detail(ctx):
         # Only fall back to find_email lazily when the requested part itself produced no trace (avoids 20k-row scans
         # on normal User Drawer loads).
         listed = single_traced or (status_payload is not None and (
-            any(u.get("email") == email for u in status_payload.get("users") or []) or
+            any(u.get("email") == email for u in (status_payload.get("users") or []) +
+                (status_payload.get("serviceAccounts") or [])) or
             any(r.get("email") == email for r in status_payload.get("exceptions") or [])))
         traced = (listed or email in (blocked_map or {}) or bool(bindings) or last_active is not None or
                   any(metrics.get(k) for k in METRICS) or any(activity_totals.values()) or bool(models_all) or
@@ -800,6 +835,21 @@ def detail_viewer_view(data):
     return dict(data, iam=dict(iam, actions=None))
 
 
+def _service_account_iam(ctx, iam_out, iam_state, readable):
+    """The drawer of a service account: caps and the Caps block only (no license, no dashboard sign-in). None of the
+    buttons for a protected account, or when the Caps API cannot manage service accounts."""
+    feats = caps_identity.features(ctx)
+    why = caps_identity.account_controls(feats)
+    iam_out.update(serviceAccount=True, serviceAccountNote=why, note=ACCOUNT_NOTES.get(why))
+    iam_out.update({k: iam_state.get(k) for k in ACCOUNT_FIELDS})
+    if why is not None:
+        return
+    blocked = iam_state["state"] == "BLOCKED_BY_ADMIN"
+    on = readable and iam_state["state"] != "UNKNOWN" and not iam_state.get("protected")
+    iam_out["actions"].update(allow=on and iam_state["state"] == "CAPPED_BY_TOOL", setCap=on,
+                              blockServices=on and not blocked, unblockServices=on and blocked)
+
+
 def _build_detail_iam(ctx, email, iam_state, readable, policy, blocked_map):
     """Formats the drawer's iam object identically for both single-user and full-status paths."""
     # The Caps API denies with IAM deny policies, so the person's project role bindings are not read or changed here.
@@ -821,13 +871,20 @@ def _build_detail_iam(ctx, email, iam_state, readable, policy, blocked_map):
                },
                "remediation": None}
     if service_account:
-        iam_out.update(serviceAccount=True, note=SERVICE_ACCOUNT_NOTE)
-    for key in ("capsStatus", "blockedServices", "enforcementStatus", "restorePropagation"):
+        _service_account_iam(ctx, iam_out, iam_state, readable)
+    elif readable and caps_client.client_for(ctx) is not None:
+        feats = caps_identity.features(ctx)
+        if caps_identity.RULE_ACTIONS in feats["capabilities"]:
+            iam_out["actions"]["setCap"] = True
+            if policy and policy.get("meteredServices"):
+                iam_out["meteredServices"] = list(policy["meteredServices"])
+    for key in ("capsStatus", "blockedServices", "enforcementStatus", "restorePropagation", "unmeteredRequests"):
         if key in iam_state:
             iam_out[key] = iam_state[key]
     iam_out.update({k: iam_state.get(k) for k in CAP_FIELDS})
     policy = policy or {}
     iam_out["currency"] = policy.get("currency")
+    iam_out["services"] = policy.get("defaultBlockServices")   # what allow / disallow and a reached cap change
     # The current cap period with explicit dates (an "allow until" rule ends at `end`) and what happens to someone over
     # the cap once a rule is revoked (manual review queue or automatic suspension).
     iam_out["capPeriod"] = {"start": policy.get("windowStart"), "end": policy.get("periodEnd"),
@@ -1014,4 +1071,5 @@ def access_action(ctx):
     from . import caps_governance
     if caps_client.client_for(ctx) is None:
         raise caps_governance.not_configured_error()
-    return caps_governance.access_action(ctx, action, uid=uid, email=email, note=ctx.body.get("note"))
+    return caps_governance.access_action(ctx, action, uid=uid, email=email, note=ctx.body.get("note"),
+                                         services=ctx.body.get("services"))

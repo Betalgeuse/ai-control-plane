@@ -80,6 +80,11 @@ def _prev_caps_facts(ctx, prev):
     return {"rows": rows, "platformTokens": platform == "logs"}
 
 
+def people_with_requests(usage):
+    """People with at least one request. Service accounts use tokens, but they are not users."""
+    return sum(1 for u in usage.users.values() if u["requests"] > 0 and u.get("person", True))
+
+
 def _prev_totals_from_cached_models(ctx, cached_data, need_models, need_agy):
     entries = cached_data.get("models") or {}
     status = cached_data.get("status") or {}
@@ -390,7 +395,7 @@ def summary(ctx):
     if agy is not None and agy.ok:
         prev_tokens = prev_totals.get("agyTokens")
         kpis["antigravityTokens"] = _kpi(sum(u["tokens"] for u in agy.users.values()), prev_tokens,
-                                         users=sum(1 for u in agy.users.values() if u["requests"] > 0))
+                                         users=people_with_requests(agy))
     else:
         kpis["antigravityTokens"] = _kpi(disabled=not mods.get("antigravity"), users=None)
 

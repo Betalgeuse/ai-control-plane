@@ -25,7 +25,8 @@ import re
 from .. import caps_client, config, timeutil
 from ..caps_client import CapsApiError, CapsClient
 from ..httpkit import ApiError
-from . import caps_governance, caps_groups, caps_usage, governance, pricing_sync
+from ..security import uid_for
+from . import caps_governance, caps_groups, caps_identity, caps_rules, caps_usage, governance, pricing_sync
 from .base import parse_rfc3339, to_int
 
 LOG = logging.getLogger("controlplane.caps_control")
@@ -86,6 +87,7 @@ def _fw_call(fw, method, template, *, project_id=None, group_id=None, body=None,
     """Forwards a Caps write through caps_governance.Forwarder with project_id or group_id path substitution."""
     path = template
     target = None
+    body = fw.confirmed(body)
     if project_id is not None:
         path = path.replace("{project_id}", CapsClient.quote(project_id))
         target = project_id
@@ -316,8 +318,11 @@ def _build_project_drilldown(pid, drill_entry, all_groups, user_groups_map):
         u_cost = round(float(urec.get("cost") or 0.0), 4)
         u_tokens = to_int(urec.get("tokens"))
         u_reqs = to_int(urec.get("requests"))
+        kind = caps_governance.principal_type(email)
         row = {
+            "uid": uid_for(email),
             "email": email,
+            "principalType": kind,
             "tokens": u_tokens,
             "requests": u_reqs,
             "cost": u_cost,
@@ -327,7 +332,9 @@ def _build_project_drilldown(pid, drill_entry, all_groups, user_groups_map):
         }
         proj_users.append(row)
         user_view_by_email[email] = {
+            "uid": uid_for(email),
             "email": email,
+            "principalType": kind,
             "spent": u_cost,
             "cost": u_cost,
             "tokens": u_tokens,
@@ -388,7 +395,17 @@ def _build_project_drilldown(pid, drill_entry, all_groups, user_groups_map):
         "topModels": top_models,
         "users": proj_users,
         "groups": proj_groups,
+        "noIdentity": _no_identity(entry.get("noIdentity")),
     }
+
+
+def _no_identity(raw):
+    """Usage of a project whose logs name no caller, or None: only the project cap can stop it."""
+    rec = raw if isinstance(raw, dict) else {}
+    if not (to_int(rec.get("requests")) or to_int(rec.get("tokens")) or rec.get("cost")):
+        return None
+    return {"tokens": to_int(rec.get("tokens")), "requests": to_int(rec.get("requests")),
+            "cost": round(float(rec.get("cost") or 0.0), 4)}
 
 
 def _fx_rate_from_usd(ctx, currency):
@@ -643,7 +660,7 @@ def _project_cap_row(pid, raw_row, hub_project, drilldown=None, is_custom_range=
         "utilizationPct": util,
         "state": state,
         "paused": paused,
-        "action": ((configured or {}).get("action") or ("hard_cap" if configured is not None else None))
+        "action": ((configured or {}).get("effective_action") or (configured or {}).get("action") or ("hard_cap" if configured is not None else None))
         if has_cap else None,
         "lifted": bool(has_cap and lifted),
         # Lifted, but the deny policy is still being removed (access resumes within about a minute).
@@ -652,11 +669,21 @@ def _project_cap_row(pid, raw_row, hub_project, drilldown=None, is_custom_range=
         "updatedAt": updated_at,
         "topModels": list(drill.get("topModels") or []),
         "users": list(drill.get("users") or []),
+        "noIdentity": drill.get("noIdentity"),
+        # Whether a hard cap stops service accounts too, and the identities it never stops with what they spent.
+        "serviceAccounts": (configured or {}).get("service_accounts") if has_cap else None,
+        "exemptIdentities": [
+            {"uid": uid_for(str(e["email"]).lower()), "email": str(e["email"]).lower(),
+             "principalType": caps_governance.principal_type(e["email"]), "reason": e.get("reason"),
+             "spent": _float_or_none(e.get("current_spend")), "currency": e.get("currency") or row_currency}
+            for e in row.get("exempt_identities") or () if isinstance(e, dict) and isinstance(e.get("email"), str)],
         "groups": list(drill.get("groups") or []),
+        **caps_rules.unmetered(row),
     }
 
 
 TREND_TOP_SERIES = 12
+NO_IDENTITY_KEY = "(no identity)"   # calls whose logs name no caller, for example with an API key
 
 
 def _fact_day(item, zone):
@@ -722,7 +749,7 @@ def _build_governance_trends(facts_rows, start_date, end_date, zone, project_row
         email = str(item.get("email") or "").strip().lower()
         model = str(item.get("model") or "").strip()
 
-        for dim_name, key in (("project", pid), ("user", email), ("model", model)):
+        for dim_name, key in (("project", pid), ("user", email or NO_IDENTITY_KEY), ("model", model)):
             if not key:
                 continue
             rec = dims[dim_name].get(key)
@@ -756,6 +783,8 @@ def _build_governance_trends(facts_rows, start_date, end_date, zone, project_row
                 "totalTokens": rec["totalTokens"],
                 "totalRequests": rec["totalRequests"],
             }
+            if key == NO_IDENTITY_KEY:
+                entry.update(name="", noIdentity=True)
             if is_project:
                 pm = proj_meta.get(key) or {}
                 entry["hasCap"] = bool(pm.get("hasCap"))
@@ -795,7 +824,7 @@ def _build_governance_trends(facts_rows, start_date, end_date, zone, project_row
         },
         "counts": {
             "projects": len(dims["project"]),
-            "users": len(dims["user"]),
+            "users": sum(1 for key in dims["user"] if key != NO_IDENTITY_KEY),
             "models": len(dims["model"]),
         },
         "byProject": _finalize(dims["project"], is_project=True),
@@ -1024,6 +1053,7 @@ def project_caps(ctx):
                 all_pids.add(p.strip().lower())
 
     ordered_pids = sorted(all_pids, key=lambda p: (0 if p == hub_project else 1, p))
+    protected = caps_identity.protected_accounts(ctx)
     projects = [
         _project_cap_row(
             pid,
@@ -1034,6 +1064,13 @@ def project_caps(ctx):
         )
         for pid in ordered_pids
     ]
+    for project in projects:   # accounts that no cap stops are not listed as if one did
+        spared = dict({e["email"]: e["reason"] for e in project["exemptIdentities"]
+                       if e.get("reason") in caps_identity.REASONS}, **protected)
+        for rows in [project["users"]] + [g["users"] for g in project["groups"]]:
+            for row in rows:
+                if row["email"] in spared:
+                    row.update(protected=True, protectedReason=spared[row["email"]])
 
     currency, currency_summary = _summarize_project_currencies(
         ctx, projects, by_pid, projects_data, policy_data, has_custom,
@@ -1051,6 +1088,9 @@ def project_caps(ctx):
     return {
         "currency": currency,
         "hubProject": hub_project,
+        "accountChoice": caps_identity.PROJECT_ACCOUNTS in (caps_identity.health_capabilities(health_data) or ()),
+        # False: the Caps API does not track service accounts, so a list of them would be incomplete, not empty.
+        "accountsTracked": health_data.get("service_account_subjects") is not False,
         "range": {
             "start": start_date.isoformat(),
             "end": end_date.isoformat(),
@@ -1090,6 +1130,36 @@ def save_project_cap(ctx):
         put_body["monthly_usd"] = amount
     if services is not None:
         put_body["services"] = services
+    accounts = body.get("serviceAccounts")
+    if accounts is not None and accounts not in ("block", "exempt"):
+        raise ApiError("bad_request", "Field 'serviceAccounts' must be 'block' or 'exempt'.")
+    if caps_identity.PROJECT_ACCOUNTS in caps_identity.features(ctx)["capabilities"]:
+        if accounts is None and action == "hard_cap":
+            raise ApiError("bad_request", "Choose whether the cap also stops the service accounts of the project.")
+        if accounts is not None:
+            put_body["service_accounts"] = accounts
+    elif accounts == "exempt":
+        raise ApiError("caps_upgrade_required", caps_identity.UPGRADE_MESSAGE)
+
+    impact = None
+    feats = caps_identity.features(ctx)
+    if not dry_run and (not feats["known"] or caps_identity.POLICY_PREVIEW in feats["capabilities"]):
+        from . import caps_budgets, caps_policy
+        try:
+            stored = caps_budgets._configured(caps_budgets.caps_projects(ctx, fresh=True)).get(pid)
+        except CapsApiError as err:
+            raise caps_client.api_error_for(err)
+        old = stored or {}
+        widens = old.get("action") != "hard_cap" or old.get("service_accounts") == "exempt" or \
+            bool(set(put_body.get("services") or ()) - set(old.get("services") or ()))
+        if action == "hard_cap" and accounts == "block" and feats["subjects"] is False and widens and \
+                body.get("confirmServiceAccountImpact") is not True:
+            # The Caps API does not track service accounts, so nobody can say which ones the cap would stop.
+            raise ApiError("service_account_confirmation_required",
+                           caps_client.PASSED_CODES["service_account_confirmation_required"],
+                           details={"service_accounts": [], "telemetry": "unknown",
+                                    "applies_to_future_service_accounts": True})
+        impact = caps_policy.confirm_change(ctx, "project", pid, "PUT", put_body, stored)
 
     fw = caps_governance.Forwarder(ctx)
     try:
@@ -1106,6 +1176,7 @@ def save_project_cap(ctx):
             "amount": amount,
             "currency": currency,
             "action": action,
+            **({"impact": impact} if impact else {}),
         })
         caps_governance.after_write(ctx)
 

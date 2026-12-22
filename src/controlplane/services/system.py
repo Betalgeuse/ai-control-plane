@@ -604,13 +604,40 @@ def settings_post(ctx):
 
 def _caps_policy_first(ctx, values=None, reset_keys=None):
     """Caps mode: the governance policy change goes to the Caps API (PUT /v1/caps/policy, only the fields it changes)
-    before it is saved here, so a refused or failed Caps call (HTTP 503, fail closed) leaves both unchanged. values is a
-    settings save; reset_keys the setting names a reset returns to their defaults (None = the whole section)."""
+    before it is saved here, so a refused or failed Caps call (HTTP 503, fail closed) leaves both unchanged. A change
+    that can suspend someone must carry previewToken, the preview the administrator confirmed (caps_policy)."""
+    from . import caps_governance
+    ag, tz_name, keys = _policy_target(ctx, values, reset_keys)
+    caps_governance.sync_policy(ctx, ag, tz_name, keys, token=ctx.body.get("previewToken"))
+
+
+def policy_preview(ctx):
+    """POST /api/v1/governance/antigravity/policy-preview {values} (a settings save) or {reset: true, keys}: who the
+    change would suspend, extend or restore, and the token that the save must carry. Saves nothing."""
+    from . import caps_governance, caps_policy
+    values = ctx.body.get("values")
+    if ctx.body.get("reset") is True:
+        keys = ctx.body.get("keys")
+        target = _policy_target(ctx, reset_keys=keys if isinstance(keys, list) and keys else None)
+    elif isinstance(values, dict) and values:
+        target = _policy_target(ctx, values)
+    else:
+        raise ApiError("bad_request", "Field 'values' must be an object of settings.")
+    ag, tz_name, keys = target
+    return caps_policy.preview(ctx, caps_governance.policy_update(ag, keys, tz_name))
+
+
+def _policy_target(ctx, values=None, reset_keys=None):
+    """(would-be governance.antigravity settings, workspace time zone, changed keys). values is a settings save;
+    reset_keys the setting names a reset returns to their defaults (None = the whole section)."""
     from . import caps_governance
     mgr = ctx.app.settings
     effective, _ = mgr.snapshot()
     base = getattr(mgr, "base", None) or {}
     merged = copy.deepcopy(effective)
+    touched = reset_keys if values is None else values
+    if touched is None or caps_governance.SERVICE_KEYS & {str(k).rsplit(".", 1)[-1] for k in touched}:
+        caps_governance.overlay_services(ctx, merged["governance"]["antigravity"])
     if values is not None:
         caps_governance.check_backend(values)
         changes = config.validate_section_update("governance", values, effective, base)
@@ -629,7 +656,9 @@ def _caps_policy_first(ctx, values=None, reset_keys=None):
             changes.pop("governance.antigravity.enforcement_backend")   # the Caps API has no allow-policy swap
     for dotted, value in changes.items():
         config.set_path(merged, dotted, value)
-    caps_governance.sync_policy(ctx, merged["governance"]["antigravity"], merged["workspace"]["timezone"], keys)
+    if caps_governance.SERVICE_KEYS & set(keys) and not caps_governance.block_services(merged["governance"]["antigravity"]):
+        raise ApiError("bad_request", "Select at least one service for the caps.")
+    return merged["governance"]["antigravity"], merged["workspace"]["timezone"], keys
 
 
 def settings_reset(ctx):

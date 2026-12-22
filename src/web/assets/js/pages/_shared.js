@@ -11,8 +11,12 @@ import {
   card, kpi, kpiSkeleton, warningsNotice, errorState, skeleton, openDrawer, openModal, avatar, badge, statusBadge, dataTable,
   confirmDialog, toast, button, setBusy, codeBlock, kv, emptyState, banner, stat, tagMatrix, tagLegend, segmented, selectInput, dropdownSelect, dateRangeControl, chip, progress, requireAdmin,
 } from '../core/components.js';
-import { errorText, serverText } from '../core/messages.js';
+import { errorText, serverText, writeErrorToast } from '../core/messages.js';
 import { lineChart, barChart, donutChart, fromTimeline, colorAt, TONES, chartEmpty } from '../core/charts.js';
+import {
+  ON_LIMIT_LABELS, blockAccount, editAccountCap, editPersonCapModal, identityBadges, isAccountEmail, postAction,
+  postConfirmed, protectedReason, serviceNames, unblockAccount, unmeteredNote,
+} from './_accounts.js';
 
 export function rangeText(range = null) {
   const r = range && range.start && range.end ? range : store.range;
@@ -965,6 +969,7 @@ function userDetailView(drawer, onChanged, retry, periodCtrl) {
       mount(hosts.notice, warningsNotice(warnings));
       mount(headBadges,
         surfaceChips(d.user && d.user.surfaces),
+        identityBadges({ email: d.user && d.user.email, principalType: d.iam && d.iam.serviceAccount ? 'service_account' : null, ...(d.iam || {}) }),
         d.iam ? iamBadge(d.iam, { surfaceContext: 'users' }) : null,
         policySourceBadges(d.groupsInfo || d.iam, { compact: true }));
       mount(hosts.stats, detailStats(d, pending));
@@ -986,7 +991,7 @@ function userDetailView(drawer, onChanged, retry, periodCtrl) {
             d.iam ? iamCard(drawer, d, onChanged) : null,
             userGroupsCard(d),
             userProjectsCard(d),
-            d.iam ? workspaceAccessCard(drawer, d, onChanged) : null,
+            d.iam && !d.iam.serviceAccount ? workspaceAccessCard(drawer, d, onChanged) : null,
           ].filter(Boolean);
           mount(hosts.access, accessCards.length ? accessCards : null);
         }
@@ -1061,6 +1066,12 @@ function detailStats(d, pending) {
     }
   }
   const show = (loading, text) => (loading ? h('span', { class: ['skeleton', 'skeleton-line', 'stat-skeleton'] }) : text);
+  if (isAccountEmail(d.user && d.user.email)) {   // prompts, agents and licenses belong to people
+    return h('div', { class: 'stat-row' },
+      stat(t('Estimated cost'), show(pending.core, isNum(total) ? _formatModelMoney(total, ccy) : DASH), costSub),
+      stat(t('Gemini Platform calls'), show(pending.core, fmt.int(m.agentPlatformCalls))),
+      stat(t('Antigravity tokens'), show(pending.core, fmt.compact(m.antigravityTokens)), pending.core ? null : t('{n} requests', { n: fmt.int(m.antigravityRequests) })));
+  }
   return h('div', { class: 'stat-row' },
     stat(t('Estimated cost'), show(pending.core, isNum(total) ? _formatModelMoney(total, ccy) : DASH), costSub),
     stat(t('Antigravity tokens'), show(pending.core, fmt.compact(m.antigravityTokens)), pending.core ? null : t('{n} requests', { n: fmt.int(m.antigravityRequests) })),
@@ -1441,7 +1452,8 @@ export async function removeExceptionRule({ email, rule, user, period }) {
   const ok = await confirmDialog({ title: plan.title, message: plan.message, confirmLabel: plan.confirmLabel, tone: plan.tone });
   if (!ok) return false;
   try {
-    const res = await api.post('/api/v1/governance/antigravity/exceptions/delete', { email });
+    const res = await postConfirmed('/api/v1/governance/antigravity/exceptions/delete', { email });
+    if (!res) return false;
     const ch = res.data && res.data.change;
     const run = res.data && res.data.run;
     let text = plan.after;
@@ -1460,7 +1472,7 @@ export async function removeExceptionRule({ email, rule, user, period }) {
     });
     return true;
   } catch (err) {
-    toast({ title: t('Action refused'), text: errorText(err), tone: 'danger', timeout: 9000 });
+    toast(writeErrorToast(err, t('Action refused')));
     return false;
   }
 }
@@ -1529,18 +1541,64 @@ function workspaceAccessCard(drawer, d, onChanged) {
   });
 }
 
+/** The IAM card of a service account: its cap and the Caps block. No license and no dashboard sign-in. */
+function accountActions(drawer, d, onChanged) {
+  const iam = d.iam;
+  const row = { email: d.user.email, ...iam };
+  const projects = [...new Set([...(iam.assignedProjects || []), ...((d.projectsBreakdown && d.projectsBreakdown.projects) || []).map((p) => p.project)])].filter(Boolean);
+  const done = () => { drawer.close(); if (onChanged) onChanged(); };
+  const can = iam.actions || {};
+  return [
+    can.setCap ? button({ label: iam.exception && iam.exception.type === 'limit' ? t('Edit cap') : t('Set a cap'), icon: 'gauge', size: 'sm', variant: 'primary', onClick: () => editAccountCap(row, { currency: iam.currency || 'USD', projects, onSaved: done }) }) : null,
+    can.allow ? button({ label: t('Restore now'), icon: 'unlock', size: 'sm', onClick: () => userAction(drawer, d, 'allow', onChanged) }) : null,
+    can.unblockServices ? button({ label: t('Unblock'), icon: 'unlock', size: 'sm', onClick: () => unblockAccount(row, { onDone: done }) }) : null,
+    can.blockServices ? button({ label: t('Block'), icon: 'lock', size: 'sm', variant: 'danger', onClick: () => blockAccount(row, { projects, onDone: done }) }) : null,
+  ].filter(Boolean);
+}
+
+/** Why a service account cannot be managed here, or how its cap works. */
+function accountNote(iam) {
+  if (iam.protected) return banner({ tone: 'info', iconName: 'lock', title: t('Protected service account'), text: `${protectedReason(iam.protectedReason)} ${t('It cannot be capped or blocked. Its usage is still counted and shown.')}` });
+  if (iam.confirmationPending) {
+    const held = iam.heldProjects || [];
+    return banner({
+      tone: 'warning', title: t('This older rule blocks nothing more than it does now'),
+      text: `${held.length ? `${t('It still blocks in: {list}.', { list: held.join(', ') })} ` : ''}${t('To choose what it does from now on, set the cap again and save it.')}`,
+    });
+  }
+  if (iam.note) return banner({ tone: 'info', title: t('Service account (read-only)'), text: serverText(iam.note) });
+  return h('p', { class: 'cell-sub' }, t('Calls that carry a user label in the request header count toward that person, not toward this account.'));
+}
+
 function iamCard(drawer, d, onChanged) {
   const iam = d.iam;
-  const actions = [];
-  if (iam.actions) {
-    if (iam.actions.allow) actions.push(button({ label: iam.state === 'CAPPED_BY_TOOL' ? t('Restore now') : t('Allow Antigravity'), icon: 'unlock', size: 'sm', onClick: () => userAction(drawer, d, 'allow', onChanged) }));
-    if (iam.actions.disallow) actions.push(button({ label: t('Disallow Antigravity'), icon: 'lock', size: 'sm', variant: 'danger', onClick: () => userAction(drawer, d, 'disallow', onChanged) }));
+  const services = Array.isArray(iam.services) && iam.services.length ? iam.services : ['antigravity'];
+  const wide = iam.serviceAccount || services.length > 1 || services[0] !== 'antigravity';
+  const rule = iam.exception;
+  const projList = Array.isArray(iam.projects) && iam.projects.length
+    ? iam.projects.map((p) => (typeof p === 'string' ? p : p && p.project)).filter(Boolean)
+    : (Array.isArray(iam.assignedProjects) ? iam.assignedProjects : []);
+  const actions = iam.serviceAccount ? accountActions(drawer, d, onChanged) : [];
+  if (iam.actions && !iam.serviceAccount) {
+    if (iam.actions.setCap) {
+      actions.push(button({
+        label: rule && rule.type === 'limit' ? t('Edit cap') : t('Set a cap'),
+        icon: 'gauge',
+        size: 'sm',
+        variant: 'primary',
+        onClick: () => editPersonCapModal(
+          { email: d.user.email, ...iam },
+          { currency: iam.currency || 'USD', projects: projList, metered: iam.meteredServices || services, onSaved: () => { drawer.close(); if (onChanged) onChanged(); } },
+        ),
+      }));
+    }
+    if (iam.actions.allow) actions.push(button({ label: iam.state === 'CAPPED_BY_TOOL' ? t('Restore now') : (wide ? t('Allow access') : t('Allow Antigravity')), icon: 'unlock', size: 'sm', onClick: () => userAction(drawer, d, 'allow', onChanged) }));
+    if (iam.actions.disallow) actions.push(button({ label: wide ? t('Block access') : t('Disallow Antigravity'), icon: 'lock', size: 'sm', variant: 'danger', onClick: () => userAction(drawer, d, 'disallow', onChanged) }));
   }
   const remediation = iam.reason && REMEDIATION[iam.reason] ? t(REMEDIATION[iam.reason]) : (iam.remediation ? serverText(iam.remediation) : null);
   const ccy = iam.currency || 'USD';
   const reasons = (iam.overCapReasons || []).map((r) => t(CAP_REASON_LABELS[r] || r)).join(', ');
   const period = capPeriodText(iam.capPeriod);
-  const rule = iam.exception;
   const groupsList = Array.isArray(iam.groups) ? iam.groups : [];
   const ruleCell = rule ? h('div', { class: 'status-cell-row' },
     ruleTag(rule, {
@@ -1559,9 +1617,6 @@ function iamCard(drawer, d, onChanged) {
   const scopeLabel = iam.capScope === 'per_project'
     ? t('Per project separately')
     : t('Total across all managed projects');
-  const projList = Array.isArray(iam.projects) && iam.projects.length
-    ? iam.projects.map((p) => (typeof p === 'string' ? p : p && p.project)).filter(Boolean)
-    : (Array.isArray(iam.assignedProjects) ? iam.assignedProjects : []);
   const groupChips = groupsList.length ? h('div', { class: 'chips' }, groupsList.map((g) => {
     const label = typeof g === 'string'
       ? g
@@ -1574,15 +1629,27 @@ function iamCard(drawer, d, onChanged) {
       badge(ruleSourceLabel(iam.ruleSource, groupsList), iam.ruleSource === 'user' ? 'accent' : (String(iam.ruleSource).startsWith('group:') ? 'info' : 'neutral'), { size: 'sm' }),
       policySourceBadges(d.groupsInfo || iam, { compact: true }))
     : policySourceBadges(d.groupsInfo || iam, { showDefault: true });
+  const onLimit = iam.onLimit || (rule && rule.onLimit) || null;
+  const caps = iam.caps || {};
+  const fineCaps = rule && rule.type === 'limit' ? ruleAmounts(rule, ccy) : null;
+  const meteredRow = !iam.protected
+    ? ((rule && rule.meteredServices) || (iam.serviceAccount && iam.meteredServices) || null)
+    : null;
   return card({
-    title: t('Antigravity access (IAM)'),
-    subtitle: t('Stops or restores Antigravity coding IDE permissions (businessaicode.*) while keeping Gemini Enterprise web chat enabled.'),
+    title: iam.serviceAccount ? t('Cap and access') : (wide ? t('AI service access ({services})', { services: serviceNames(services) }) : t('Antigravity access (IAM)')),
+    subtitle: iam.serviceAccount ? t('A cap on this account alerts unless you choose Block. Blocking denies AI services only; the account keeps every other permission.')
+      : (wide ? t('Stops or restores the services of the cap policy. Services that are not listed stay available.') : t('Stops or restores Antigravity coding IDE permissions (businessaicode.*) while keeping Gemini Enterprise web chat enabled.')),
     actions: actions.length ? h('div', { class: 'row' }, actions) : null,
     body: h('div', { class: 'stack' },
       qb && qb.hasSplit ? quotaMiniBar(qb, ccy, { kpi: true }) : null,
       kv([
         [t('State'), iamBadge(iam)],
         iam.reason ? [t('Reason'), reasonLabel(iam.reason)] : null,
+        onLimit && !iam.protected ? [t('When the cap is reached'), t(ON_LIMIT_LABELS[onLimit] || onLimit)] : null,
+        meteredRow ? [t('Services that count toward the cap'), serviceNames(meteredRow)] : null,
+        iam.serviceAccount && !iam.protected && isNum(caps.costCap) && caps.costCap > 0 ? [t('Cost cap'), fmt.currency(caps.costCap, ccy)] : null,
+        fineCaps ? [t('Caps in detail'), fineCaps] : null,
+        (iam.unappliedServices || []).length ? [t('Not denied yet'), t('{services}: denied from the next enforcement run', { services: serviceNames(iam.unappliedServices) })] : null,
         appliedRuleNode ? [t('Applied rule'), appliedRuleNode] : null,
         groupChips ? [t('Groups'), groupChips] : null,
         ruleCell ? [t('Exception rule'), ruleCell] : null,
@@ -1615,8 +1682,23 @@ function iamCard(drawer, d, onChanged) {
         iam.restoreAt ? [t('Access returns'), `${fmt.dateTimeDay(iam.restoreAt)} (${fmt.relative(iam.restoreAt)})`] : null,
       ]),
       remediation ? banner({ tone: 'info', title: t('Manual action required'), text: remediation }) : null,
-      iam.serviceAccount && iam.note ? banner({ tone: 'info', title: t('Service account (read-only)'), text: serverText(iam.note) }) : null),
+      unmeteredNote(iam),
+      !iam.serviceAccount && (iam.state === 'CAPPED_BY_TOOL' || iam.state === 'BLOCKED_BY_ADMIN') ? h('p', { class: 'cell-sub', 'data-testid': 'own-calls-only' }, t('This covers the person\'s own calls. A person who may act as a service account can still call AI services through it, and that usage is logged under the service account.')) : null,
+      iam.serviceAccount ? accountNote(iam) : null),
   });
+}
+
+/** Amounts per service and per project of a rule, each with its own action when it has one. */
+function ruleAmounts(rule, ccy) {
+  const line = (name, c) => {
+    const amount = formatProjectCapLimit(c, ccy);
+    return h('div', null, `${name}: ${amount}${c.onLimit ? ` (${t(ON_LIMIT_LABELS[c.onLimit] || c.onLimit)})` : ''}`);
+  };
+  const rows = Object.entries(rule.serviceCaps || {}).map(([s, c]) => line(serviceNames([s]), c));
+  Object.entries(rule.projectCaps || {}).forEach(([pid, c]) => {
+    rows.push(line(pid, c), ...Object.entries(c.serviceCaps || {}).map(([s, x]) => line(`${pid} \u00b7 ${serviceNames([s])}`, x)));
+  });
+  return rows.length ? h('div', { class: 'cell-stack' }, rows) : null;
 }
 
 function formatProjectCapLimit(limit, ccy) {
@@ -1827,7 +1909,8 @@ async function allAiAccessAction(drawer, d, action, onChanged) {
   });
   if (!ok) return;
   try {
-    const res = await api.post('/api/v1/users/access-action', { uid: d.user.uid, action });
+    const res = await (blocking ? postConfirmed : postAction)('/api/v1/users/access-action', { uid: d.user.uid, action });
+    if (!res) return;
     const r = res.data || {};
     const warn = (r.warnings || []).map((w) => serverText(w)).join(' ');
     if (blocking) {
@@ -1850,7 +1933,7 @@ async function allAiAccessAction(drawer, d, action, onChanged) {
     drawer.close();
     if (onChanged) onChanged();
   } catch (err) {
-    toast({ title: t('Action refused'), text: errorText(err), tone: 'danger', timeout: 9000 });
+    toast(writeErrorToast(err, t('Action refused')));
   }
 }
 
@@ -1874,13 +1957,14 @@ async function userAction(drawer, d, action, onChanged) {
   if (!ok) return;
   try {
     // The email lets the BFF read just this person's state instead of the whole status (it is checked against uid).
-    const res = await api.post('/api/v1/governance/antigravity/user-action', { uid: d.user.uid, action, email: email || undefined });
+    const res = await (action === 'allow' ? postAction : postConfirmed)('/api/v1/governance/antigravity/user-action', { uid: d.user.uid, action, email: email || undefined });
+    if (!res) return;
     const r = res.data;
     toast({ title: t('IAM policy updated'), text: `${r.email}: ${t(IAM_STATE_LABELS[r.previousState] || r.previousState)} \u2192 ${t(IAM_STATE_LABELS[r.newState] || r.newState)}`, tone: 'success' });
     drawer.close();
     if (onChanged) onChanged();
   } catch (err) {
-    toast({ title: t('Action refused'), text: errorText(err), tone: 'danger', timeout: 9000 });
+    toast(writeErrorToast(err, t('Action refused')));
   }
 }
 

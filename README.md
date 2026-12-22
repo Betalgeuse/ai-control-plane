@@ -9,7 +9,7 @@ Google Cloud의 생성형 AI 사용 현황, 비용, 보안, 접근 통제를 하
 Gemini Enterprise · Gemini Platform · Gemini Notebook · Antigravity · Model Armor · FinOps
 
 [![CI Tests](https://github.com/ldu1225/ai-control-plane/actions/workflows/tests.yml/badge.svg)](https://github.com/ldu1225/ai-control-plane/actions/workflows/tests.yml)
-[![Release](https://img.shields.io/badge/release-v2.9.2-18181B?style=flat-square)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v2.10.0-18181B?style=flat-square)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-Apache%202.0-18181B?style=flat-square)](LICENSE)
 [![Cloud Run](https://img.shields.io/badge/Google%20Cloud-Cloud%20Run-18181B?style=flat-square&logo=googlecloud&logoColor=white)](#3-빠른-시작-명령-한-번으로-배포)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-18181B?style=flat-square&logo=python&logoColor=white)](#2-아키텍처)
@@ -1028,7 +1028,7 @@ Antigravity 사용자별 사용량, 한도, 차단, 예외·검토 규칙, 집�
 | 비용 정산(진행 중인 달) | Caps API `GET /v1/billing/users`에 조직 단위, 좌석 비용, 월 마감을 더함. 마감한 달은 저장된 스냅샷 |
 | 사용자 및 액세스: 전체 AI 접근 차단, 복원 | 차단: 모든 AI 서비스에 Caps API 차단과 대시보드 로그인 차단. 복원: 차단 해제와 로그인 허용(이전 릴리스가 뺀 역할도 돌려줌) |
 
-Caps API 프로젝트 하드 캡은 그 프로젝트의 모든 주체(서비스 계정 포함)를 막으므로, 예산 저장은 관리자가 하드 캡 관리를 켜지 않는 한 하드 캡을 만들지 않습니다.
+Caps API 프로젝트 하드 캡은 그 프로젝트의 모든 주체를 막습니다(서비스 계정은 제외할 수 있음, [8.8](#88-서비스-계정-차단할-서비스-저장-전-미리-보기-v2100-caps-api-190-이상)). 그래서 예산 저장은 관리자가 하드 캡 관리를 켜지 않는 한 하드 캡을 만들지 않습니다.
 
 ### 8.4 AI Control Plane에 남는 로직 (D1, D3, D4)
 
@@ -1057,6 +1057,49 @@ Caps API 프로젝트 하드 캡은 그 프로젝트의 모든 주체(서비스 
 
 - AI Control Plane 자체 집행 엔진: 허용 정책 마커 교체(`iam_allow_swap`), IAM 거부 정책 작성기, 집행 Cloud Run 작업, 집행용 Cloud Scheduler, 실시간 Pub/Sub 사용 이벤트, Cloud Billing 지출 상한 엔진, 한도 드릴(`scripts/caps_drill.py`).
 - 예전 진입점(스케줄러 OIDC 토큰으로 부르는 `POST /api/v1/governance/antigravity/enforce`, `POST /api/v1/governance/antigravity/usage-event`, 일괄 정지 `/cap`, 마커 역할 생성 `/setup`)은 `410 Gone`으로 답합니다. 이전 배포가 남긴 스케줄러와 구독은 [14.3](#143-업그레이드)의 `scripts/acp_freeze_enforcement.sh --delete`로 지웁니다.
+
+### 8.8 서비스 계정, 차단할 서비스, 저장 전 미리 보기 (v2.10.0, Caps API 1.9.0 이상)
+
+**차단할 서비스**: 한도에 포함하고 차단할 서비스를 Antigravity, Gemini Platform, Gemini Enterprise 중에서 고릅니다(정책 편집 또는 **설정 > 거버넌스 > 집행**). 하나 이상은 켜져 있어야 합니다.
+
+**저장 전 미리 보기**: 누군가를 정지시킬 수 있는 변경은 영향을 확인해야 저장됩니다. 서버가 저장할 때 Caps API에 다시 물어 확인하므로 화면을 거치지 않은 요청도 똑같이 거부됩니다.
+
+| 상황 | 동작 |
+|---|---|
+| 한도를 올리거나 서비스를 끄는 등 완화하는 변경 | 바로 저장 |
+| 새로 정지되는 대상이 있음 | 사람과 서비스 계정 목록을 보여 주고 확인 후 저장. 확인한 뒤 대상이 늘면 다시 확인 |
+| 영향을 판단할 수 없음(로그를 읽지 못함 등) | 정책, 그룹 한도, 프로젝트 한도는 저장하지 않음. 한 사람이나 한 서비스 계정의 한도는 "영향을 알 수 없음"을 확인하면 저장. 이번 기간 사용 기록이 전혀 없는 경우만은 수동 모드의 정책과 서비스 계정을 막지 않는 규칙에 한해 확인 후 저장 |
+| 새 그룹에 한도를 함께 지정 | 그룹을 먼저 저장하고, 한도는 영향을 확인한 뒤 저장 |
+| 여러 사람에게 한꺼번에 한도 지정 | 이미 그 한도를 넘은 사람은 건너뜀 |
+
+**서비스 계정**: 사용자 목록에 별도 필터와 배지로 나타나며 사람 수, 라이선스, 정산 인원에는 들어가지 않습니다.
+
+- 기본 동작은 **알림만**입니다. 기본 한도와 그룹 한도는 서비스 계정을 막지 않습니다.
+- 상세 화면에서 계정별로 도달 시 동작(알림만, 검토 요청, 차단), 포함할 서비스, 서비스별 금액, 프로젝트별 금액, 종료일을 정합니다. 차단을 고르면 이 계정을 쓰는 프로젝트, 최근 24시간 요청 수, 마지막 사용 시각을 보여 주고 `BLOCK`을 입력해야 저장됩니다.
+- **차단은 AI 서비스에만 적용됩니다.** 대시보드 로그인 차단이나 라이선스 작업은 서비스 계정에 없습니다.
+- 프로젝트 하드 캡은 서비스 계정을 함께 막을지(차단, 제외) 저장할 때 고릅니다. 제외하면 같은 조직의 서비스 계정과 그 프로젝트의 에이전트가 계속 작동합니다. 조직 외부의 서비스 계정과 다른 프로젝트의 에이전트는 측정하지 않았으며 중단될 수 있습니다.
+
+**보호된 계정**: 잠금 배지와 이유가 보이고 한도·차단 버튼이 없으며 서버도 거부합니다. Caps API의 실행 계정, Google 관리형 서비스 에이전트, Caps API에 등록한 계정, 그리고 이 대시보드의 실행 계정이 해당합니다. 대시보드는 배포할 때와 시작할 때 자기 실행 계정을 Caps API에 등록합니다. 등록이 확인되기 전에는 Gemini Platform 차단을 켤 수 없습니다. 이름이 같아도 다른 프로젝트의 계정은 보호하지 않습니다.
+
+**무엇을 세고 무엇을 막는가**: 아래는 실제 Google Cloud 프로젝트에서 측정한 결과입니다. "미확인"은 측정하지 않았다는 뜻입니다.
+
+| 호출 | 금액 집계 | 차단 |
+|---|---|---|
+| Gemini `generateContent`, 스트리밍 | 됨 | 됨(적용까지 약 2분) |
+| OpenAI 호환 채팅, `predict` 임베딩 | 안 됨. 토큰 로그가 없어 "토큰 수가 없는 호출"로 건수만 표시 | 됨 |
+| 이미지·동영상(Imagen, Veo, Gemini 이미지), 파트너 모델(Claude), Live API | 미확인 | 됨 |
+| 배치 예측 | 안 됨. 토큰 로그를 찾지 못함 | **배치 예측 작업도 차단**을 켰을 때만 |
+| 캐시 콘텐츠 생성(`cachedContents.create`) | 미확인 | 안 됨 |
+| 튜닝 | 미확인 | 작업 생성이 막히지 않음(비용은 측정하지 않음) |
+| 평가(`evaluateInstances`) | 미확인 | 안 됨(비용은 측정하지 않음) |
+| 기본 설정의 Agent Engine이 하는 모델 호출 | 호출한 계정이 아니라 Google 서비스 에이전트로 기록 | 서비스 에이전트는 보호 대상이라 개별 한도 없음. 엔진에 전용 서비스 계정을 지정하면 그 계정에 한도를 걸 수 있음. 프로젝트 하드 캡에 도달해도 계속 작동함 |
+| 에이전트 ID로 실행되는 엔진 | "에이전트 ID"로 표시 | 개별 한도 없음. 프로젝트 하드 캡에 도달하면 중단됨(서비스 계정을 제외한 하드 캡이면 계속 작동) |
+| 호출자가 기록되지 않는 호출(API 키 등) | "ID 없음"으로 표시 | 개별 한도로 막을 수 없음. 프로젝트 한도 사용 |
+| 차단된 사람이 서비스 계정으로 대신 호출(Token Creator 권한) | 그 서비스 계정으로 기록 | 안 됨. 서비스 계정을 막거나 권한을 회수해야 함 |
+
+따라서 비용 한도는 AI 지출 전체의 상한이 아닙니다. 토큰 수가 없는 호출이 있으면 금액 옆에 **금액 일부 누락**이 표시됩니다.
+
+**Caps API 1.8.x와 함께 쓸 때**: 기존 기능은 그대로입니다. 위의 새 항목은 숨기고 업그레이드 안내를 보여 줍니다. Gemini Platform 차단은 새로 켤 수 없고, 이미 켜져 있으면 유지됩니다. Caps API를 1.9.0 미만으로 되돌리기 전에는 **배치 예측 작업도 차단**을 끄고 집행이 한 번 끝날 때까지 기다리세요. 이전 버전은 그 권한이 든 거부 정책을 읽지 못합니다. 되돌려도 안전한지는 Caps API의 `GET /v1/caps/rollback-check`가 알려 줍니다.
 
 ---
 
@@ -1094,10 +1137,10 @@ Caps API 프로젝트 하드 캡은 그 프로젝트의 모든 주체(서비스 
 | `agent_lifecycle` | `idle_days`, `deprecation_days` | 휴면과 폐기 권고 기준 |
 | `finops` | `spike_threshold_pct`, `spike_min_delta` | 비용 급증 기준 |
 | `pricing` | `currency`, `sync_time`(기본 `00:00`), `sync_timezone`, `model_aliases`, `model_overrides`, `alert_price_change_pct`, `alert_fx_change_pct`, `public_sources`, `fx_sources` | 공식 단가·환율 동기화와 토큰 기반 추정 비용 |
-| `governance.antigravity` | `cap_model`(`period` 기본 / `credit_budget`). 기간 방식: `period`(`daily` / `weekly` / `monthly` 기본 / `custom` / `all`=최근 90일), `window`(`calendar` 기본 / `rolling`), `reset_day`(기본 `1`), `reset_weekday`(기본 `0`=월요일), `reset_time`(기본 `00:00`), `reset_timezone`(비우면 작업 공간 시간대), `cycle_days`, `cycle_start`, `cost_cap`·`token_cap`·`request_cap`(`0`=끔), `currency`. 크레딧 방식: `credit_per_user_month`, `credit_source`(`license` 기본)·`credit_by_tier`, `paid_budget_month`(-1 제한 없음, 0 크레딧만), `org_paid_budget_month`, `credit_model_prefixes`. 공통: `enforcement_mode`(`manual` 기본 / `auto`), `webhook_url`, 집행 방식 `enforcement_backend`(`iam_deny` 기본 / `notify_only`)·`deny_ge_app`·`deny_agent_platform`·`surge_guard_min`·`surge_guard_ratio`, `spend_caps`(프로젝트 하드 캡 허용, [8.3](#83-화면별-동작)), 배포 설정 `scheduler_invokers`. 한도와 정산 기간 값은 저장할 때 Caps API 정책과 동기화되고, 화면은 Caps API 정책을 보여 줍니다([8.2](#82-시작하기)) | Antigravity 한도 정책 |
+| `governance.antigravity` | `cap_model`(`period` 기본 / `credit_budget`). 기간 방식: `period`(`daily` / `weekly` / `monthly` 기본 / `custom` / `all`=최근 90일), `window`(`calendar` 기본 / `rolling`), `reset_day`(기본 `1`), `reset_weekday`(기본 `0`=월요일), `reset_time`(기본 `00:00`), `reset_timezone`(비우면 작업 공간 시간대), `cycle_days`, `cycle_start`, `cost_cap`·`token_cap`·`request_cap`(`0`=끔), `currency`. 크레딧 방식: `credit_per_user_month`, `credit_source`(`license` 기본)·`credit_by_tier`, `paid_budget_month`(-1 제한 없음, 0 크레딧만), `org_paid_budget_month`, `credit_model_prefixes`. 공통: `enforcement_mode`(`manual` 기본 / `auto`), `webhook_url`, 집행 방식 `enforcement_backend`(`iam_deny` 기본 / `notify_only`)·차단할 서비스 `deny_antigravity`(기본 켜짐)·`deny_ge_app`·`deny_agent_platform`·`block_batch_prediction`(`on` / `off`, 비우면 Caps API 값)·`service_account_caps`(`explicit_only` 알림만 / `inherit` 사람과 같이 차단, 비우면 Caps API 값, [8.8](#88-서비스-계정-차단할-서비스-저장-전-미리-보기-v2100-caps-api-190-이상))·`surge_guard_min`·`surge_guard_ratio`, `spend_caps`(프로젝트 하드 캡 허용, [8.3](#83-화면별-동작)), 배포 설정 `scheduler_invokers`. 한도와 정산 기간 값은 저장할 때 Caps API 정책과 동기화되고, 화면은 Caps API 정책을 보여 줍니다([8.2](#82-시작하기)) | Antigravity 한도 정책 |
 | `chargeback` | `allocation_mode`(`credit_share` 기본 / `list`), `project_unit_label`, `seat_prices`, `close_dataset` | 비용 정산([7.12](#712-비용-정산-사람프로젝트조직)) |
 | `telemetry` | `discovery.*`, `ai.*`(`model` 기본 `gemini-4-argon`), `inference.*`, `routing.*`(데이터셋 `telemetry_routed`, 샘플링, 최소 심각도, 보존 기간, 일일 GiB 한도) | 텔레메트리 확장 |
-| `caps_api` | `base_url`(`CAPS_API_BASE_URL`), `read_timeout_seconds`(15), `write_timeout_seconds`(60), `max_retries`(2, 멱등 GET만·타임아웃은 재시도 안 함), `cache_ttl_seconds`(60), `stale_ttl_seconds`(3600), `swr_ttl_seconds`(600) | Caps API 연결. 키는 설정에 두지 않고 환경 변수 `CAPS_API_KEY`(Secret Manager 마운트)로만 읽습니다. 화면에서 바꿀 수 없습니다. |
+| `caps_api` | `base_url`(`CAPS_API_BASE_URL`), `read_timeout_seconds`(15), `write_timeout_seconds`(180), `max_retries`(2, 멱등 GET만·타임아웃은 재시도 안 함), `cache_ttl_seconds`(60), `stale_ttl_seconds`(3600), `swr_ttl_seconds`(600) | Caps API 연결. 키는 설정에 두지 않고 환경 변수 `CAPS_API_KEY`(Secret Manager 마운트)로만 읽습니다. 화면에서 바꿀 수 없습니다. |
 | `analyst` | `max_bytes_billed`, `max_rows`, `allow_viewers` | AI 애널리스트 쿼리 상한(기본 10 GB, 500행), 뷰어 사용 허용 여부(기본 `false`) |
 
 ### 9.3 환경 변수
@@ -1165,7 +1208,7 @@ Caps API 프로젝트 하드 캡은 그 프로젝트의 모든 주체(서비스 
 # 1. 이미지 빌드
 gcloud artifacts repositories create ai-control-plane --repository-format=docker --location=REGION --project=PROJECT_ID
 gcloud builds submit --project=PROJECT_ID --region=REGION \
-  --tag REGION-docker.pkg.dev/PROJECT_ID/ai-control-plane/ai-control-plane:2.9.2 .
+  --tag REGION-docker.pkg.dev/PROJECT_ID/ai-control-plane/ai-control-plane:2.10.0 .
 
 # 2. 변수 파일 작성 후 적용 (terraform.tfvars는 Git 제외)
 cd terraform
@@ -1299,6 +1342,8 @@ bq update --time_partitioning_expiration 10368000 PROJECT_ID:ge_analytics.modela
 | `discoveryengine.*`(licenseConfigs, userLicenses, engines) 또는 `user_activity` 테이블 접근 거부 | 런타임 서비스 계정에 Gemini Enterprise가 있는 프로젝트의 권한이 없습니다. 대개 대시보드를 다른 프로젝트에 설치한 경우입니다. Gemini Enterprise 프로젝트에 설치하거나 `--link-projects`로 연동하고, 이미 설치했다면 [14.5](#145-gemini-enterprise가-다른-프로젝트에-있을-때)의 권한 부여 명령을 실행합니다. |
 | Antigravity 사용자가 0명 | `inference_response` 로그가 프로젝트에 있는지(Antigravity for organizations), Caps API가 그 프로젝트의 사용량을 수집하는지(Caps API 문서). 개인 환경의 에이전트는 이 로그를 남기지 않습니다. |
 | 한도 화면이 `503 caps_api_not_configured` | `CAPS_API_BASE_URL`과 키 시크릿(`CAPS_API_KEY`)이 없습니다. Caps API를 설치하고 `--caps-api-url`(필요하면 `--caps-api-project`)로 다시 배포합니다([8.6](#86-caps-api를-설정하지-않았거나-연결할-수-없을-때)). |
+| Gemini Platform 차단을 켤 수 없음("보호되지 않았습니다") | 대시보드 실행 계정이 Caps API에 보호 계정으로 등록되지 않은 상태입니다. 키에 `caps:write`와 `users:write`가 있는지 확인하고, 없으면 `ROTATE_CAPS_API_KEY=1`로 다시 배포합니다. Cloud Run 밖에서 실행하면 `RUNTIME_SERVICE_ACCOUNT`를 지정합니다. |
+| 저장할 때 "1.9.0으로 업그레이드한 뒤 집행 작업이 아직 실행되지 않았습니다" | Caps API 집행 작업을 한 번 실행한 뒤 다시 저장합니다. |
 | Antigravity 상태가 모두 `UNKNOWN`(`CAPS_API_UNAVAILABLE`) | 상태 페이지의 Caps API 항목(연결, 버전)을 확인합니다. 키가 폐기되었거나 범위가 부족하면 401·403이 납니다. `ROTATE_CAPS_API_KEY=1`로 다시 배포하면 새 키를 발급합니다. |
 | 새 달(정산 기간) 첫날 Antigravity 화면이 비어 있음 | 정상입니다. 이번 정산 기간 사용량만 0이고, 로그 수집은 최근 30일 기준으로 판단합니다. 기간 선택에서 **최근 30일** 또는 지난달을 고르거나, 빈 화면의 **최근 30일 보기**·**`YYYY-MM` 보기**(지난달) 버튼을 누릅니다. 월간 리포트도 **`YYYY-MM` 리포트 보기**로 바로 이동합니다([8.3](#83-화면별-동작)). |
 | 상태 페이지에 Caps API 시간대 불일치 | Caps API는 자체 워크스페이스 시간대로 날짜를 셉니다. 두 시간대를 맞추거나, 날짜 경계가 다를 수 있음을 감안합니다. |

@@ -32,7 +32,7 @@ from .services import (agents, analyst, finops, gateway, gemini_enterprise, gove
                        model_armor, models, notebooklm, overview, pricing_sync, system, telemetry, telemetry_routing,
                        users)
 from .services import chargeback, org_model, scope
-from .services import caps_budgets, caps_chargeback, caps_control, caps_governance, caps_groups, caps_wtu
+from .services import caps_budgets, caps_chargeback, caps_control, caps_governance, caps_groups, caps_identity, caps_wtu
 from .services import ge_features
 
 LOG = logging.getLogger("controlplane.app")
@@ -242,6 +242,10 @@ _route("POST", "/api/v1/governance/antigravity/model-rules/default",
        caps_governance.gone(caps_governance.GONE_MODEL_CONTROL), module="antigravity", admin=True, rate="governance")
 _route("POST", "/api/v1/governance/antigravity/model-rules/evaluate",
        caps_governance.gone(caps_governance.GONE_MODEL_CONTROL), module="antigravity", admin=True, rate="governance")
+# Who a cap policy change would suspend (saves nothing). The save is refused without the token of this answer, so it is
+# available from the settings page as well when the Antigravity module is off.
+_route("POST", "/api/v1/governance/antigravity/policy-preview", _CAPS(system.policy_preview), admin=True,
+       rate="governance", mask=False)
 # Current and next cap periods for period settings being edited (computation only, no data).
 _route("GET", "/api/v1/governance/antigravity/period-preview", caps_governance.period_preview, module="antigravity",
        mask=False)
@@ -695,6 +699,8 @@ def main():
         LOG.warning("web frontend not found at src/web/index.html")
     monitor = maintenance.MaintenanceMonitor(app)
     monitor.start()
+    if app.caps_client.configured:
+        caps_identity.start_self_protection(app)
     server = make_server(app, host, port)
 
     def _stop(*_args):

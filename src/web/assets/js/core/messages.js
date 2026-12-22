@@ -11,6 +11,10 @@ import { t, getLocale, hasTranslation } from './i18n.js';
 
 /* [pattern over the English server text, dictionary key]. Capture groups fill {a}, {b}, ... */
 const TEMPLATES = [
+  [/^(\S+) is a protected service account, so it cannot be capped or blocked\.$/, '{a} is a protected service account, so it cannot be capped or blocked.'],
+  [/^The Caps API received too many requests, so nothing was saved\. Try again in (\d+) seconds\.$/, 'The Caps API received too many requests, so nothing was saved. Try again in {a} seconds.'],
+  [/^Set the hard cap of (\S+) under Antigravity Controls > Project caps first\. That page asks whether the cap also stops service accounts\.$/, 'Set the hard cap of {a} under Antigravity Controls > Project caps first. That page asks whether the cap also stops service accounts.'],
+  [/^The hard cap of (\S+) would stop the project now, or its impact cannot be determined\. Change it under Antigravity Controls > Project caps, where the impact is shown first\.$/, 'The hard cap of {a} would stop the project now, or its impact cannot be determined. Change it under Antigravity Controls > Project caps, where the impact is shown first.'],
   // Data source notices
   [/^Only the first (\d+) reasoning engines per region are listed\.$/, 'Only the first {a} reasoning engines per region are listed.'],
   [/^Only the first (\d+) engines are inspected\.$/, 'Only the first {a} engines are inspected.'],
@@ -288,6 +292,19 @@ export function errorText(err) {
   const fallback = ERROR_CODES[err.code];
   if (fallback && hasTranslation(fallback)) return t(fallback);
   return msg;
+}
+
+/** True when a write timed out or lost connection, so it is not known whether the change was saved. */
+export function isUnknownResult(err) {
+  return Boolean(err && (err.code === 'network' || (err.details && err.details.resultUnknown)));
+}
+
+/** Toast options for a write catch block: neutral warning when the outcome is unknown, danger otherwise. */
+export function writeErrorToast(err, fallbackTitle, { timeout = 9000 } = {}) {
+  if (isUnknownResult(err)) {
+    return { title: t('Result unknown'), text: errorText(err), tone: 'warning', timeout: Math.max(timeout, 12000) };
+  }
+  return { title: fallbackTitle, text: errorText(err), tone: 'danger', timeout };
 }
 
 /** Safety gate abort reason ("G4_CHANGE_BUDGET: <detail>; G1_...: <detail>") in the active locale. */

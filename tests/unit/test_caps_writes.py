@@ -67,9 +67,10 @@ class StubOrg:
 
 class CapsWriteBase(unittest.TestCase):
     GOVERNANCE = {}
+    CAPS_STATE = {}
 
     def setUp(self):
-        self.server, self.state, self.base = start_fake_caps(FakeCapsState())
+        self.server, self.state, self.base = start_fake_caps(FakeCapsState(**self.CAPS_STATE))
         self.client = CapsClient(self.base, API_KEY, environ={}, sleep=lambda s: None)
         self.audit = []
         self.patchers = [mock.patch.object(governance, "utcnow", return_value=NOW),

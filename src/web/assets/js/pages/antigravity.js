@@ -14,13 +14,17 @@ import {
   pageHeader, kpi, card, dataTable, badge, statusBadge, button, iconButton, banner, chip, segmented, selectInput, dropdownSelect, tabs, progress, userCell, confirmDialog, openModal,
   toast, setBusy, field, textInput, switchInput, emptyState, warningsNotice, errorState, skeleton, load, kv, requireAdmin, infoTip, codeBlock,
 } from '../core/components.js';
-import { abortReasonText, errorText, serverText } from '../core/messages.js';
+import { abortReasonText, errorText, serverText, writeErrorToast } from '../core/messages.js';
 import { proportionBar } from '../core/charts.js';
 import {
   IAM_STATE_COLORS, IAM_STATE_LABELS, REMEDIATION, reasonLabel, openUserDrawer, pageSkeleton, rangeText,
   modelCostCell, costShareCell, filteredCostSummary, capRuleText, capPeriodText, removeExceptionRule, ruleTag,
   actionCell, quotaCostCell, extractQuota, ruleSourceLabel, quotaMiniBar, policySourceBadges, openCapsOnboardingModal,
 } from './_shared.js';
+import {
+  SERVICE_SETTING, blockAccount, confirmPending, editAccountCap, identityBadges, identityCell, isAccount, isAccountEmail, isAgentIdentity,
+  personFineFields, policyServicesField, postAction, postConfirmed, stoppedByCap, unmeteredNote, saveGovernance, serviceChecks, serviceNames, ON_LIMIT_LABELS,
+} from './_accounts.js';
 
 const GATE_TEXT = {
   G1_POLICY_READABLE: ['Policy readable', 'The project IAM policy can be read. Failure aborts the run.'],
@@ -44,7 +48,7 @@ const TRIGGER_LABELS = { auto: 'Automatic', usage: 'Real-time usage', review: 'R
 const RULE_HINTS = {
   allow: 'The user is never suspended for exceeding a cap. A suspended user is restored now.',
   limit: 'The user is evaluated against these caps instead of the default policy. Empty fields keep the default cap.',
-  block: 'Antigravity access is removed now (Caps API deny policy) and stays removed until the rule is deleted.',
+  block: 'Access to the services of the cap policy is removed now (Caps API deny policy) and stays removed until the rule is deleted.',
 };
 const PRICE_SOURCE_LABELS = {
   official_sku: 'Official SKU price',
@@ -257,7 +261,8 @@ function projectCapsEditor(initialCaps, ccy) {
     const cIn = textInput({ value: isNum(caps.costCap) ? String(caps.costCap) : '', type: 'number', placeholder: t('Inherit'), attrs: { min: 0, step: 'any', 'aria-label': t('Cost cap') } });
     const tIn = textInput({ value: isNum(caps.tokenCap) ? String(caps.tokenCap) : '', type: 'number', placeholder: t('Inherit'), attrs: { min: 0, step: 1000, 'aria-label': t('Token cap') } });
     const rIn = textInput({ value: isNum(caps.requestCap) ? String(caps.requestCap) : '', type: 'number', placeholder: t('Inherit'), attrs: { min: 0, step: 10, 'aria-label': t('Request cap') } });
-    const item = { pIn, cIn, tIn, rIn };
+    // What this editor does not show (the action at the cap, amounts per service) is sent back as it was stored.
+    const item = { pIn, cIn, tIn, rIn, pid, kept: { ...(caps.onLimit ? { onLimit: caps.onLimit } : {}), ...(caps.serviceCaps ? { serviceCaps: caps.serviceCaps } : {}) } };
     const rmBtn = button({
       icon: 'trash', variant: 'ghost', size: 'sm', title: t('Remove'),
       onClick: () => {
@@ -305,12 +310,13 @@ function projectCapsEditor(initialCaps, ccy) {
       if (Number.isNaN(cVal) || Number.isNaN(tVal) || Number.isNaN(rVal)) {
         return { error: t('Per-project caps must be numbers of zero or more.') };
       }
-      if (cVal === null && tVal === null && rVal === null) {
+      const kept = pid === r.pid ? r.kept : {};
+      if (cVal === null && tVal === null && rVal === null && !kept.serviceCaps) {
         r.cIn.setAttribute('aria-invalid', 'true');
         r.cIn.focus();
         return { error: t('Set at least one limit (cost, token or request) for project {p}.', { p: pid }) };
       }
-      const cfg = {};
+      const cfg = { ...kept };
       if (cVal !== null) cfg.costCap = cVal;
       if (tVal !== null) cfg.tokenCap = tVal;
       if (rVal !== null) cfg.requestCap = rVal;
@@ -494,7 +500,7 @@ function ruleDetail(rule, ccy) {
     if (isNum(rule.creditMonth)) parts.push(t('Credit {v} a month', { v: usd(rule.creditMonth) }));
     return parts.join(' \u00b7 ');
   }
-  if (rule.type === 'block') return t('Antigravity access removed until the rule is deleted');
+  if (rule.type === 'block') return t('Access removed until the rule is deleted');
   return t('Not suspended for going over the cap');
 }
 
@@ -618,6 +624,11 @@ function userProjectIds(u) {
   return [...out];
 }
 
+/** What the service account actions need from the page. */
+function accountOptions(ctx, s, u) {
+  return { currency: ccyOf(s.policy || {}), projects: userProjectIds(u), onSaved: () => rerenderFresh(ctx) };
+}
+
 function capScopeLabel(scope) {
   return scope === 'per_project' ? t('Per project separately') : t('Total across all managed projects');
 }
@@ -632,7 +643,7 @@ function compactControlBar(ctx, s) {
   const credit = isCredit(policy);
   const last = enforcement.lastRun;
   const control = segmented([
-    { value: 'manual', label: t('Manual review'), title: t('Over-cap users wait for an administrator decision') },
+    { value: 'manual', label: t('Manual review'), title: t('Over-cap users wait for an administrator decision. Caps set to Block still suspend automatically.') },
     {
       value: 'auto',
       label: t('Automatic suspension'),
@@ -703,6 +714,7 @@ function compactControlBar(ctx, s) {
       fact({ iconName: 'gauge', tone: 'accent', label: t('Cap policy'), value: capSummary, title: credit ? resetText(policy) : `${periodLabel(policy)} \u00b7 ${resetText(policy)}`, editable: true }),
       fact({ iconName: 'calendar', tone: 'cyan', label: t('Cap period'), value: periodValue, title: periodTitle, editable: true }),
       !credit ? fact({ iconName: 'layers', tone: 'violet', label: t('Regular quota'), value: quotaModeValue, title: quotaModeTitle, editable: true }) : null,
+      fact({ iconName: 'box', tone: 'violet', label: t('Capped services'), value: serviceNames(policy.meteredServices || ['antigravity']), title: t('Usage of these services counts toward the caps, and these services are denied when a cap is reached.'), editable: true }),
       fact({ iconName: 'globe', tone: 'info', label: t('Project scope'), value: scopeValue, title: scopeTitle, editable: true }),
       fact({ iconName: 'shield', tone: 'emerald', label: t('Enforcement method'), value: methodValue, title: methodTitle }),
       fact({ iconName: 'clock', tone: lastTone, label: t('Last run'), value: lastRunText, title: last ? runSummary(last) : null })),
@@ -731,8 +743,12 @@ function userStatusCell(u, ctx, s) {
   // The block was lifted but IAM is still removing the deny entry (Caps "restoring"): say access returns within
   // minutes instead of showing a plain "allowed" while the person still gets 403 (QA WS3-13 / WS1-13).
   const restoring = u.enforcementStatus === 'restoring' ? restoringBadge(u.restorePropagation, tz) : null;
+  const alerted = isAccount(u) && u.overCap && u.onLimit === 'notify'
+    ? badge(t('Over cap, alert only'), 'warning', { size: 'sm', title: t('The application keeps running. Choose Block in the cap of this account to stop it at the cap.') }) : null;
+  const pendingSvcs = (u.unappliedServices || []).length
+    ? badge(t('Not denied yet: {services}', { services: serviceNames(u.unappliedServices) }), 'info', { size: 'sm' }) : null;
   return h('div', { class: 'status-cell' },
-    h('div', { class: 'status-cell-row' }, b, planned, groupBlock, restoring),
+    h('div', { class: 'status-cell-row' }, b, planned, groupBlock, restoring, alerted, pendingSvcs),
     u.exception ? ruleTag(u.exception, {
       email: u.email,
       onRevoke: canRevoke ? () => removeException(ctx, s, { ...u.exception, email: u.email }) : null,
@@ -784,7 +800,7 @@ function licenseTierLabel(tier) {
 }
 
 function userRichCell(u) {
-  const tags = [];
+  const tags = identityBadges(u);
   if (u.hasUsage === false) {
     tags.push(h('span', { class: ['agy-user-tag', 'unused'], title: t('Eligible user with no Antigravity usage in the current cap period') }, t('Unused')));
   }
@@ -914,6 +930,12 @@ function renderStatus(ctx, body, s, hooks) {
   }
 
   const usersList = Array.isArray(s.users) ? s.users : [];
+  // Listed next to people, but never part of the people figures of this page.
+  const accountsList = Array.isArray(s.serviceAccounts) ? s.serviceAccounts : [];
+  const capped = policy.meteredServices || ['antigravity'];
+  const onlyAntigravity = capped.length === 1 && capped[0] === 'antigravity';
+  const accountsNote = accountsList.length
+    ? h('span', { class: 'cell-sub' }, t('Plus {n} service accounts: {v}', { n: fmt.int(accountsList.length), v: fmt.currency(totals.serviceAccountCost || 0, ccy) })) : null;
   const plannedBlocks = (plan.block || []).length;
   const reviewCount = mode === 'manual' ? (isNum(totals.review) ? totals.review : 0) : plannedBlocks;
   const suspendedCount = isNum(totals.suspended) ? totals.suspended : 0;
@@ -965,11 +987,11 @@ function renderStatus(ctx, body, s, hooks) {
       tip: t('Claude usage and Gemini usage beyond each person\'s weekly free share, priced per token. Google bills the project and applies the credit as a shared pool, so the invoice can be lower than this sum.'),
     })
     : kpi({
-      label: t('Antigravity estimated cost'),
+      label: onlyAntigravity ? t('Antigravity estimated cost') : t('Estimated cost ({services})', { services: serviceNames(capped) }),
       value: isNum(totals.estimatedCost) ? fmt.currency(totals.estimatedCost, ccy) : DASH,
       meta: hasIncSplit
-        ? h('div', { class: 'cell-stack', style: 'width:100%' }, h('span', null, costMetaText), quotaMiniBar(totQb, ccy, { kpi: true }))
-        : h('span', null, costMetaText),
+        ? h('div', { class: 'cell-stack', style: 'width:100%' }, h('span', null, costMetaText), quotaMiniBar(totQb, ccy, { kpi: true }), accountsNote)
+        : h('div', { class: 'cell-stack' }, h('span', null, costMetaText), accountsNote),
       tip: effectiveWaivedMode
         ? t('Overage-only mode: seat-included Regular Quota is waived ($0) and shown separately. Only billable Overage counts toward cost caps.')
         : t('Bill-all mode (default): both Regular Quota and Overage tokens are billed at list price and counted toward cost caps.'),
@@ -1009,7 +1031,9 @@ function renderStatus(ctx, body, s, hooks) {
     kpi({
       label: t('Suspended now'),
       value: fmt.int(suspendedCount),
-      meta: h('span', null, policy.nextReset ? t('Restored at {time}', { time: fmt.dateTimeDay(policy.nextReset) }) : t('Restored when usage falls below the cap')),
+      meta: h('div', { class: 'cell-stack' },
+        h('span', null, policy.nextReset ? t('Restored at {time}', { time: fmt.dateTimeDay(policy.nextReset) }) : t('Restored when usage falls below the cap')),
+        totals.serviceAccountsSuspended ? h('span', { class: 'cell-sub text-warning' }, t('Plus {n} service accounts blocked', { n: fmt.int(totals.serviceAccountsSuspended) })) : null),
       onClick: () => goTab('review'),
     })));
 
@@ -1027,7 +1051,7 @@ function renderStatus(ctx, body, s, hooks) {
 
   /* ---- Tab 1: Users & model costs ---- */
   const selectedEmails = new Set();
-  const knownEmails = new Set(usersList.map((u) => u.email).filter(Boolean));
+  const knownEmails = new Set([...usersList, ...accountsList].map((u) => u.email).filter(Boolean));
   const bulkBarHost = h('div');
 
   const isActiveUser = (u) => u.hasUsage !== false && ((u.requests || 0) > 0 || (u.tokens || 0) > 0);
@@ -1041,15 +1065,20 @@ function renderStatus(ctx, body, s, hooks) {
     user: 'all',
     model: 'all',
     popFilter: 'all',
+    typeFilter: 'all',
     groupFilter: 'all',
     projectFilter: 'all',
     customStart: defaultStart,
     customEnd: defaultEnd,
   };
 
-  const userProjectsList = [...new Set(usersList.flatMap((u) => userProjectIds(u)))].sort();
+  const userProjectsList = [...new Set([...usersList, ...accountsList].flatMap((u) => userProjectIds(u)))].sort();
+  const listedRows = () => {
+    if (peopleState.typeFilter === 'people') return usersList;
+    return peopleState.typeFilter === 'accounts' ? accountsList : [...usersList, ...accountsList];
+  };
 
-  const currentFilteredUsers = () => usersList.filter((u) => {
+  const currentFilteredUsers = () => listedRows().filter((u) => {
     if (peopleState.popFilter === 'active' && !isActiveUser(u)) return false;
     if (peopleState.popFilter === 'unused' && isActiveUser(u)) return false;
     if (peopleState.popFilter === 'over' && !isOverOrBlocked(u)) return false;
@@ -1098,7 +1127,7 @@ function renderStatus(ctx, body, s, hooks) {
   };
 
   const makeSelectColumn = (visibleRows) => {
-    const visibleEmails = visibleRows.map((u) => u.email).filter(Boolean);
+    const visibleEmails = visibleRows.filter((u) => !u.protected).map((u) => u.email).filter(Boolean);
     const selectedVisible = visibleEmails.filter((e) => selectedEmails.has(e)).length;
     const allChecked = visibleEmails.length > 0 && selectedVisible === visibleEmails.length;
     const selectAll = h('input', {
@@ -1120,6 +1149,7 @@ function renderStatus(ctx, body, s, hooks) {
       sortable: false,
       csv: false,
       render: (u) => {
+        if (u.protected) return h('span', { class: 'muted', title: t('Protected') }, icon('lock', { size: 13 }));
         const cb = h('input', {
           type: 'checkbox',
           class: 'agy-row-check',
@@ -1200,11 +1230,13 @@ function renderStatus(ctx, body, s, hooks) {
         const label = h('div', { class: 'cell-stack', style: 'align-items:flex-end' },
           h('span', { class: (own || byGroup) ? 'fw-600 tabular' : 'tabular' }, isNum(capVal) && capVal > 0 ? fmt.currency(capVal, ccy) : t('None')),
           ps || h('span', { class: ['cell-sub', byGroup ? 'text-accent' : ''] }, srcText));
+        if (u.protected) return label;
         return h('div', { class: 'row nowrap cap-cell' }, label, button({
           icon: 'edit', size: 'sm', title: t('Change cost cap'),
           onClick: () => {
             if (!requireAdmin(t('Change cost cap'))) return;
-            editPersonCap(ctx, s, u);
+            if (isAccount(u)) editAccountCap(u, accountOptions(ctx, s, u));
+            else editPersonCap(ctx, s, u);
           },
         }));
       },
@@ -1270,7 +1302,7 @@ function renderStatus(ctx, body, s, hooks) {
   let historyAbort = null;
   const peopleHost = h('div');
   const peopleSub = h('span');
-  const flatPeopleModels = flattenUserModels(usersList);
+  const flatPeopleModels = () => flattenUserModels(listedRows());
 
   const currentSubtitle = () => (credit
     ? t('This week {range} \u00b7 paid this month from the 1st', { range: capPeriodText(policy) || windowText(policy) })
@@ -1501,7 +1533,7 @@ function renderStatus(ctx, body, s, hooks) {
     const curRange = capDrawerRange(policy);
     if (peopleState.view === 'models') {
       mount(bulkBarHost);
-      mount(peopleHost, userModelBreakdownTable(ctx, flatPeopleModels, {
+      mount(peopleHost, userModelBreakdownTable(ctx, flatPeopleModels(), {
         state: peopleState,
         onFilter: renderPeopleCard,
         ccy: credit ? 'USD' : ccy,
@@ -1511,11 +1543,12 @@ function renderStatus(ctx, body, s, hooks) {
       }));
       return;
     }
-    const activeN = usersList.filter(isActiveUser).length;
-    const unusedN = usersList.length - activeN;
-    const overN = usersList.filter(isOverOrBlocked).length;
+    const shownList = listedRows();
+    const activeN = shownList.filter(isActiveUser).length;
+    const unusedN = shownList.length - activeN;
+    const overN = shownList.filter(isOverOrBlocked).length;
     const popChips = h('div', { class: 'chips' }, [
-      ['all', t('All ({n})', { n: fmt.int(usersList.length) })],
+      ['all', t('All ({n})', { n: fmt.int(shownList.length) })],
       ['active', t('Active ({n})', { n: fmt.int(activeN) })],
       ['unused', t('Unused ({n})', { n: fmt.int(unusedN) })],
       ['over', t('Over cap / Blocked ({n})', { n: fmt.int(overN) })],
@@ -1547,7 +1580,12 @@ function renderStatus(ctx, body, s, hooks) {
     const projSel = userProjectsList.length > 1
       ? selectInput(projOpts, peopleState.projectFilter, (v) => { peopleState.projectFilter = v; renderPeopleCard(); }, { 'aria-label': t('Filter by project') })
       : null;
-    const toolbar = h('div', { class: 'row wrap agy-user-filters' }, popChips, groupSel, projSel);
+    const typeSel = accountsList.length ? selectInput([
+      { value: 'all', label: t('People and service accounts') },
+      { value: 'people', label: t('People ({n})', { n: fmt.int(usersList.length) }) },
+      { value: 'accounts', label: t('Service accounts ({n})', { n: fmt.int(accountsList.length) }) },
+    ], peopleState.typeFilter, (v) => { peopleState.typeFilter = v; renderPeopleCard(); }, { 'aria-label': t('Filter by type') }) : null;
+    const toolbar = h('div', { class: 'row wrap agy-user-filters' }, popChips, typeSel, groupSel, projSel);
     const filteredRows = s.users === null ? null : currentFilteredUsers();
     const recentBanner = noCurrentActivity && usersList.length > 0
       ? h('div', { class: 'card-body flush-top' }, banner({
@@ -1685,6 +1723,8 @@ function renderStatus(ctx, body, s, hooks) {
         [t('Change budget'), t('At most {n} suspensions per run', { n: fmt.int(policy.changeBudget) })],
         [t('Usage source'), { caps_api: 'Caps API', bigquery: t('BigQuery log sink'), logging: t('Cloud Logging API'), unavailable: t('Unavailable') }[s.usageSource] || s.usageSource],
       ]) : kv([
+        [t('Capped services'), serviceNames(capped)],
+        policy.serviceAccountCaps ? [t('Service accounts'), policy.serviceAccountCaps === 'inherit' ? badge(t('Default caps block them too'), 'warning', { size: 'sm' }) : t('Default caps only alert about them')] : null,
         [t('Cost cap per person'), policy.costCap ? h('span', { class: 'fw-600' }, fmt.currency(policy.costCap, ccy), pricing.configured ? null : h('span', { class: 'text-warning' }, ` \u00b7 ${t('no token prices')}`)) : unlimitedBadge()],
         [t('Token cap'), policy.tokenCap ? h('span', { class: 'fw-600' }, fmt.int(policy.tokenCap)) : unlimitedBadge()],
         [t('Request cap'), policy.requestCap ? h('span', { class: 'fw-600' }, fmt.int(policy.requestCap)) : unlimitedBadge()],
@@ -1773,7 +1813,11 @@ function renderStatus(ctx, body, s, hooks) {
   const uncoveredCount = (cov && Array.isArray(cov.uncovered)) ? cov.uncovered.length : 0;
   const opsIssues = gateIssues + (missingMetaLocs.length ? 1 : 0) + (uncoveredCount > 0 ? 1 : 0);
   tabBar = tabs([
-    { id: 'usage', tabId: 'agy-tab-usage', controls: 'agy-panel-usage', label: t('Users & model costs'), count: usersList.length },
+    {
+      id: 'usage', tabId: 'agy-tab-usage', controls: 'agy-panel-usage', label: t('Users & model costs'),
+      count: usersList.length,
+      title: accountsList.length ? t('{p} people and {s} service accounts', { p: fmt.int(usersList.length), s: fmt.int(accountsList.length) }) : null,
+    },
     {
       id: 'groups', tabId: 'agy-tab-groups', controls: 'agy-panel-groups', label: t('Groups'),
       count: groupsSum.total > 0 ? groupsSum.total : null,
@@ -2071,17 +2115,17 @@ async function setMode(ctx, next, realtime = false) {
   const autoMsg = realtime
     ? t('Users already over their cap are evaluated right away, and new over-cap usage triggers suspension automatically as soon as usage logs arrive (IAM takes a few minutes to apply). Access returns automatically when the period resets. Exception rules and safety gates still apply.')
     : t('Users already over their cap are evaluated right away, and every enforcement run suspends over-cap users until the settlement period resets. Exception rules and safety gates still apply.');
-  const ok = await confirmDialog({
+  const plainConfirm = () => confirmDialog({
     title: next === 'auto' ? t('Turn on automatic suspension') : t('Switch to manual review'),
     message: next === 'auto'
       ? autoMsg
-      : t('Enforcement runs will no longer suspend anyone. Users over their cap wait in the review queue for an administrator decision. Suspensions still end when the period resets.'),
+      : t('Enforcement runs will no longer suspend people by the default caps: whoever is over a cap waits in the review queue. Caps whose own action is Block keep suspending. Suspensions still end when the period resets.'),
     confirmLabel: next === 'auto' ? t('Turn on') : t('Switch'),
     tone: next === 'auto' ? 'danger' : 'primary',
   });
-  if (!ok) { ctx.rerender(); return; }
   try {
-    const res = await api.post('/api/v1/settings', { section: 'governance', values: { enforcement_mode: next } });
+    const res = await saveGovernance({ enforcement_mode: next }, { plainConfirm, intro: autoMsg, title: t('Turn on automatic suspension') });
+    if (!res) { ctx.rerender(); return; }
     const run = res && res.data && res.data.enforcement;
     const note = enforcementRunNote(run);
     toast({
@@ -2092,7 +2136,7 @@ async function setMode(ctx, next, realtime = false) {
     });
     scheduleJobRefresh(ctx, run);
   } catch (err) {
-    toast({ title: t('Save failed'), text: errorText(err), tone: 'danger' });
+    toast(writeErrorToast(err, t('Save failed')));
   }
   ctx.rerender();
 }
@@ -2127,8 +2171,15 @@ async function runEnforce(ctx, s, dry, btn, hooks) {
     else showResult(ctx, r, backend);
   } catch (err) {
     setBusy(btn, false);
-    toast({ title: dry ? t('Dry run failed') : t('Enforcement failed'), text: errorText(err), tone: 'danger', timeout: 9000 });
+    toast(writeErrorToast(err, dry ? t('Dry run failed') : t('Enforcement failed')));
   }
+}
+
+/** The numbers of a run count people; service accounts that were part of it are named. */
+function accountRunNote(a) {
+  const parts = [[t('Suspended'), (a || {}).suspended], [t('Blocked'), (a || {}).blocked], [t('Restored'), (a || {}).restored], [t('Awaiting review'), (a || {}).review]]
+    .filter(([, list]) => (list || []).length).map(([label, list]) => `${label}: ${list.join(', ')}`);
+  return parts.length ? banner({ tone: 'warning', title: t('Service accounts'), text: parts.join(' \u00b7 ') }) : null;
 }
 
 function showResult(ctx, r, backend) {
@@ -2148,6 +2199,7 @@ function showResult(ctx, r, backend) {
         statBox(t('Block (rule)'), (plan.disallow || []).length),
         statBox(t('Awaiting review'), (plan.review || []).length),
         statBox(t('Manual action'), (plan.manual || []).length)),
+      accountRunNote(r.serviceAccounts),
       gateList(r.gates, backend),
       changes.length ? dataTable({
         columns: [
@@ -2860,7 +2912,7 @@ async function decide(ctx, rows, decision, backend, policy = {}) {
   });
   if (!ok) return;
   try {
-    const res = await api.post('/api/v1/governance/antigravity/review', { decision, uids: rows.map((r) => r.uid) });
+    const res = await postAction('/api/v1/governance/antigravity/review', { decision, uids: rows.map((r) => r.uid) });
     const results = res.data.results || [];
     const done = results.filter((r) => r.status === 'applied').length;
     // queued: recorded; the enforcement job (or the next run) applies it.
@@ -2885,7 +2937,7 @@ async function decide(ctx, rows, decision, backend, policy = {}) {
     }
     rerenderFresh(ctx);
   } catch (err) {
-    toast({ title: t('Action refused'), text: errorText(err), tone: 'danger', timeout: 9000 });
+    toast(writeErrorToast(err, t('Action refused')));
   }
 }
 
@@ -2895,7 +2947,7 @@ function suspendedCard(ctx, s) {
   const policy = s.policy || {};
   const tz = getTimezone();
   const ccy = ccyOf(policy);
-  const rows = Array.isArray(s.users) ? s.users.filter((u) => u.state === SUSPENDED) : null;
+  const rows = Array.isArray(s.users) ? [...s.users, ...(s.serviceAccounts || [])].filter((u) => u.state === SUSPENDED) : null;
   let content;
   if (rows === null) {
     content = emptyState({ icon: 'alert-triangle', tone: 'warning', compact: true, title: t('Cannot be determined'), body: t('Usage and IAM data could not be read, so the user population is unknown.') });
@@ -2975,7 +3027,16 @@ function exceptionsCard(ctx, s) {
       {
         key: 'actions', label: '', actions: true,
         render: (r) => h('div', { class: 'row nowrap' },
-          button({ icon: 'edit', size: 'sm', title: t('Edit rule'), onClick: () => { if (requireAdmin(t('Edit rule'), 'resourcemanager.projects.setIamPolicy')) editException(ctx, s, r); } }),
+          isAccount(r) && r.type !== 'limit' ? null : button({
+            icon: 'edit',
+            size: 'sm',
+            title: t('Edit rule'),
+            onClick: () => {
+              if (!requireAdmin(t('Edit rule'), 'resourcemanager.projects.setIamPolicy')) return;
+              if (isAccount(r)) editAccountCap({ email: r.email, exception: r }, accountOptions(ctx, s, r));
+              else editException(ctx, s, r);
+            },
+          }),
           button({ label: t('Revoke'), size: 'sm', onClick: () => removeException(ctx, s, r) })),
       },
     ];
@@ -3128,7 +3189,7 @@ async function editException(ctx, s, existing) {
     try {
       let res;
       try {
-        res = await api.post('/api/v1/governance/antigravity/exceptions', payload);
+        res = await postConfirmed('/api/v1/governance/antigravity/exceptions', payload);
       } catch (e1) {
         // QA WS4-06: the workspace has never seen this account (no usage, license, IAM access or org membership).
         // IAM cannot deny an account that does not exist, so ask before saving the rule anyway.
@@ -3140,8 +3201,9 @@ async function editException(ctx, s, existing) {
           tone: 'danger',
         });
         if (!sure) { setBusy(save, false); return; }
-        res = await api.post('/api/v1/governance/antigravity/exceptions', { ...payload, confirmUnknown: true });
+        res = await postConfirmed('/api/v1/governance/antigravity/exceptions', { ...payload, confirmUnknown: true });
       }
+      if (!res) { setBusy(save, false); return; }
       const ch = res.data.change;
       const run = res.data.run;
       const runNote = reconciliationNote(res.data && res.data.reconciliation, run);
@@ -3551,25 +3613,31 @@ async function editCreditPolicy(ctx, policy) {
       reset_timezone: state.tz, reset_weekday: state.weekday, reset_time: at, token_cap: tc, request_cap: rc,
     };
     if (toggleSupported) values.exclude_included_quota = state.excludeIncludedQuota;
-    setBusy(save, true, t('Saving'));
-    try {
-      const res = await api.post('/api/v1/settings', { section: 'governance', values });
-      const run = res && res.data && res.data.enforcement;
-      const note = enforcementRunNote(run);
-      toast({
-        title: t('Cap policy saved'),
-        text: note,
-        tone: run && run.error ? 'warning' : 'success',
-        timeout: note ? 9000 : 4800,
-      });
-      scheduleJobRefresh(ctx, run);
-      m.close();
-      ctx.rerender();
-    } catch (e) {
-      setBusy(save, false);
-      err.textContent = errorText(e);
-    }
+    await savePolicy(ctx, m, save, err, values);
   });
+}
+
+/** Saves the policy editor: shows who the change would suspend first, and stays open when nothing was saved. */
+async function savePolicy(ctx, m, save, err, values) {
+  setBusy(save, true, t('Checking the impact'));
+  try {
+    const res = await saveGovernance(values);
+    if (!res) { setBusy(save, false); return; }
+    const run = res.data && res.data.enforcement;
+    const note = enforcementRunNote(run);
+    toast({
+      title: t('Cap policy saved'),
+      text: note,
+      tone: run && run.error ? 'warning' : 'success',
+      timeout: note ? 9000 : 4800,
+    });
+    scheduleJobRefresh(ctx, run);
+    m.close();
+    ctx.rerender();
+  } catch (e) {
+    setBusy(save, false);
+    err.textContent = errorText(e);
+  }
 }
 
 /** Default fixed caps per configurable period (daily, weekly, monthly from any day 1-31, or custom N-day cycle). */
@@ -3610,13 +3678,18 @@ function policyUsersPanel(ctx, policy) {
   const subCtx = { ...ctx, rerender: () => { rerenderFresh(ctx); reload(true); } };
   const emailIn = textInput({ type: 'email', placeholder: 'name@example.com', attrs: { 'aria-label': t('Email') } });
   const openFor = (email) => {
-    const users = (status && status.users) || [];
+    const users = [...((status && status.users) || []), ...((status && status.serviceAccounts) || [])];
     const existing = users.find((u) => u.email === email);
+    if (isAccountEmail(email)) {
+      if (!((status && status.features) || {}).serviceAccountCaps) { toast({ title: t('Caps for service accounts need Caps API 1.9.0 or newer.'), tone: 'warning' }); return; }
+      editAccountCap(existing || { email, exception: null }, accountOptions(subCtx, { policy: (status && status.policy) || policy }, existing || {}));
+      return;
+    }
     editPersonCap(subCtx, { ...(status || {}), policy: (status && status.policy) || policy },
       existing || { email, exception: null, estimatedCost: null });
   };
   const addBtn = button({
-    label: t('Set a cap for a person'), icon: 'plus', variant: 'primary',
+    label: t('Set a cap for a person or service account'), icon: 'plus', variant: 'primary',
     onClick: () => {
       const email = String(emailIn.value || '').trim().toLowerCase();
       if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) { toast({ title: t('Enter a valid email address.'), tone: 'warning' }); return; }
@@ -3627,7 +3700,7 @@ function policyUsersPanel(ctx, policy) {
     const sig = nextSignal();
     load(list, () => api.get('/api/v1/governance/antigravity/status', fresh ? { refresh: '1', fresh: '1' } : null, { signal: sig }), (res) => {
       status = res.data || {};
-      const users = (status.users || []).filter((u) => u && u.email);
+      const users = [...(status.users || []), ...(status.serviceAccounts || [])].filter((u) => u && u.email);
       const capText = (u) => {
         const r = u.exception;
         if (!r) return t('Default policy');
@@ -3642,10 +3715,10 @@ function policyUsersPanel(ctx, policy) {
       };
       mount(list, dataTable({
         columns: [
-          { key: 'email', label: t('Person'), render: (u) => userCell(u.email) },
+          { key: 'email', label: t('Person or service account'), render: (u) => identityCell(u) },
           { key: 'cap', label: t('Applied cap'), render: (u) => (u.exception ? badge(capText(u), 'info', { size: 'sm' }) : h('span', { class: 'muted' }, capText(u))), value: (u) => capText(u) },
           { key: 'estimatedCost', label: t('Cost this period'), align: 'num', render: (u) => (isNum(u.estimatedCost) ? money(u.estimatedCost, ccy) : DASH), value: (u) => u.estimatedCost },
-          { key: 'edit', label: '', render: (u) => button({ label: t('Edit'), size: 'sm', onClick: () => openFor(u.email) }) },
+          { key: 'edit', label: '', render: (u) => (u.protected ? null : button({ label: t('Edit'), size: 'sm', onClick: () => openFor(u.email) })) },
         ],
         rows: users, pageSize: 8, searchKeys: ['email'], initialSort: { key: 'estimatedCost', dir: 'desc' },
         emptyText: t('No usage this period yet. Add a person above to set an individual cap.'),
@@ -3686,7 +3759,7 @@ function policyGroupsPanel(ctx, policy) {
         columns: [
           { key: 'name', label: t('Group'), render: (g) => h('div', { class: 'cell-stack' }, h('span', { class: 'cell-main' }, g.name || g.id), h('span', { class: 'cell-sub' }, g.id || '')) },
           { key: 'cap', label: t('Group cap'), render: (g) => groupRuleCell(g, ccy), value: (g) => (g.capRule ? g.capRule.costCap : null) },
-          { key: 'members', label: t('Members'), align: 'num', value: (g) => (isNum(g.memberCount) ? g.memberCount : (g.members || []).length), format: fmt.int },
+          { key: 'memberCount', label: t('Members'), align: 'num', render: (g) => fmt.int(isNum(g.memberCount) ? g.memberCount : (g.members || []).length), value: (g) => (isNum(g.memberCount) ? g.memberCount : (g.members || []).length) },
           { key: 'edit', label: '', render: (g) => button({ label: t('Edit'), size: 'sm', onClick: () => open(g) }) },
         ],
         rows: groups, pageSize: 8, searchKeys: ['name', 'id'],
@@ -3705,20 +3778,22 @@ function policyProjectsPanel(ctx, policy) {
   const ccy = ccyOf(policy);
   const list = h('div');
   const nextSignal = createScopedReloadSignal(ctx.signal);
-  const addBtn = button({ label: t('Add project hard cap'), icon: 'plus', variant: 'primary', onClick: () => openProjectCapModal(ctx, null, ccy, () => reload()) });
+  const addBtn = button({ label: t('Add project hard cap'), icon: 'plus', variant: 'primary', onClick: () => openProjectCapModal(ctx, null, ccy, () => reload(), capOptions) });
+  let capOptions = {};
   function reload() {
     const sig = nextSignal();
     load(list, () => api.get('/api/v1/governance/antigravity/project-caps', null, { signal: sig }), (res) => {
       const d = res.data || {};
       const pccy = d.currency || ccy;
       const items = (Array.isArray(d.projects) ? d.projects : []).map((x) => normalizeProjectCapItem(x, pccy)).filter((x) => x.projectId);
+      capOptions = { accountChoice: Boolean(d.accountChoice), accountsTracked: d.accountsTracked !== false, projects: items };
       mount(list, dataTable({
         columns: [
           { key: 'projectId', label: t('Project'), render: (p) => h('span', { class: 'cell-mono' }, p.projectId) },
           { key: 'amount', label: t('Hard cap'), align: 'num', render: (p) => (p.hasCap ? fmt.currency(p.amount, p.currency) : h('span', { class: 'muted' }, t('No cap'))), value: (p) => p.amount },
           { key: 'spent', label: t('Spent this month'), align: 'num', render: (p) => fmt.currency(p.spent, p.spentCurrency || p.currency), value: (p) => p.spent },
           { key: 'state', label: t('Status'), render: (p) => projectCapStatusPill(p), value: (p) => p.state },
-          { key: 'edit', label: '', render: (p) => button({ label: p.hasCap ? t('Edit') : t('Set cap'), size: 'sm', onClick: () => openProjectCapModal(ctx, p, pccy, () => reload()) }) },
+          { key: 'edit', label: '', render: (p) => button({ label: p.hasCap ? t('Edit') : t('Set cap'), size: 'sm', onClick: () => openProjectCapModal(ctx, p, pccy, () => reload(), capOptions) }) },
         ],
         rows: items, pageSize: 8, searchKeys: ['projectId'],
         emptyText: t('No managed projects found.'),
@@ -3755,7 +3830,10 @@ async function editPolicy(ctx, policy) {
     excludeIncludedQuota: Boolean(policy.excludeIncludedQuota),
     wtuEdition: ['plus', 'standard'].includes(policy.wtuEdition) ? policy.wtuEdition : 'auto',
     wtuAnchor: policy.wtuAnchorProject || '',
+    services: policy.meteredServices || ['antigravity'],
+    accounts: policy.serviceAccountCaps || 'explicit_only',
   };
+  const features = policy.features || {};
   const uid = `agy-pol-${Date.now()}`;
   const shownCcy = () => state.currency || (saved ? 'USD' : ccyOf(policy));
   const num = (v, step, min = 0) => textInput({ value: isNum(v) ? String(v) : '0', type: 'number', attrs: { min, step } });
@@ -4139,6 +4217,11 @@ async function editPolicy(ctx, policy) {
         ],
       }),
       polSection({
+        iconName: 'box',
+        title: t('Services'),
+        children: [policyServicesField(policy, features, state)],
+      }),
+      polSection({
         iconName: 'layers',
         title: t('Billing & project scope'),
         children: [
@@ -4200,24 +4283,12 @@ async function editPolicy(ctx, policy) {
       values.wtu_anchor_project = state.wtuAnchor;
     }
     if (toggleSupported) values.exclude_included_quota = state.excludeIncludedQuota;
-    setBusy(save, true, t('Saving'));
-    try {
-      const res = await api.post('/api/v1/settings', { section: 'governance', values });
-      const run = res && res.data && res.data.enforcement;
-      const note = enforcementRunNote(run);
-      toast({
-        title: t('Cap policy saved'),
-        text: note,
-        tone: run && run.error ? 'warning' : 'success',
-        timeout: note ? 9000 : 4800,
-      });
-      scheduleJobRefresh(ctx, run);
-      m.close();
-      ctx.rerender();
-    } catch (e) {
-      setBusy(save, false);
-      err.textContent = errorText(e);
+    if (features.policyPreview) {
+      if (!state.services.length) { err.textContent = t('Select at least one service.'); return; }
+      Object.entries(SERVICE_SETTING).forEach(([service, key]) => { values[key] = state.services.includes(service); });
+      if (features.serviceAccountCaps) values.service_account_caps = state.accounts;
     }
+    await savePolicy(ctx, m, save, err, values);
   });
 }
 
@@ -4267,15 +4338,16 @@ async function editPersonBudget(ctx, s, user) {
       const keepOther = isLimit && (isNum(rule.tokenCap) || isNum(rule.requestCap) || isNum(rule.creditMonth) || isNum(rule.costCap));
       let res = null;
       if (amount === null && !keepOther) {
-        if (isLimit) res = await api.post('/api/v1/governance/antigravity/exceptions/delete', { email: user.email });
+        if (isLimit) res = await postConfirmed('/api/v1/governance/antigravity/exceptions/delete', { email: user.email });
       } else {
-        res = await api.post('/api/v1/governance/antigravity/exceptions', {
+        res = await postConfirmed('/api/v1/governance/antigravity/exceptions', {
           email: user.email, type: 'limit', scope: isLimit && rule.scope === 'period' ? 'period' : 'permanent',
           tokenCap: isLimit ? rule.tokenCap : null, requestCap: isLimit ? rule.requestCap : null,
           costCap: isLimit ? rule.costCap : null, creditMonth: isLimit ? rule.creditMonth : null, paidBudget: amount,
           note: isLimit && rule.note ? rule.note : t('Individual paid budget'),
         });
       }
+      if (!res && (amount !== null || keepOther || isLimit)) { setBusy(save, false); return; }   // cancelled
       const run = res && res.data && res.data.run;
       const baseText = amount === null ? t('{email} uses the default budget.', { email: user.email }) : t('{email}: {v}', { email: user.email, v: budgetText(amount) });
       const runNote = enforcementRunNote(run);
@@ -4317,6 +4389,8 @@ async function editPersonCap(ctx, s, user) {
     h('div', { class: 'stack' },
       field({ label: t('Multi-project scope'), control: capScopeSel }),
       field({ label: t('Per-project cap overrides'), help: t('Limit this person\'s spend or tokens within specific projects.'), control: projCapsEd })));
+  const fineSupported = Boolean(((s && s.features) || (policy && policy.features) || {}).ruleActions);
+  const fine = fineSupported ? personFineFields(rule, { currency: ccy, metered: policy.meteredServices || [] }) : null;
   const err = h('div', { class: 'field-error' });
   const save = button({ label: t('Save'), variant: 'primary' });
   const range = capPeriodText(policy);
@@ -4332,6 +4406,7 @@ async function editPersonCap(ctx, s, user) {
     body: (el) => append(el, [
       rule && !isLimit ? banner({ tone: 'info', text: t('This person has an exception rule ({rule}). Saving an individual cost cap replaces it.', { rule: capRuleText(rule) }) }) : null,
       field({ label: t('Cost cap for this person'), help: usage, control: picker }),
+      fine ? fine.el : null,
       projCapsDetails,
       autoRunNote(policy), err]),
     footer: (el) => append(el, [button({ label: t('Cancel'), onClick: () => m.close() }), save]),
@@ -4341,26 +4416,38 @@ async function editPersonCap(ctx, s, user) {
     if (!picker.valid()) { err.textContent = t('The cost cap must be a number of zero or more.'); return; }
     const pCapsRes = projCapsEd.read();
     if (pCapsRes.error) { err.textContent = pCapsRes.error; return; }
+    const fineVal = fine ? fine.read() : null;
+    if (fineVal && fineVal.error) { err.textContent = fineVal.error; return; }
     const amount = picker.read();
     setBusy(save, true, t('Saving'));
     try {
       const keepOther = isLimit && (isNum(rule.tokenCap) || isNum(rule.requestCap));
+      const hasFineCaps = Boolean(fineVal && fineVal.serviceCaps);
       let res = null;
-      if (amount === null && !keepOther && !pCapsRes.value) {
-        if (isLimit) res = await api.post('/api/v1/governance/antigravity/exceptions/delete', { email: user.email });
+      if (amount === null && !keepOther && !pCapsRes.value && !hasFineCaps) {
+        if (isLimit) res = await postConfirmed('/api/v1/governance/antigravity/exceptions/delete', { email: user.email });
       } else {
-        res = await api.post('/api/v1/governance/antigravity/exceptions', {
+        const body = {
           email: user.email, type: 'limit', scope: isLimit && rule.scope === 'period' ? 'period' : 'permanent',
           tokenCap: isLimit ? rule.tokenCap : null, requestCap: isLimit ? rule.requestCap : null, costCap: amount,
           capScope: capScopeVal || null, projectCaps: pCapsRes.value || null,
           note: isLimit && rule.note ? rule.note : t('Individual cost cap'),
-        });
+        };
+        if (fineVal) {
+          body.onLimit = fineVal.onLimit;
+          body.meteredServices = fineVal.meteredServices;
+          body.serviceCaps = fineVal.serviceCaps;
+        }
+        res = await postConfirmed('/api/v1/governance/antigravity/exceptions', body);
       }
+      if (!res && (amount !== null || keepOther || pCapsRes.value || hasFineCaps || isLimit)) { setBusy(save, false); return; }   // cancelled
       const run = res && res.data && res.data.run;
-      const baseText = amount === null && !pCapsRes.value
+      const baseText = amount === null && !pCapsRes.value && !hasFineCaps
         ? t('{email} uses the default cap.', { email: user.email })
         : (amount === null
-          ? t('{email}: {n} project caps', { email: user.email, n: Object.keys(pCapsRes.value || {}).length })
+          ? (pCapsRes.value
+            ? t('{email}: {n} project caps', { email: user.email, n: Object.keys(pCapsRes.value || {}).length })
+            : `${user.email} \u00b7 ${serviceNames(Object.keys((fineVal && fineVal.serviceCaps) || {}))}`)
           : t('{email}: {v}', { email: user.email, v: amount ? fmt.currency(amount, ccy) : t('no cost cap') }));
       const runNote = enforcementRunNote(run);
       toast({
@@ -4685,6 +4772,10 @@ function resolveGroupDrilldown(g, statusUsers = []) {
     return {
       uid: (mu && mu.uid) || (d && d.uid) || (u && u.uid) || null,
       email: em,
+      principalType: (mu && mu.principalType) || (d && d.principalType) || (u && u.principalType) || null,
+      protected: Boolean((mu && mu.protected) || (d && d.protected) || (u && u.protected)),
+      protectedReason: (mu && mu.protectedReason) || (u && u.protectedReason) || null,
+      onLimit: (d && d.onLimit) || (u && u.onLimit) || null,
       effectiveSource: (d && d.effectiveSource) || (u && u.effectiveSource) || 'policy',
       ruleSource: (d && d.ruleSource) || (u && u.ruleSource) || 'policy',
       matchedGroupId: (d && d.matchedGroupId) || (u && u.matchedGroupId) || null,
@@ -4742,7 +4833,7 @@ function openGroupMembersModal(ctx, g, ccy, statusUsers = []) {
 
   const membersTable = rows.length ? dataTable({
     columns: [
-      { key: 'email', label: t('User'), render: (r) => userCell(r.email, null, { compact: true }), value: (r) => r.email || '' },
+      { key: 'email', label: t('User'), render: (r) => identityCell(r, null, { compact: true }), value: (r) => r.email || '' },
       {
         key: 'models', label: t('Models & cost'), sortable: false,
         render: (r) => (r.models && r.models.length ? modelCostCell(r.models, ccy) : h('span', { class: 'text-muted' }, DASH)),
@@ -4779,9 +4870,9 @@ function openGroupMembersModal(ctx, g, ccy, statusUsers = []) {
     exportName: `antigravity-group-${g.id || 'members'}`,
     initialSort: { key: 'estimatedCost', dir: 'desc' },
     onRowClick: (r) => {
-      if (!r.uid && !r.email) return;
+      if (!r.uid) return;
       m.close();
-      openUserDrawer(r.uid || r.email, { email: r.email, onChanged: () => ctx.rerender() });
+      openUserDrawer(r.uid, { email: r.email, onChanged: () => ctx.rerender() });
     },
   }) : emptyState({ icon: 'users', compact: true, title: t('No member details available') });
 
@@ -4986,6 +5077,7 @@ function groupsSection(ctx, s) {
     latestData = d;
     const groups = Array.isArray(d.groups) ? d.groups : [];
     const pol = d.policy || s.policy || {};
+    const allMembers = [...((s && s.users) || []), ...((s && s.serviceAccounts) || [])];
     const ccy = pol.currency || ccyOf(s.policy || {});
     const summary = d.summary || {};
     const iamGroups = Array.isArray(d.iamGroups) ? d.iamGroups : (s.iamGroups || []);
@@ -5096,7 +5188,7 @@ function groupsSection(ctx, s) {
                     label: t('View details'),
                     size: 'sm',
                     variant: 'ghost',
-                    onClick: (ev) => { ev.stopPropagation(); openGroupMembersModal(ctx, g, ccy, s && s.users); },
+                    onClick: (ev) => { ev.stopPropagation(); openGroupMembersModal(ctx, g, ccy, allMembers); },
                   })),
                 parts.length ? h('span', { class: 'cell-sub' }, parts.join(' \u00b7 ')) : null);
             },
@@ -5115,7 +5207,7 @@ function groupsSection(ctx, s) {
           {
             key: 'usage', label: t('Usage & status'), align: 'num',
             render: (g) => {
-              const u = g.usage || aggregateInheritedUsage(g, s && s.users);
+              const u = g.usage || aggregateInheritedUsage(g, allMembers);
               const util = isNum(g.utilizationPct) ? g.utilizationPct / 100.0 : null;
               const statusTags = [];
               if (g.blocked) statusTags.push(badge(t('Blocked'), 'danger', { dot: true, size: 'sm' }));
@@ -5132,7 +5224,7 @@ function groupsSection(ctx, s) {
                 isNum(util) ? capUsageCell(util) : null);
             },
             value: (g) => {
-              const u = g.usage || aggregateInheritedUsage(g, s && s.users);
+              const u = g.usage || aggregateInheritedUsage(g, allMembers);
               return (u && isNum(u.estimatedCost) ? u.estimatedCost : 0);
             },
           },
@@ -5183,7 +5275,8 @@ function groupsSection(ctx, s) {
                   onClick: async () => {
                     if (!requireAdmin(t('Sync Google Group'))) return;
                     try {
-                      const sr = await api.post('/api/v1/governance/antigravity/groups/sync', { id: g.id });
+                      const sr = await postConfirmed('/api/v1/governance/antigravity/groups/sync', { id: g.id });
+                      if (!sr) return;
                       const sd = sr.data || {};
                       toast({
                         title: sd.synced ? t('Google Group synced') : t('Sync completed with notice'),
@@ -5192,7 +5285,7 @@ function groupsSection(ctx, s) {
                       });
                       refresh();
                     } catch (err) {
-                      toast({ title: t('Sync failed'), text: errorText(err), tone: 'danger' });
+                      toast(writeErrorToast(err, t('Sync failed')));
                     }
                   },
                 }) : null,
@@ -5216,7 +5309,7 @@ function groupsSection(ctx, s) {
         searchable: groups.length > 6,
         exportName: 'antigravity-groups',
         initialSort: { key: 'priority', dir: 'asc' },
-        onRowClick: (g) => openGroupMembersModal(ctx, g, ccy, s && s.users),
+        onRowClick: (g) => openGroupMembersModal(ctx, g, ccy, allMembers),
       });
     }
 
@@ -5246,7 +5339,7 @@ async function toggleGroupBlock(ctx, group, onDone) {
     title: unblock ? t('Unblock group {name}', { name: group.name }) : t('Block group {name}', { name: group.name }),
     message: unblock
       ? t('Removes the group-level block for {name} ({n} effective members). Individual user rules still apply.', { name: group.name, n: fmt.int(group.memberCount || 0) })
-      : t('Immediately blocks Antigravity access for all {n} effective members of {name} until unblocked.', { n: fmt.int(group.memberCount || 0), name: group.name }),
+      : t('Immediately denies the services of the cap policy to all {n} effective members of {name} until unblocked. Service accounts in the group are only alerted.', { n: fmt.int(group.memberCount || 0), name: group.name }),
     confirmLabel: unblock ? t('Unblock group') : t('Block group'),
     tone: unblock ? 'primary' : 'danger',
     requireText: unblock ? null : 'BLOCK',
@@ -5255,7 +5348,7 @@ async function toggleGroupBlock(ctx, group, onDone) {
   try {
     let res;
     if (!unblock && group.inherited && group.managed === false) {
-      res = await api.post('/api/v1/governance/antigravity/groups', {
+      res = await postConfirmed('/api/v1/governance/antigravity/groups', {
         update: false,
         id: group.id,
         name: group.name || group.id,
@@ -5265,7 +5358,32 @@ async function toggleGroupBlock(ctx, group, onDone) {
         capRule: { type: 'block', note: 'Blocked via console' },
       });
     } else {
-      res = await api.post('/api/v1/governance/antigravity/groups/action', { id: group.id, action: unblock ? 'unblock' : 'block' });
+      // Giving access back never waits for a question.
+      res = unblock ? await postAction('/api/v1/governance/antigravity/groups/action', { id: group.id, action: 'unblock' })
+        : await postConfirmed('/api/v1/governance/antigravity/groups/action', { id: group.id, action: 'block' });
+    }
+    if (!res) return;
+    const still = (res.data && res.data.stillBlocked) || [];
+    const checked = !res.data || res.data.stillBlockedChecked !== false;
+    const waiting = still.length > 0 && still.every((u) => u.source === 'unblock_pending');
+    if (unblock && (still.length || !checked)) {
+      const stillTitle = !still.length
+        ? t('Members may still be blocked')
+        : (waiting
+          ? (still.length === 1 ? t('1 member gets access back at the next run') : t('{n} members get access back at the next run', { n: fmt.int(still.length) }))
+          : (still.length === 1 ? t('1 member is still blocked') : t('{n} members are still blocked', { n: fmt.int(still.length) })));
+      openModal({
+        title: stillTitle,
+        subtitle: waiting ? t('The group block is lifted. The denial is still in place until the next enforcement run removes it.') : t('The group block is lifted. The table shows what still applies to each member.'),
+        body: (el) => append(el, [checked ? null : banner({ tone: 'warning', text: t('The current state could not be read, so members may be missing from this list.') }), dataTable({
+          columns: [
+            { key: 'email', label: t('User'), render: (u) => identityCell(u, null, { compact: true }), value: (u) => u.email },
+            { key: 'source', label: t('Blocked by'), render: (u) => stillBlockedBy(u.source), value: (u) => u.source || '' },
+            { key: 'when', label: t('When'), render: (u) => (u.when === 'next_run' ? t('At the next run') : t('Now')), value: (u) => u.when },
+          ],
+          rows: still, pageSize: 10, searchable: still.length > 8, onRowClick: (u) => openUserDrawer(u.uid, { email: u.email, onChanged: onDone }),
+        })]),
+      });
     }
     const recNote = reconciliationNote(res && res.data && res.data.reconciliation, res && res.data && res.data.run);
     toast({
@@ -5276,8 +5394,21 @@ async function toggleGroupBlock(ctx, group, onDone) {
     });
     if (onDone) onDone();
   } catch (err) {
-    toast({ title: t('Action refused'), text: errorText(err), tone: 'danger', timeout: 9000 });
+    toast(writeErrorToast(err, t('Action refused')));
   }
+}
+
+/** What still denies a member after a group unblock, from the source the Caps API names. */
+function stillBlockedBy(source) {
+  const [, kind, gid] = /^(group|limit of group|shared pool of group):(.*)$/.exec(source || '') || [];
+  if (kind === 'group') return t('Block of group {name}', { name: gid });
+  if (kind === 'limit of group') return t('Cap of group {name}', { name: gid });
+  if (kind === 'shared pool of group') return t('Shared pool of group {name}', { name: gid });
+  if (source === 'user_block') return t('Own block');
+  if (source === 'user_limit') return t('Own cap');
+  if (source === 'default_limit') return t('Default cap');
+  if (source === 'unblock_pending') return t('Unblock not applied yet');
+  return t('Unknown');
 }
 
 async function deleteGroupAction(ctx, group, onDone) {
@@ -5299,7 +5430,8 @@ async function deleteGroupAction(ctx, group, onDone) {
   });
   if (!ok) return;
   try {
-    const res = await api.post('/api/v1/governance/antigravity/groups/delete', { id: group.id });
+    const res = await postConfirmed('/api/v1/governance/antigravity/groups/delete', { id: group.id });
+    if (!res) return;
     const recNote = reconciliationNote(res && res.data && res.data.reconciliation, res && res.data && res.data.run);
     toast({
       title: isInherited ? t('Group reset to default policy') : t('Group deleted'),
@@ -5309,14 +5441,14 @@ async function deleteGroupAction(ctx, group, onDone) {
     });
     if (onDone) onDone();
   } catch (err) {
-    toast({ title: t('Delete failed'), text: errorText(err), tone: 'danger', timeout: 9000 });
+    toast(writeErrorToast(err, t('Delete failed')));
   }
 }
 
 async function openGroupModal(ctx, s, { existing = null, prefill = null, policy = null, iamGroups = [], onSaved = null } = {}) {
   const pol = policy || (s && s.policy) || {};
   const ccy = pol.currency || ccyOf(pol);
-  const allUsers = Array.isArray(s && s.users) ? s.users : [];
+  const allUsers = [...(Array.isArray(s && s.users) ? s.users : []), ...(Array.isArray(s && s.serviceAccounts) ? s.serviceAccounts : [])];
   const isInheritedIam = Boolean((existing && (existing.inherited || existing.googleGroup)) || (prefill && prefill.googleGroup));
   const isUpdate = Boolean(existing && existing.managed !== false);
   const initRule = existing && existing.capRule ? existing.capRule : null;
@@ -5467,6 +5599,7 @@ async function openGroupModal(ctx, s, { existing = null, prefill = null, policy 
       return h('label', { class: ['agy-member-item', isManual ? 'checked' : ''] },
         cb,
         h('span', { class: 'agy-member-email' }, em),
+        isAccount(u) ? h('span', { class: ['agy-user-tag', 'licensed'] }, t('Service account')) : null,
         u.hasUsage === false ? h('span', { class: ['agy-user-tag', 'unused'] }, t('Unused')) : null,
         isSynced ? h('span', { class: ['agy-user-tag', 'licensed'] }, t('Synced')) : null,
         ouLabel ? h('span', { class: 'cell-sub' }, ouLabel) : null);
@@ -5564,8 +5697,21 @@ async function openGroupModal(ctx, s, { existing = null, prefill = null, policy 
     h('summary', { class: 'period-advanced-summary' }, t('Per-project cap overrides (optional)')),
     h('div', { class: 'period-advanced-body' }, grpProjCapsEd.el));
 
+  // Caps API 1.9.0: what reaching the cap does, and what the rule does to the service accounts in the group.
+  const fine = Boolean((pol.features || (s && s.policy && s.policy.features) || (s && s.features) || {}).ruleActions);
+  let onLimit = (initRule && initRule.onLimit) || '';
+  let accountAction = (initRule && initRule.serviceAccountAction) || 'notify';
+  const onLimitSel = selectInput([{ value: '', label: t('Follow the enforcement mode') }, ...Object.entries(ON_LIMIT_LABELS).map(([value, label]) => ({ value, label: t(label) }))], onLimit, (v) => { onLimit = v; }, { 'aria-label': t('When the cap is reached') });
+  const accountActionSel = selectInput([
+    { value: 'notify', label: t('Alert only (recommended)') },
+    { value: 'skip', label: t('Leave them out of this rule') },
+    { value: 'block', label: t('Treat them like people (can stop applications)') },
+  ], accountAction, (v) => { accountAction = v; }, { 'aria-label': t('Service accounts in this group') });
+  const accountActionField = field({ label: t('Service accounts in this group'), help: t('Only accounts whose impact you confirm are blocked. Accounts that join later are only alerted.'), control: accountActionSel });
+
   const limitFields = h('div', { class: 'stack' },
     cmpPreviewHost,
+    fine ? field({ label: t('When the cap is reached'), control: onLimitSel }) : null,
     h('div', { class: 'cell-sub' }, t('Group caps reset on the cap policy schedule: {reset}', { reset: resetText(pol) })),
     h('div', { class: 'field-row' },
       field({ label: t('Pool mode'), control: poolSel }),
@@ -5609,6 +5755,7 @@ async function openGroupModal(ctx, s, { existing = null, prefill = null, policy 
     ruleNoteOnly.hidden = !(state.ruleMode === 'allow' || state.ruleMode === 'block');
     blockProjectsField.hidden = state.ruleMode !== 'block';
     servicesNote.hidden = state.ruleMode === 'none' || !initServices.length;
+    accountActionField.hidden = !fine || (state.ruleMode !== 'limit' && state.ruleMode !== 'block');
     if (state.ruleMode === 'limit') syncComparison();
   };
 
@@ -5647,6 +5794,7 @@ async function openGroupModal(ctx, s, { existing = null, prefill = null, policy 
         field({ label: t('Policy action'), control: ruleModeSel }),
         servicesNote,
         limitFields,
+        accountActionField,
         blockProjectsField,
         ruleNoteOnly)),
     err,
@@ -5671,8 +5819,10 @@ async function openGroupModal(ctx, s, { existing = null, prefill = null, policy 
         field({ label: t('Policy action'), control: ruleModeSel }),
         servicesNote,
         limitFields,
+        accountActionField,
         blockProjectsField,
         ruleNoteOnly)),
+    h('p', { class: 'cell-sub' }, t('Changes to members and priority are saved without an impact check. Adding someone to a group with a cap can suspend them at the next run.')),
     err,
   ];
 
@@ -5731,6 +5881,7 @@ async function openGroupModal(ctx, s, { existing = null, prefill = null, policy 
         scope: state.scope || null,
         projectCaps: pCapsRes.value || null,
         note: ruleNoteIn.value.trim(),
+        ...(fine ? { onLimit: onLimit || null, serviceAccountAction: accountAction } : {}),
       };
     } else if (state.ruleMode === 'allow' || state.ruleMode === 'block') {
       const altNote = ruleNoteOnly.querySelector('input');
@@ -5738,6 +5889,7 @@ async function openGroupModal(ctx, s, { existing = null, prefill = null, policy 
       if (state.ruleMode === 'block') {
         // Always sent (an empty list clears the project scope); absent fields are kept as stored by the server.
         capRule.projects = parseProjectList(blockProjectsIn.value);
+        if (fine) capRule.serviceAccountAction = accountAction;
       }
     }
 
@@ -5755,7 +5907,19 @@ async function openGroupModal(ctx, s, { existing = null, prefill = null, policy 
 
     setBusy(saveBtn, true, t('Saving'));
     try {
-      const res = await api.post('/api/v1/governance/antigravity/groups', payload);
+      let res = await postConfirmed('/api/v1/governance/antigravity/groups', payload);
+      if (!res) { setBusy(saveBtn, false); return; }
+      const pending = res.data && res.data.rulePending;
+      let capMissing = Boolean(pending);
+      if (pending && pending.preview.token && await confirmPending(pending)) {
+        const again = await postConfirmed('/api/v1/governance/antigravity/groups', { update: true, id: gid, capRule, previewToken: pending.preview.token, confirmServiceAccountImpact: Boolean(pending.preview.confirmation) || undefined });
+        if (again) { res = again; capMissing = false; }
+      } else if (pending && !pending.preview.token) {
+        await confirmPending(pending);
+      }
+      if (capMissing) toast({ title: t('The group is saved, its cap is not'), text: name, tone: 'warning', timeout: 9000 });
+      const sa = res.data && res.data.serviceAccounts;
+      if (sa && sa.unconfirmed.length) toast({ title: t('These service accounts only get an alert'), text: t('{list} joined without a confirmation, so the group does not block them.', { list: sa.unconfirmed.join(', ') }), tone: 'warning', timeout: 12000 });
       const run = res && res.data && res.data.run;
       const note = reconciliationNote(res && res.data && res.data.reconciliation, run);
       toast({
@@ -5832,7 +5996,8 @@ async function openBulkAssignGroupModal(ctx, s, emails, onDone) {
     err.textContent = '';
     setBusy(applyBtn, true, t('Saving'));
     try {
-      const res = await api.post('/api/v1/governance/antigravity/bulk-action', { action, groupId: selectedGid, emails });
+      const res = await postConfirmed('/api/v1/governance/antigravity/bulk-action', { action, groupId: selectedGid, emails });
+      if (!res) { setBusy(applyBtn, false); return; }
       const run = res && res.data && res.data.run;
       toast({
         title: action === 'add_to_group' ? t('Users added to group') : t('Users removed from group'),
@@ -5900,7 +6065,7 @@ async function openBulkCapModal(ctx, s, emails, onDone) {
     }
     setBusy(applyBtn, true, t('Applying'));
     try {
-      const res = await api.post('/api/v1/governance/antigravity/bulk-action', {
+      const res = await postAction('/api/v1/governance/antigravity/bulk-action', {
         action: 'limit', emails, scope, costCap, tokenCap, requestCap, note: noteIn.value.trim(),
       });
       const results = (res.data && res.data.results) || [];
@@ -5925,8 +6090,8 @@ async function openBulkCapModal(ctx, s, emails, onDone) {
 
 async function runBulkSimpleAction(ctx, s, emails, action, onDone) {
   const labels = {
-    allow: { title: t('Allow {n} users', { n: fmt.int(emails.length) }), msg: t('Adds an allow rule and restores Antigravity access for all {n} selected users.', { n: fmt.int(emails.length) }), confirm: t('Allow'), tone: 'primary', reqText: null },
-    block: { title: t('Block {n} users', { n: fmt.int(emails.length) }), msg: t('Immediately blocks Antigravity access (deny policy) for {n} selected users. Dashboard administrators and your own account are skipped.', { n: fmt.int(emails.length) }), confirm: t('Block'), tone: 'danger', reqText: 'BLOCK' },
+    allow: { title: t('Allow {n} users', { n: fmt.int(emails.length) }), msg: t('Adds an allow rule and restores access for all {n} selected users.', { n: fmt.int(emails.length) }), confirm: t('Allow'), tone: 'primary', reqText: null },
+    block: { title: t('Block {n} users', { n: fmt.int(emails.length) }), msg: t('Immediately denies the services of the cap policy to {n} selected users. Dashboard administrators, your own account and service accounts are skipped.', { n: fmt.int(emails.length) }), confirm: t('Block'), tone: 'danger', reqText: 'BLOCK' },
     clear_rule: { title: t('Clear individual rules for {n} users', { n: fmt.int(emails.length) }), msg: t('Removes individual exception rules for {n} selected users so they fall back to their priority group or global default policy.', { n: fmt.int(emails.length) }), confirm: t('Clear rules'), tone: 'danger', reqText: null },
   };
   const spec = labels[action];
@@ -5941,7 +6106,7 @@ async function runBulkSimpleAction(ctx, s, emails, action, onDone) {
   });
   if (!ok) return;
   try {
-    const res = await api.post('/api/v1/governance/antigravity/bulk-action', { action, emails });
+    const res = await postAction('/api/v1/governance/antigravity/bulk-action', { action, emails });
     const results = (res.data && res.data.results) || [];
     const done = results.filter((r) => r.status === 'applied').length;
     const other = results.filter((r) => r.status !== 'applied');
@@ -5955,7 +6120,7 @@ async function runBulkSimpleAction(ctx, s, emails, action, onDone) {
     scheduleJobRefresh(ctx, run);
     if (onDone) onDone();
   } catch (err) {
-    toast({ title: t('Action refused'), text: errorText(err), tone: 'danger', timeout: 9000 });
+    toast(writeErrorToast(err, t('Action refused')));
   }
 }
 
@@ -6387,6 +6552,10 @@ function normalizeProjectCapItem(raw, defaultCcy) {
     topModels,
     users,
     groups,
+    noIdentity: p.noIdentity || null,
+    unmeteredRequests: p.unmeteredRequests || null,
+    serviceAccounts: p.serviceAccounts || null,
+    exemptIdentities: Array.isArray(p.exemptIdentities) ? p.exemptIdentities : [],
     updatedAt: p.updatedAt || null,
   };
 }
@@ -6396,6 +6565,10 @@ function resolveProjectDrilldown(p, s, singleProject = false) {
   const pid = String((p && p.projectId) || '').trim().toLowerCase();
   const statusUsers = Array.isArray(s && s.users) ? s.users : [];
   const groupsItems = Array.isArray(s && s.groupsSummary && s.groupsSummary.items) ? s.groupsSummary.items : [];
+  const accountByEmail = new Map(((s && s.serviceAccounts) || []).map((u) => [u.email, u]));
+  const accountFlags = (u) => (u ? { protected: u.protected, protectedReason: u.protectedReason, onLimit: u.onLimit } : {});
+  const incomplete = new Map(statusUsers.concat((s && s.serviceAccounts) || []).filter((u) => u.unmeteredRequests).map((u) => [u.email, u.unmeteredRequests]));
+  const flagsOf = (em) => ({ ...accountFlags(accountByEmail.get(em)), unmeteredRequests: incomplete.get(em) || null });
   const userByEmail = new Map();
   statusUsers.forEach((u) => {
     const em = String((u && u.email) || '').trim().toLowerCase();
@@ -6428,6 +6601,9 @@ function resolveProjectDrilldown(p, s, singleProject = false) {
       return {
         uid: u.uid || (su && su.uid) || null,
         email: em || u.email || '',
+        principalType: u.principalType || null,
+        ...flagsOf(em),
+        ...(u.protected ? { protected: true, protectedReason: u.protectedReason } : {}),
         tokens: Number(u.tokens || 0),
         requests: Number(u.requests || 0),
         cost,
@@ -6466,6 +6642,9 @@ function resolveProjectDrilldown(p, s, singleProject = false) {
         return {
           uid: (gu && gu.uid) || (su && su.uid) || null,
           email: em,
+          principalType: (gu && gu.principalType) || null,
+          ...flagsOf(em),
+          ...(gu && gu.protected ? { protected: true, protectedReason: gu.protectedReason } : {}),
           spent: spentVal,
           tokens: Number((gu && gu.tokens) || 0),
           requests: Number((gu && gu.requests) || 0),
@@ -6502,6 +6681,32 @@ function resolveProjectDrilldown(p, s, singleProject = false) {
   groups.sort((a, b) => (b.spent - a.spent) || (b.tokens - a.tokens));
 
   return { topModels, groups, users };
+}
+
+/** Usage whose logs name no caller, for example calls with an API key: no personal cap can stop it. */
+function noIdentityNote(p, ccy) {
+  const n = p.noIdentity;
+  if (!n) return null;
+  const el = banner({
+    tone: 'info',
+    title: t('No identity: {v} \u00b7 {n} requests', { v: money(n.cost || 0, ccy), n: fmt.int(n.requests) }),
+    text: t('These calls name no person or service account (for example API keys), so no personal cap can stop them. Use the project cap to limit them.'),
+  });
+  el.setAttribute('data-testid', 'no-identity');
+  return el;
+}
+
+/** What the project hard cap does to service accounts, and what the identities it never stops have spent. */
+function projectAccountsNote(p, ccy, users) {
+  if (!p.hasCap || p.action === 'notify') return null;
+  const accounts = stoppedByCap(users, p.serviceAccounts, p.exemptIdentities);
+  const parts = [];
+  if (p.serviceAccounts === 'exempt') parts.push(h('p', null, t('Your service accounts and agents keep running when this cap is reached.')));
+  if (accounts.length) parts.push(h('p', null, t('When this cap is reached, these service accounts and agents stop as well: {list}', { list: accounts.join(', ') })));
+  if (p.exemptIdentities.length) {
+    parts.push(h('p', null, t('Not stopped by this cap, spent this period: {list}', { list: p.exemptIdentities.map((e) => `${e.email} (${isNum(e.spent) ? money(e.spent, e.currency || ccy) : t('Unknown')})`).join(', ') })));
+  }
+  return parts.length ? banner({ tone: p.serviceAccounts === 'exempt' ? 'info' : 'warning', title: t('Service accounts and this cap'), text: h('div', null, parts) }) : null;
 }
 
 /** Hierarchical Project Drill-Down Modal: By model, By group (expandable to members), By user. */
@@ -6545,9 +6750,9 @@ function openProjectDrilldownModal(ctx, p, ccy, s, activeRange = null, singlePro
 
   let m = null;
   const openUser = (uid, email) => {
-    if (!uid && !email) return;
+    if (!uid || isAgentIdentity(email)) return;
     if (m) m.close();
-    openUserDrawer(uid || email, { email, range: drawerRange, scope: 'antigravity', onChanged: () => ctx.rerender() });
+    openUserDrawer(uid, { email, range: drawerRange, scope: 'antigravity', onChanged: () => ctx.rerender() });
   };
 
   const renderModelsTab = () => {
@@ -6590,7 +6795,7 @@ function openProjectDrilldownModal(ctx, p, ccy, s, activeRange = null, singlePro
             onclick: () => openUser(gu.uid, gu.email),
           },
           h('div', { class: 'ag-drill-member-left' },
-            userCell(gu.email, null, { compact: true }),
+            identityCell(gu, null, { compact: true }),
             gu.models && gu.models.length ? compactModelPills(gu.models, ccy, 3) : null),
           h('div', { class: 'ag-drill-member-right' },
             gu.tokens > 0 ? h('span', { class: 'cell-sub tabular' }, fmt.compact(gu.tokens)) : null,
@@ -6603,7 +6808,7 @@ function openProjectDrilldownModal(ctx, p, ccy, s, activeRange = null, singlePro
 
   const renderUsersTab = () => {
     if (!users.length) {
-      mount(subHost, emptyState({
+      mount(subHost, unmeteredNote(p), noIdentityNote(p, ccy), emptyState({
         icon: 'user',
         compact: true,
         title: t('No user activity recorded in this project'),
@@ -6611,11 +6816,11 @@ function openProjectDrilldownModal(ctx, p, ccy, s, activeRange = null, singlePro
       return;
     }
     const totCost = users.reduce((acc, u) => acc + (u.cost || 0), 0);
-    mount(subHost, dataTable({
+    mount(subHost, unmeteredNote(p), noIdentityNote(p, ccy), dataTable({
       columns: [
         {
           key: 'email', label: t('User'),
-          render: (u) => userCell(u.email, u.groups && u.groups.length ? u.groups.join(', ') : null, { compact: true }),
+          render: (u) => identityCell(u, u.groups && u.groups.length ? u.groups.join(', ') : null, { compact: true }),
           value: (u) => u.email || '',
         },
         {
@@ -6668,7 +6873,12 @@ function openProjectDrilldownModal(ctx, p, ccy, s, activeRange = null, singlePro
     title: t('Project details: {id}', { id: p.projectId }),
     subtitle: p.role === 'hub' ? t('Hub project · model, group & user spend breakdown') : t('Spoke project · model, group & user spend breakdown'),
     wide: true,
-    body: (el) => append(el, [summaryHero, drillTabs, subHost]),
+    body: (el) => append(el, [
+      summaryHero,
+      h('p', { class: 'cell-sub' }, t('The project cap counts all usage of {services} in this project this month. A personal cap counts one identity over its own period, and only the services of the cap policy ({personal}). The two amounts can differ.', {
+        services: p.services.length ? p.services.map(shortServiceName).join(', ') : t('every AI service'), personal: serviceNames(((s && s.policy) || {}).meteredServices || ['antigravity']),
+      })),
+      projectAccountsNote(p, ccy, users), drillTabs, subHost]),
     footer: (el) => append(el, [button({ label: t('Close'), variant: 'primary', onClick: () => m.close() })]),
   });
 }
@@ -6771,8 +6981,9 @@ function projectCapsTabSection(ctx, s) {
     icon: 'plus',
     size: 'sm',
     variant: 'primary',
-    onClick: () => openProjectCapModal(ctx, null, fallbackCcy, () => fetchProjects()),
+    onClick: () => openProjectCapModal(ctx, null, fallbackCcy, () => fetchProjects(), capOptions),
   }) : null;
+  let capOptions = {};
 
   const rangeToolbar = h('div', { class: 'ag-proj-toolbar' },
     h('div', { class: 'row wrap' }, projRangeSeg, projDateBar),
@@ -6781,7 +6992,7 @@ function projectCapsTabSection(ctx, s) {
   root.append(agHowItWorks({
     iconName: 'shield',
     title: t('Project hard caps'),
-    text: t('When total project AI spend exceeds the monthly hard cap, IAM Deny v2 pauses AI APIs automatically; set caps, lift pauses, or drill down by model, group & user.'),
+    text: t('When the counted AI spend of a project exceeds the monthly hard cap, IAM Deny v2 pauses its AI APIs automatically. Calls without a token count are not included. Set caps, lift pauses, or drill down by model, group and user.'),
     steps: [
       t('Spend is metered per project from logs \u00d7 official SKU prices'),
       t('Compared against the monthly hard cap every few minutes'),
@@ -6807,6 +7018,7 @@ function projectCapsTabSection(ctx, s) {
     const ccy = d.currency || fallbackCcy || 'USD';
     const notice = warningsNotice(res && res.meta && res.meta.warnings);
     const items = (Array.isArray(d.projects) ? d.projects : []).map((x) => normalizeProjectCapItem(x, ccy)).filter((x) => x.projectId);
+    capOptions = { accountChoice: Boolean(d.accountChoice), accountsTracked: d.accountsTracked !== false, projects: items };
     const sum = d.summary && typeof d.summary === 'object' ? d.summary : {};
     const activeRng = activeRangeObj();
     const totalCount = isNum(sum.total) ? sum.total : items.length;
@@ -6897,7 +7109,7 @@ function projectCapsTabSection(ctx, s) {
         h('span', { class: 'ag-empty-sub' }, t('Connect projects to the Caps API or set a monthly project hard cap directly using the button above.')),
         admin ? button({
           label: t('Set project cap'), icon: 'plus', size: 'sm', variant: 'primary',
-          onClick: () => openProjectCapModal(ctx, null, ccy, () => fetchProjects()),
+          onClick: () => openProjectCapModal(ctx, null, ccy, () => fetchProjects(), capOptions),
         }) : null);
     } else {
       const singleProject = items.length === 1;
@@ -6936,7 +7148,7 @@ function projectCapsTabSection(ctx, s) {
           actions.push(button({
             label: p.hasCap ? t('Edit cap') : t('Set cap'), icon: p.hasCap ? 'edit' : 'plus', size: 'xs',
             variant: p.hasCap || isPaused ? 'ghost' : 'primary',
-            onClick: () => openProjectCapModal(ctx, p, pCcy, () => fetchProjects()),
+            onClick: () => openProjectCapModal(ctx, p, pCcy, () => fetchProjects(), capOptions),
           }));
           if (p.hasCap) {
             actions.push(button({
@@ -7025,7 +7237,7 @@ function projectCapsTabSection(ctx, s) {
   return root;
 }
 
-function openProjectCapModal(ctx, proj, defaultCcy, onDone) {
+function openProjectCapModal(ctx, proj, defaultCcy, onDone, { accountChoice = false, accountsTracked = true, projects = [] } = {}) {
   if (!requireAdmin(proj && proj.hasCap ? t('Edit project hard cap') : t('Set project hard cap'))) return;
   const isEdit = Boolean(proj && proj.projectId);
   const ccyInit = (proj && proj.currency) || defaultCcy || 'USD';
@@ -7072,12 +7284,32 @@ function openProjectCapModal(ctx, proj, defaultCcy, onDone) {
       meta.api ? h('span', { class: 'cell-sub cell-mono' }, meta.api) : null);
   }));
 
+  // The administrator decides whether applications stop too; nothing is preselected for a new cap.
+  let accounts = (proj && proj.hasCap && proj.serviceAccounts) || null;
+  const accountsHost = h('div', { class: 'cell-sub' });
+  const syncAccounts = () => {
+    const hit = projects.find((x) => x.projectId === projIn.value.trim()) || (isEdit ? proj : null);
+    const list = stoppedByCap(hit && hit.users, accounts, (hit && hit.exemptIdentities) || []);
+    accountsHost.textContent = list.length
+      ? t('Service accounts and agents that used this project this month and would stop: {list}', { list: list.join(', ') })
+      : (accounts === 'exempt' ? '' : !accountsTracked ? t('It is not known which service accounts use this project, because the Caps API does not track them. All of them would stop.') : t('No service account used this project this month, as far as the logs show.'));
+  };
+  const accountName = `ag-pcap-sa-${Date.now()}`;
+  const accountRadios = [['exempt', t('Keep service accounts running'), t('Only people stop. Your service accounts and agents keep running and spending. Not tested: service accounts from outside your organization, and agents of another project. They may stop.')],
+    ['block', t('Stop service accounts too'), t('Applications and agents that use a service account or an agent identity stop as well. Agents on Agent Engine with default settings keep running.')]].map(([value, label, desc]) => {
+    const radio = h('input', { type: 'radio', name: accountName, value, checked: accounts === value ? true : null });
+    radio.addEventListener('change', () => { if (radio.checked) { accounts = value; syncAccounts(); } });
+    return h('label', { class: 'wb-pick' }, radio, h('span', { class: 'wb-pick-text' }, h('span', { class: 'wb-pick-name' }, label), h('span', { class: 'wb-pick-what' }, desc)));
+  });
+  projIn.addEventListener('input', syncAccounts);
+  syncAccounts();
+
   const err = h('div', { class: 'field-error', role: 'alert' });
   const saveBtn = button({ label: t('Save hard cap'), variant: 'primary' });
 
   const m = openModal({
     title: isEdit ? t('Project hard cap: {id}', { id: proj.projectId }) : t('Set project hard cap'),
-    subtitle: t('When total monthly AI spend in this project exceeds the hard cap, IAM Deny v2 pauses AI API usage until reset or lifted.'),
+    subtitle: t('When the counted AI spend of this project in a month exceeds the hard cap, IAM Deny v2 pauses AI API usage until reset or lifted.'),
     body: (el) => append(el, [
       field({ label: t('Project ID'), control: projIn }),
       datalist,
@@ -7085,6 +7317,7 @@ function openProjectCapModal(ctx, proj, defaultCcy, onDone) {
         field({ label: t('Monthly hard cap'), control: amtIn }),
         field({ label: t('Currency'), control: ccySel })),
       field({ label: t('Protected AI services'), control: svcGrid, hint: t('Select the AI APIs blocked if this project hits its monthly hard cap.') }),
+      accountChoice ? field({ label: t('Service accounts when the cap is reached'), control: h('div', { class: 'stack-sm' }, h('div', { class: 'wb-pick-list', role: 'radiogroup', 'aria-label': t('Service accounts when the cap is reached') }, accountRadios), accountsHost) }) : null,
       err,
     ]),
     footer: (el) => append(el, [button({ label: t('Cancel'), onClick: () => m.close() }), saveBtn]),
@@ -7111,9 +7344,16 @@ function openProjectCapModal(ctx, proj, defaultCcy, onDone) {
       err.textContent = t('Select at least one AI service to protect.');
       return;
     }
+    if (accountChoice && !accounts) {
+      err.textContent = t('Choose what happens to service accounts when the cap is reached.');
+      return;
+    }
     setBusy(saveBtn, true, t('Saving'));
     try {
-      await api.post('/api/v1/governance/antigravity/project-caps', { projectId, amount, currency, services });
+      const saved = await postConfirmed('/api/v1/governance/antigravity/project-caps', {
+        projectId, amount, currency, services, ...(accountChoice ? { serviceAccounts: accounts } : {}),
+      });
+      if (!saved) { setBusy(saveBtn, false); return; }
       toast({ title: t('Project hard cap saved'), text: `${projectId} \u00b7 ${fmt.currency(amount, currency)}`, tone: 'success' });
       m.close();
       if (onDone) onDone();
@@ -7134,11 +7374,11 @@ async function confirmLiftProjectCap(proj, onDone) {
   });
   if (!ok) return;
   try {
-    await api.post('/api/v1/governance/antigravity/project-caps/lift', { projectId: proj.projectId, reason: 'Admin lift from AI Control Plane' });
+    await postAction('/api/v1/governance/antigravity/project-caps/lift', { projectId: proj.projectId, reason: 'Admin lift from AI Control Plane' });
     toast({ title: t('Project block lifted'), text: proj.projectId, tone: 'success' });
     if (onDone) onDone();
   } catch (err) {
-    toast({ title: t('Lift failed'), text: errorText(err), tone: 'danger', timeout: 9000 });
+    toast(writeErrorToast(err, t('Lift failed')));
   }
 }
 
@@ -7152,11 +7392,11 @@ async function confirmDeleteProjectCap(proj, onDone) {
   });
   if (!ok) return;
   try {
-    await api.post('/api/v1/governance/antigravity/project-caps/delete', { projectId: proj.projectId });
+    if (!await postConfirmed('/api/v1/governance/antigravity/project-caps/delete', { projectId: proj.projectId })) return;
     toast({ title: t('Project hard cap deleted'), text: proj.projectId, tone: 'success' });
     if (onDone) onDone();
   } catch (err) {
-    toast({ title: t('Delete failed'), text: errorText(err), tone: 'danger', timeout: 9000 });
+    toast(writeErrorToast(err, t('Delete failed')));
   }
 }
 

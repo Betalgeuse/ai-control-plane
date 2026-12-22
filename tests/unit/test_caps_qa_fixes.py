@@ -82,10 +82,12 @@ class TargetResolutionTest(CapsWriteBase):
         self.assertIn("workforcepools/acme-pool/subject/dana@acme.example", put[1].lower())
 
     def test_service_accounts_and_garbage_are_refused(self):
-        for email in ("robot@proj.iam.gserviceaccount.com", "not-an-email", 42):
+        # This fake is a Caps API without service account support (older than 1.9.0): the refusal says so.
+        for email, code in (("robot@proj.iam.gserviceaccount.com", "caps_upgrade_required"),
+                            ("not-an-email", "bad_request"), (42, "bad_request")):
             with self.assertRaises(ApiError) as err:
                 caps_governance.exception_save(self.ctx(body={"email": email, "type": "allow"}))
-            self.assertEqual(err.exception.code, "bad_request", email)
+            self.assertEqual(err.exception.code, code, email)
         self.assertEqual(self.state.writes, [])
 
     def test_exception_delete_by_uid(self):

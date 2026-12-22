@@ -15,7 +15,7 @@ import time
 from dataclasses import dataclass
 
 from .httpkit import ApiError
-from .identity import mask_workforce_in_text
+from .identity import SERVICE_ACCOUNT, mask_workforce_in_text, parse as parse_principal
 
 LOG = logging.getLogger("controlplane.security")
 
@@ -505,7 +505,8 @@ def uid_for(email):
 
 
 def is_service_account(principal):
-    return isinstance(principal, str) and principal.lower().endswith(".gserviceaccount.com")
+    found = parse_principal(principal)
+    return found is not None and found.kind == SERVICE_ACCOUNT
 
 
 def is_human(principal):
@@ -662,12 +663,25 @@ def guest_scrub_text(text, terms=()):
 
 
 def guest_scrub(payload, terms=()):
-    """Deep copy of an API payload for a guest with identifiers removed from every string value (dict keys,
-    numbers and the CSRF token are kept). Viewer masking runs first; this adds whole e-mail domains, the
-    configured terms (security.guest_redact_terms), billing account IDs and 12-digit project numbers."""
+    """Deep copy of an API payload for a guest with identifiers removed from every string value and from dict keys
+    that carry emails, project IDs or redacted terms (schema keys, numbers and the CSRF token are kept). Viewer
+    masking runs first; this adds whole e-mail domains, the configured terms (security.guest_redact_terms), billing
+    account IDs and 12-digit project numbers."""
     def walk(node):
         if isinstance(node, dict):
-            return {k: (v if k in GUEST_VERBATIM_KEYS else walk(v)) for k, v in node.items()}
+            out = {}
+            for k, v in node.items():
+                if k in GUEST_VERBATIM_KEYS:
+                    out[k] = v
+                    continue
+                sk = guest_scrub_text(k, terms) if isinstance(k, str) else k
+                if sk in out and isinstance(sk, str):
+                    i = 2
+                    while "%s (%d)" % (sk, i) in out:
+                        i += 1
+                    sk = "%s (%d)" % (sk, i)
+                out[sk] = walk(v)
+            return out
         if isinstance(node, (list, tuple)):
             return [walk(v) for v in node]
         if isinstance(node, str):

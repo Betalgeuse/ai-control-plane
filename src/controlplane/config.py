@@ -234,11 +234,20 @@ DEFAULTS = {
             # Id of the deny policy the retired local engine wrote ("ai-control-plane-caps"): the enforcement card
             # checks that none is left at the recorded attachment points (scripts/acp_freeze_enforcement.sh removes it).
             "deny_policy_id": "ai-control-plane-caps",
+            # Services whose usage counts toward a cap and that are denied when a cap is reached (synced to the Caps API
+            # policy as metered_surfaces and default_block_services). At least one stays selected.
+            "deny_antigravity": True,
             # Also deny the Gemini Enterprise assistant (discoveryengine assistants.assist) to suspended people.
             "deny_ge_app": False,
             # Also deny Gemini Platform model calls (aiplatform endpoints.predict) to suspended people: Antigravity
             # signed in with Application Default Credentials or pay-as-you-go calls Gemini Platform directly.
             "deny_agent_platform": False,
+            # Default caps and service accounts (Caps API 1.9.0+): explicit_only = a service account is capped only by
+            # its own or a group rule; inherit = the default caps apply to it as well. Empty = as set in the Caps API.
+            "service_account_caps": "",
+            # Also deny Gemini Platform batch prediction jobs to suspended identities (Caps API 1.9.0+): "on" or "off".
+            # Batch jobs use another permission than online calls. Empty = as set in the Caps API.
+            "block_batch_prediction": "",
             # G7 surge guard: when one run would newly suspend at least surge_guard_min people and at least
             # surge_guard_ratio of the population, the run suspends nobody and asks for a manual review.
             "surge_guard_min": 10,
@@ -359,7 +368,7 @@ DEFAULTS = {
     "caps_api": {
         "base_url": "",
         "read_timeout_seconds": 15,
-        "write_timeout_seconds": 60,
+        "write_timeout_seconds": 180,
         "max_retries": 2,
         "cache_ttl_seconds": 60,
         "stale_ttl_seconds": 3600,
@@ -969,8 +978,11 @@ VALIDATORS = {
     "governance.antigravity.deny_attachment": _enum("projects", "scope", "auto"),
     "governance.antigravity.deny_policy_id": _regex(DENY_POLICY_ID_RE, "deny policy id starting with "
                                                                       "'ai-control-plane-'"),
+    "governance.antigravity.deny_antigravity": _bool,
     "governance.antigravity.deny_ge_app": _bool,
     "governance.antigravity.deny_agent_platform": _bool,
+    "governance.antigravity.service_account_caps": _enum("", "explicit_only", "inherit"),
+    "governance.antigravity.block_batch_prediction": _enum("", "on", "off"),
     "governance.antigravity.surge_guard_min": _int(1, 100000),
     "governance.antigravity.surge_guard_ratio": _float(0.01, 1.0),
     "governance.antigravity.spend_caps": _bool,

@@ -78,10 +78,25 @@ export function reveal(el, index = 0) {
 
 const BLOCK_RE = /(^|_)(block|disallow|suspend|deny)$/;
 const UNBLOCK_RE = /(unblock|allow|restore|lift|release)/;
+const SA_RE = /^[^\s:/@]+@[a-z0-9.-]+\.gserviceaccount\.com$/i;
 
-function classify(path, body) {
+function userScope(target) {
+  return SA_RE.test(String(target || '').trim()) ? 'service_account' : 'user';
+}
+
+function isNonBlockingCap(body) {
+  const onLimit = String(
+    body.onLimit || body.on_limit
+    || (body.capRule && (body.capRule.onLimit || body.capRule.on_limit))
+    || '',
+  ).toLowerCase();
+  return onLimit === 'notify' || onLimit === 'review';
+}
+
+function classify(path, body, data) {
   const p = String(path || '');
   const b = body || {};
+  const d = data || {};
   const action = String(b.action || '').toLowerCase();
   if (!p.includes('/governance/antigravity/')) return null;
   if (p.endsWith('/project-caps/lift')) return { kind: 'unblock', scope: 'project', target: b.projectId };
@@ -90,22 +105,28 @@ function classify(path, body) {
   if (p.endsWith('/user-action') || p.endsWith('/bulk-action') || p.endsWith('/groups/action')) {
     const n = Array.isArray(b.emails) ? b.emails.length : 0;
     const target = n ? t('{n} users', { n }) : (b.email || b.id || null);
-    const sc = p.endsWith('/groups/action') ? 'group' : 'user';
-    if (action === 'limit') return { kind: 'cap', scope: sc, target };
+    const sc = p.endsWith('/groups/action') ? 'group' : (n ? 'user' : userScope(target));
+    if (action === 'limit') return isNonBlockingCap(b) ? null : { kind: 'cap', scope: sc, target };
     if (action === 'clear_rule') return { kind: 'release', scope: sc, target };
     if (action === 'disallow' || BLOCK_RE.test(action)) return { kind: 'block', scope: sc, target };
-    if (UNBLOCK_RE.test(action)) return { kind: 'unblock', scope: sc, target };
+    if (UNBLOCK_RE.test(action)) {
+      if (p.endsWith('/groups/action') && ((Array.isArray(d.stillBlocked) && d.stillBlocked.length > 0) || d.stillBlockedChecked === false)) {
+        return null;
+      }
+      return { kind: 'unblock', scope: sc, target };
+    }
     return null;
   }
   if (p.endsWith('/exceptions')) {
     const kind = String(b.type || b.kind || '').toLowerCase();
-    if (kind === 'block') return { kind: 'block', scope: 'user', target: b.email };
-    if (kind === 'allow') return { kind: 'unblock', scope: 'user', target: b.email };
-    if (kind === 'limit') return { kind: 'cap', scope: 'user', target: b.email };
+    const sc = userScope(b.email);
+    if (kind === 'block') return { kind: 'block', scope: sc, target: b.email };
+    if (kind === 'allow') return { kind: 'unblock', scope: sc, target: b.email };
+    if (kind === 'limit') return isNonBlockingCap(b) ? null : { kind: 'cap', scope: sc, target: b.email };
     return null;
   }
-  if (p.endsWith('/exceptions/delete')) return { kind: 'release', scope: 'user', target: b.email };
-  if (p.endsWith('/groups/cap')) return { kind: 'cap', scope: 'group', target: b.id || b.groupId };
+  if (p.endsWith('/exceptions/delete')) return { kind: 'release', scope: userScope(b.email), target: b.email };
+  if (p.endsWith('/groups/cap')) return isNonBlockingCap(b) ? null : { kind: 'cap', scope: 'group', target: b.id || b.groupId };
   return null;
 }
 
@@ -133,7 +154,8 @@ export function enforcementFx({ kind, scope, target }) {
     document.body.append(fxHost);
   }
   const [title, sub] = FX_TEXT[kind] || FX_TEXT.cap;
-  const scopeLabel = scope === 'project' ? t('Project') : (scope === 'group' ? t('Group') : t('User'));
+  const scopeLabel = scope === 'project' ? t('Project')
+    : (scope === 'group' ? t('Group') : (scope === 'service_account' ? t('Service account') : t('User')));
   const card = h('div', { class: ['fx-card', `fx-${kind}`], role: 'status' },
     h('div', { class: 'fx-badge' }, h('span', { class: 'fx-ring' }), lockIcon(kind === 'unblock' || kind === 'release')),
     h('div', { class: 'fx-text' },
@@ -153,7 +175,7 @@ export function enforcementFx({ kind, scope, target }) {
 if (typeof window !== 'undefined') {
   window.addEventListener('cp:api-write', (ev) => {
     const d = ev.detail || {};
-    const info = classify(d.path, d.body);
+    const info = classify(d.path, d.body, d.data);
     if (info) enforcementFx(info);
   });
 }

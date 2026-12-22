@@ -15,9 +15,10 @@ import {
   errorState, skeleton, confirmDialog, emptyState, dataTable, openDrawer, alertPermissionRequired, requireAdmin, codeBlock,
   segmented, openModal, listCell, warningsNotice, openPopover, menuItem, infoTip,
 } from '../core/components.js';
-import { errorText, serverText } from '../core/messages.js';
+import { errorText, serverText, writeErrorToast } from '../core/messages.js';
 import { fxRateText, fxSourceLabel, pricingSyncText } from './finops.js';
 import { openCapsOnboardingModal } from './_shared.js';
+import { saveGovernance } from './_accounts.js';
 
 const TABS = [
   ['general', 'General', 'grid'],
@@ -393,10 +394,16 @@ function sectionForm(ctx, { title, subtitle, section, data, fields, editable, ex
       const ok = await confirmDialog({ title: t('Apply workspace change'), message: t('Data source and access settings affect every user and every module. Continue?'), confirmLabel: t('Apply') });
       if (!ok) return;
     }
-    if (confirm && !(await confirm(values))) return;
+    if (confirm && section !== 'governance' && !(await confirm(values))) return;
     setBusy(save, true, t('Saving'));
     try {
-      await api.post('/api/v1/settings', { section, values });
+      if (section === 'governance') {
+        // The same check as the policy editor: the administrator sees who the change would suspend before it is saved.
+        const res = await saveGovernance({ ...values }, { plainConfirm: confirm ? () => confirm(values) : null });
+        if (!res) { setBusy(save, false); return; }
+      } else {
+        await api.post('/api/v1/settings', { section, values });
+      }
       toast({ title: t('Settings saved'), tone: 'success' });
       await afterSave(ctx);
     } catch (e) {
@@ -417,11 +424,15 @@ function sectionForm(ctx, { title, subtitle, section, data, fields, editable, ex
       const ok = await confirmDialog({ title: t('Reset section'), message: t('Customized values in this section will revert to the deployment defaults from config.yaml and environment variables.'), confirmLabel: t('Reset'), tone: 'danger' });
       if (!ok) return;
       try {
-        await api.post('/api/v1/settings/reset', { section, keys: resetKeys || [] });
+        if (section === 'governance') {
+          if (!(await saveGovernance(null, { reset: resetKeys || [] }))) return;
+        } else {
+          await api.post('/api/v1/settings/reset', { section, keys: resetKeys || [] });
+        }
         toast({ title: t('Section reset to defaults'), tone: 'success' });
         await afterSave(ctx);
       } catch (e) {
-        toast({ title: t('Reset failed'), text: errorText(e), tone: 'danger' });
+        toast(writeErrorToast(e, t('Reset failed')));
       }
     });
   }
@@ -961,7 +972,7 @@ function scopeCard(ctx, data, editable) {
         toast({ title: t('Section reset to defaults'), tone: 'success' });
         await afterSave(ctx);
       } catch (e) {
-        toast({ title: t('Reset failed'), text: errorText(e), tone: 'danger' });
+        toast(writeErrorToast(e, t('Reset failed')));
       }
     });
   }
@@ -1562,7 +1573,7 @@ function governance(ctx, panel, data, editable) {
     { path: ['webhook_url'], label: t('Notification webhook'), mono: true, tip: t('HTTPS Slack or Google Chat webhook for budget threshold alerts.'), placeholder: 'https://chat.googleapis.com/...' },
   ];
   panel.append(sectionForm(ctx, {
-    title: t('Antigravity cap policy'), subtitle: t('Synced to the Caps API policy on save; the Caps API evaluates and enforces the caps.'), section: 'governance', data, editable,
+    title: t('AI usage cap policy'), subtitle: t('Synced to the Caps API policy on save; the Caps API evaluates and enforces the caps.'), section: 'governance', data, editable,
     intro: isLegacyCredit ? banner({
       tone: 'info',
       title: t('Legacy credit-budget cap model'),
@@ -1607,7 +1618,7 @@ function governance(ctx, panel, data, editable) {
 /* ------------------------------------------------------------------ enforcement, credit and chargeback settings */
 
 const BACKENDS = ['iam_deny', 'notify_only'];
-const ENFORCEMENT_KEYS = ['enforcement_backend', 'deny_ge_app', 'deny_agent_platform', 'spend_caps'];
+const ENFORCEMENT_KEYS = ['enforcement_backend', 'deny_antigravity', 'deny_ge_app', 'deny_agent_platform', 'block_batch_prediction', 'service_account_caps', 'spend_caps'];
 const KNOWN_TIERS = ['SUBSCRIPTION_TIER_ENTERPRISE', 'SUBSCRIPTION_TIER_SEARCH_AND_ASSISTANT', 'SUBSCRIPTION_TIER_ENTERPRISE_EMERGING', 'SUBSCRIPTION_TIER_CONSUMPTION_ONLY'];
 const TIER_RE = /^SUBSCRIPTION_TIER_[A-Z0-9_]{1,60}$/;
 const OTHER_TIER = 'other';
@@ -1673,10 +1684,43 @@ function geAppToggle({ value, set, editable }) {
 function agentPlatformToggle({ value, set, editable }) {
   const warn = h('div', { hidden: value ? null : true }, banner({
     tone: 'warning',
-    text: t('Suspended people also lose every Gemini Platform model call at the attachment points (for example their own scripts and apps), not only Antigravity. Turn this on only after checking it with a test user in one project.'),
+    text: t('Suspended people also lose every Gemini Platform model call at the attachment points (for example their own scripts and apps), not only Antigravity. Service accounts are only blocked when a cap of theirs says so. You see who is affected before it is saved.'),
   }));
   const sw = switchInput({ checked: Boolean(value), disabled: !editable, label: t('Also deny Gemini Platform model calls'), onChange: (v) => { warn.hidden = !v; set(v); } });
   return { el: h('div', { class: 'stack-sm' }, h('div', { class: 'row' }, sw), warn) };
+}
+
+function batchToggle({ value, set, editable }) {
+  const state = ((store.boot && store.boot.capsApi) || {}).batchPredictionBlock;
+  const on = value === 'on';
+  const warn = h('div', { hidden: on ? true : null }, banner({
+    tone: 'warning',
+    text: t('While this is off, a suspended person or service account can still start batch prediction jobs. Google Cloud checks another permission for them than for online calls.'),
+  }));
+  const sw = switchInput({ checked: on, disabled: !editable, label: t('Also deny batch prediction jobs'), onChange: (v) => { warn.hidden = v; set(v ? 'on' : 'off'); } });
+  const leaving = !on && state && state.setting === false && state.complete === false
+    ? h('p', { class: 'cell-sub' }, t('The permission is still being removed from the deny policies. Do not go back to an older Caps API yet.')) : null;
+  return { el: h('div', { class: 'stack-sm' }, h('div', { class: 'row' }, sw), warn, leaving) };
+}
+
+const PROTECTION_TEXT = {
+  forbidden: 'The Caps API key of this dashboard lacks the scopes caps:write and users:write.',
+  identity_unknown: 'The service account this dashboard runs as is not known. Set RUNTIME_SERVICE_ACCOUNT when it does not run on Cloud Run.',
+  unavailable: 'The Caps API did not answer.',
+  error: 'The Caps API did not accept the entry.',
+};
+
+/** Whether the Caps API protects the service account of this dashboard from being blocked. Never shown as success
+ * unless the Caps API listed it. */
+function protectionBanner(p) {
+  if (!p || p.status === 'unsupported' || p.status === 'not_configured') return null;
+  if (p.status === 'confirmed') {
+    return h('span', { class: 'form-status-text' }, icon('shield-check', { size: 14 }), h('span', null, t('This dashboard is protected from being blocked')), h('span', { class: 'cell-mono muted' }, p.email || ''));
+  }
+  return banner({
+    tone: 'warning', title: t('This dashboard is not protected from being blocked'),
+    text: `${t(PROTECTION_TEXT[p.status] || PROTECTION_TEXT.error)} ${t('Gemini Platform blocking cannot be turned on until this is solved.')}`,
+  });
 }
 
 function enforcementForm(ctx, data, editable) {
@@ -1687,13 +1731,19 @@ function enforcementForm(ctx, data, editable) {
     capsText = caps.reachable === false ? t('Configured, not reachable (see the Health page)')
       : (caps.version ? t('Connected, version {v}', { v: caps.version }) : t('Configured'));
   }
+  const have = Array.isArray(caps.capabilities) ? caps.capabilities : [];
+  const modern = have.includes('policy_preview') && have.includes('service_account_caps');
+  const old = caps.configured && caps.reachable && !modern;
   const intro = h('div', { class: 'form-status' },
+    old ? banner({ tone: 'info', title: t('Upgrade the Caps API to 1.9.0'), text: t('Until then Gemini Platform blocking cannot be turned on here, because this dashboard cannot make sure that it does not block itself. What is already on stays on.') }) : null,
+    protectionBanner(caps.selfProtection),
+    caps.enforcer && caps.enforcer.ready === false ? banner({ tone: 'warning', title: t('The Caps API enforcer job is not up to date'), text: t('It has not run since the upgrade, so new protections and alert-only caps are stored but not applied yet. Run the enforcer job once.') }) : null,
     h('span', { class: 'form-status-text' }, icon('server', { size: 14 }), h('span', null, t('Caps API')),
       h('span', { class: caps.configured ? null : 'muted' }, capsText),
       infoTip(t('The Caps API applies every suspension and block (its enforcer job, scheduler and real-time usage events). Surge guard and change budget are set in the Caps API.'), { size: 12 })));
   return sectionForm(ctx, {
     title: t('Enforcement'),
-    subtitle: t('How a suspension reaches a person, where it is applied and the guards around it. Applies to the Antigravity usage caps.'),
+    subtitle: t('How a suspension is applied and to which services. Saving shows who would be affected first.'),
     section: 'governance', data, editable, showDefaults: true, intro, resetKeys: ENFORCEMENT_KEYS,
     confirm: async (values) => {
       if (values.enforcement_backend === undefined) return true;
@@ -1707,11 +1757,21 @@ function enforcementForm(ctx, data, editable) {
     },
     fields: [
       { path: ['enforcement_backend'], label: t('Enforcement method'), type: 'custom', wide: true, options: backendOptions(), render: backendChooser },
+      modern ? { path: ['deny_antigravity'], label: t('Cap Antigravity'), type: 'switch', tip: t('Antigravity usage counts toward the caps and Antigravity is denied when a cap is reached. At least one service stays selected.') } : null,
       { path: ['deny_ge_app'], label: t('Also deny the Gemini Enterprise app'), type: 'custom', render: geAppToggle, tip: t('Used with the IAM deny policy. Off: only Antigravity is denied.') },
       { path: ['deny_agent_platform'], label: t('Also deny Gemini Platform model calls'), type: 'custom', render: agentPlatformToggle, tip: t('Used with the IAM deny policy. Antigravity signed in with Application Default Credentials or pay-as-you-go calls Gemini Platform models directly, which the Antigravity permission does not stop. On: suspended people are denied aiplatform.googleapis.com/endpoints.predict as well.') },
+      modern && have.includes('block_batch_prediction') ? { path: ['block_batch_prediction'], label: t('Also deny batch prediction jobs'), type: 'custom', render: batchToggle, tip: t('Applies where Gemini Platform is denied. Before you go back to a Caps API older than 1.9.0, turn this off and wait for one enforcement run: the older version cannot read a deny policy that contains this permission.') } : null,
+      modern ? {
+        path: ['service_account_caps'], label: t('Default caps and service accounts'), type: 'select',
+        options: [
+          { value: 'explicit_only', label: t('Alert only (recommended)') },
+          { value: 'inherit', label: t('Block them like people') },
+        ],
+        tip: t('Applies to service accounts without a cap of their own. Blocking one can stop an application.'),
+      } : null,
       { heading: t('Project hard caps') },
       { path: ['spend_caps'], label: t('Manage project hard caps'), type: 'switch', tip: t('Lets project budgets set to Hard cap (Chargeback > Monthly budgets) create a Caps API project hard cap. The Caps API then stops the AI usage of that project when its budget is spent (list prices; not instant). Off: project budgets only notify.') },
-    ],
+    ].filter(Boolean),
   });
 }
 

@@ -907,7 +907,7 @@ _retry_sleep() {
   [[ "$secs" == "0" ]] || sleep "$secs"
 }
 
-# caps_api_get PATH [auth]: GET CAPS_API_BASE_URL/PATH with curl, no redirects, https only (loopback http only in
+# caps_api_get PATH [auth [PUT JSON]]: GET (or PUT) CAPS_API_BASE_URL/PATH with curl, no redirects, https only (loopback http only in
 # offline tests). Retries transient 000/502/503/504 responses (Direct VPC cold starts can take 20-60s). Prints the HTTP
 # status (000 when unreachable) and leaves the body in $CAPS_KEY_DIR/body. With auth the key goes in a header file read
 # by curl (-H @file): never on a command line, in the environment or in the output.
@@ -921,6 +921,7 @@ caps_api_get() {
     (umask 077; { printf 'Authorization: Bearer '; tr -d '\r\n' <"$CAPS_KEY_FILE"; printf '\n'; } >"$hdr")
     args+=(-H "@${hdr}")
   fi
+  [[ "${3:-}" == "PUT" ]] && args+=(-X PUT -H 'Content-Type: application/json' --data "$4")
   for attempt in 1 2 3 4; do
     code="$(curl "${args[@]}" "${CAPS_API_BASE_URL}$1" 2>"${CAPS_KEY_DIR}/curl.err" || true)"
     [[ "$code" =~ ^[0-9]{3}$ ]] || code="000"
@@ -928,7 +929,7 @@ caps_api_get() {
       000|502|503|504)
         if [[ $attempt -lt 4 ]]; then
           wait_s="${waits[$((attempt - 1))]}"
-          warn "Caps API GET $1 returned HTTP ${code} (attempt ${attempt}/4); retrying in ${wait_s}s..."
+          warn "Caps API ${3:-GET} $1 returned HTTP ${code} (attempt ${attempt}/4); retrying in ${wait_s}s..."
           _retry_sleep "$wait_s"
           continue
         fi ;;
@@ -1300,6 +1301,29 @@ PYISSUE
       caps_store_key
       caps_check_key fresh ;;
   esac
+fi
+
+# The identity this dashboard runs as is registered with the Caps API as protected (1.9.0 or newer), so that blocking
+# Gemini Platform can never stop the dashboard itself. The dashboard registers it again at startup and keeps Gemini
+# Platform blocking off until the Caps API lists it, so a failure here is reported and never stops the deployment.
+caps_protect_runtime() {
+  local code list="/v1/caps/protected-service-accounts"
+  code="$(caps_api_get "${list}/${SA_EMAIL/@/%40}" auth PUT '{"note":"AI Control Plane runtime identity"}')"
+  if [[ "$code" == "404" || "$code" == "405" ]]; then   # a Caps API before 1.9.0 has no such list
+    info "this Caps API has no protected service accounts (added in 1.9.0); Gemini Platform blocking cannot be newly turned on from the dashboard until it is upgraded. [한국어] 이 Caps API에는 보호 계정 기능(1.9.0)이 없습니다. 업그레이드하기 전에는 대시보드에서 Gemini Platform 차단을 새로 켤 수 없습니다."
+    return 0
+  fi
+  if [[ "$code" =~ ^20[01]$ ]] && [[ "$(caps_api_get "$list" auth)" == "200" ]] \
+      && grep -qF "\"${SA_EMAIL}\"" "${CAPS_KEY_DIR}/body"; then
+    info "${SA_EMAIL} is protected in the Caps API: no cap or block applies to it"
+  else
+    warn "could not confirm that ${SA_EMAIL} is protected in the Caps API (HTTP ${code:-000}); the deployment continues and the dashboard tries again when it starts. Gemini Platform blocking stays off until then. If it keeps failing, the key needs the scopes caps:write and users:write (--rotate-caps-api-key issues one). [한국어] ${SA_EMAIL}이 Caps API에서 보호되는지 확인하지 못했습니다. 배포는 계속되며 대시보드가 시작할 때 다시 시도합니다. 그때까지 Gemini Platform 차단은 켤 수 없습니다. 계속 실패하면 키에 caps:write와 users:write 권한이 필요합니다."
+  fi
+}
+if [[ "$DRY_RUN" == "1" ]]; then
+  info "[dry-run] register ${SA_EMAIL} as a protected service account in the Caps API (1.9.0 or newer) and check that it is listed"
+else
+  caps_protect_runtime
 fi
 rm -f "$CAPS_KEY_FILE"
 

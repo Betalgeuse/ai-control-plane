@@ -166,6 +166,19 @@ class MigrateTest(unittest.TestCase):
         self.assertEqual(put[0][2]["metered_surfaces"], ["antigravity"])
         self.assertEqual(put[0][2]["enforcement_mode"], "auto")
 
+    def test_a_service_is_never_newly_turned_on_by_the_script(self):
+        ag = {"overrides": {"governance": {"antigravity": {"deny_agent_platform": True, "token_cap": 1000}}}}
+        plan = self.mod.build_plan(ag, {}, dict(self.state.policy), {}, {}, apply_policy=True)
+        put = next(s for s in plan["steps"] if s["path"] == "/v1/caps/policy")
+        self.assertNotIn("default_block_services", put["body"])
+        self.assertNotIn("metered_surfaces", put["body"])
+        self.assertIn("gemini_platform", next(s["reason"] for s in plan["skipped"] if s["what"] == "policy services"))
+        # Already on in the Caps policy: nothing is added, so the policy is written as before.
+        policy = dict(self.state.policy, default_block_services=["antigravity", "gemini_platform"])
+        plan = self.mod.build_plan(ag, {}, policy, {}, {}, apply_policy=True)
+        put = next(s for s in plan["steps"] if s["path"] == "/v1/caps/policy")
+        self.assertEqual(put["body"]["default_block_services"], ["antigravity", "gemini_platform"])
+
     def test_a_failed_call_stops_with_exit_1(self):
         self.state.fail(503, times=1, path_prefix="/v1/caps/users/")
         code, out, _ = self.run_main("--apply")

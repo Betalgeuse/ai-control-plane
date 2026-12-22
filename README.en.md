@@ -9,7 +9,7 @@ A governance console for generative AI usage, cost, security and access control 
 Gemini Enterprise · Gemini Platform · Gemini Notebook · Antigravity · Model Armor · FinOps
 
 [![CI Tests](https://github.com/ldu1225/ai-control-plane/actions/workflows/tests.yml/badge.svg)](https://github.com/ldu1225/ai-control-plane/actions/workflows/tests.yml)
-[![Release](https://img.shields.io/badge/release-v2.9.2-18181B?style=flat-square)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v2.10.0-18181B?style=flat-square)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-Apache%202.0-18181B?style=flat-square)](LICENSE)
 [![Cloud Run](https://img.shields.io/badge/Google%20Cloud-Cloud%20Run-18181B?style=flat-square&logo=googlecloud&logoColor=white)](#3-quick-start-deploy-with-one-command)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-18181B?style=flat-square&logo=python&logoColor=white)](#2-architecture)
@@ -1023,7 +1023,7 @@ Antigravity per-user usage, caps, blocks, review and exception rules and enforce
 | Chargeback (open month) | Caps API `GET /v1/billing/users`, plus organization units, seat cost and month close. Closed months show the stored snapshot |
 | Users & Access: block and restore all AI access | Block: a Caps API block on every AI service and a dashboard sign-in block. Restore: unblock and sign-in allowed again (roles an earlier release removed are given back too) |
 
-A Caps API project hard cap stops every principal in the project (service accounts included), so saving budgets never creates one unless an administrator turned on hard cap management.
+A Caps API project hard cap stops every principal in the project (service accounts can be exempted, see [8.8](#88-service-accounts-services-to-deny-and-the-preview-before-saving-v2100-caps-api-190-or-newer)), so saving budgets never creates one unless an administrator turned on hard cap management.
 
 ### 8.4 Logic that stays in AI Control Plane (D1, D3, D4)
 
@@ -1052,6 +1052,49 @@ These three behaviors do not exist in the Caps API. AI Control Plane computes th
 
 - The AI Control Plane's own enforcement engine: the allow-policy marker swap (`iam_allow_swap`), the IAM deny policy writer, the enforcement Cloud Run job, the Cloud Scheduler job for enforcement, real-time Pub/Sub usage events, the Cloud Billing spend-cap engine and the caps drill (`scripts/caps_drill.py`).
 - The old entry points (`POST /api/v1/governance/antigravity/enforce` called with a scheduler OIDC token, `POST /api/v1/governance/antigravity/usage-event`, bulk suspension `/cap`, marker role setup `/setup`) answer `410 Gone`. Delete the scheduler jobs and subscriptions left by an earlier deployment with `scripts/acp_freeze_enforcement.sh --delete` ([14.3](#143-upgrading)).
+
+### 8.8 Service accounts, services to deny, and the preview before saving (v2.10.0, Caps API 1.9.0 or newer)
+
+**Services**: choose which of Antigravity, Gemini Platform and Gemini Enterprise count toward the caps and are denied (policy editor, or **Settings > Governance > Enforcement**). At least one stays on.
+
+**Preview before saving**: a change that can suspend someone is saved only after its impact was confirmed. The server asks the Caps API again when it saves, so a request that does not come from the page is refused in the same way.
+
+| Situation | What happens |
+|---|---|
+| A change that only loosens (a higher cap, a service off) | Saved at once |
+| Someone would be newly suspended | The people and service accounts are listed, and it is saved after you confirm. If the list grew since, you confirm again |
+| The impact cannot be determined (for example, logs could not be read) | The policy, a group cap and a project cap are not saved. The cap of one person or one service account can be saved after you confirm that the impact is unknown. When the only reason is that this period has no usage at all, the policy in manual mode, and rules that cannot block a service account, can be saved after you confirm |
+| A new group with a cap | The group is saved first, its cap after you confirm the impact |
+| One cap for many people at once | People who are already over it are left out |
+
+**Service accounts** have their own filter and badge in the user list. They are not counted as people, licenses or chargeback head count.
+
+- The default is **Only alert**. Default caps and group caps do not block a service account.
+- The details of an account set what happens when its cap is reached (only alert, ask for review, block), which services count, an amount per service and per project, and an end date. Choosing Block shows the projects that use the account, its requests in the last 24 hours and its last use, and needs `BLOCK` to be typed.
+- **A block covers AI services only.** There is no sign-in block and no license action for a service account.
+- For a project hard cap you choose whether it also stops service accounts (block, exempt). With exempt, service accounts of the same organization and the agents of the project keep running. Service accounts from outside the organization and agents of another project were not measured and may stop.
+
+**Protected accounts** show a lock badge and the reason, have no cap or block buttons, and are refused by the server. They are the accounts the Caps API runs as, Google-managed service agents, accounts registered in the Caps API, and the account this dashboard runs as. The dashboard registers its own account with the Caps API when it is deployed and when it starts. Until the Caps API confirms it, Gemini Platform blocking cannot be turned on. An account with the same name in another project is not protected.
+
+**What is counted and what is blocked**: measured on real Google Cloud projects. "Not measured" means exactly that.
+
+| Calls | Counted in the amount | Blocked |
+|---|---|---|
+| Gemini `generateContent`, streaming | Yes | Yes (about 2 minutes to take effect) |
+| OpenAI-compatible chat, `predict` embeddings | No. There is no token log, so they are shown as calls without a token count | Yes |
+| Images and video (Imagen, Veo, Gemini image), partner models (Claude), Live API | Not measured | Yes |
+| Batch prediction | No. No token log was found | Only when **Also deny batch prediction jobs** is on |
+| Creating cached content (`cachedContents.create`) | Not measured | No |
+| Tuning | Not measured | Job creation is not stopped (cost not measured) |
+| Evaluation (`evaluateInstances`) | Not measured | Not blocked (cost not measured) |
+| Model calls of an Agent Engine with default settings | Logged as a Google service agent, not as the caller | No cap of its own, because service agents are protected. Give the engine its own service account to cap it. It keeps running when a project hard cap is reached |
+| An engine that runs with an agent identity | Shown as "Agent identity" | No cap of its own. A project hard cap stops it, unless the cap exempts service accounts |
+| Calls that log no caller (for example API keys) | Shown as "no identity" | Not by a personal cap. Use a project cap |
+| A blocked person who calls through a service account (Token Creator) | Logged as that service account | No. Block the service account or remove the role |
+
+A cost cap is therefore not a ceiling for all AI spend. When calls without a token count exist, the amount is marked **Amount incomplete**.
+
+**With Caps API 1.8.x** everything that worked before still works. The new controls are hidden and an upgrade hint is shown. Gemini Platform blocking cannot be newly turned on; if it is on already, it stays on. Before you go back to a Caps API older than 1.9.0, turn off **Also deny batch prediction jobs** and wait for one enforcement run: the older version cannot read a deny policy that contains that permission. `GET /v1/caps/rollback-check` of the Caps API tells you whether going back is safe.
 
 ---
 
@@ -1089,10 +1132,10 @@ Items changed in the UI are marked "Customized", and you can use **Reset to defa
 | `agent_lifecycle` | `idle_days`, `deprecation_days` | Thresholds for idle agents and deprecation candidates |
 | `finops` | `spike_threshold_pct`, `spike_min_delta` | Cost spike thresholds |
 | `pricing` | `currency`, `sync_time` (default `00:00`), `sync_timezone`, `model_aliases`, `model_overrides`, `alert_price_change_pct`, `alert_fx_change_pct`, `public_sources`, `fx_sources` | Official price and exchange rate sync, token-based cost estimates |
-| `governance.antigravity` | `cap_model` (`period` default / `credit_budget`). Period caps: `period` (`daily` / `weekly` / `monthly` default / `custom` / `all` = last 90 days), `window` (`calendar` default / `rolling`), `reset_day` (default `1`), `reset_weekday` (default `0` = Monday), `reset_time` (default `00:00`), `reset_timezone` (empty = workspace time zone), `cycle_days`, `cycle_start`, `cost_cap`, `token_cap`, `request_cap` (`0` = off), `currency`. Credit caps: `credit_per_user_month`, `credit_source` (`license` default), `credit_by_tier`, `paid_budget_month` (-1 no limit, 0 credits only), `org_paid_budget_month`, `credit_model_prefixes`. Common: `enforcement_mode` (`manual` default / `auto`), `webhook_url`, the enforcement method `enforcement_backend` (`iam_deny` default / `notify_only`), `deny_ge_app`, `deny_agent_platform`, `surge_guard_min`, `surge_guard_ratio`, `spend_caps` (allows project hard caps, [8.3](#83-what-each-screen-does)), deployment setting `scheduler_invokers`. Cap and settlement period values are synced to the Caps API policy on save, and the page shows the Caps API policy ([8.2](#82-getting-started)) | Antigravity cap policy |
+| `governance.antigravity` | `cap_model` (`period` default / `credit_budget`). Period caps: `period` (`daily` / `weekly` / `monthly` default / `custom` / `all` = last 90 days), `window` (`calendar` default / `rolling`), `reset_day` (default `1`), `reset_weekday` (default `0` = Monday), `reset_time` (default `00:00`), `reset_timezone` (empty = workspace time zone), `cycle_days`, `cycle_start`, `cost_cap`, `token_cap`, `request_cap` (`0` = off), `currency`. Credit caps: `credit_per_user_month`, `credit_source` (`license` default), `credit_by_tier`, `paid_budget_month` (-1 no limit, 0 credits only), `org_paid_budget_month`, `credit_model_prefixes`. Common: `enforcement_mode` (`manual` default / `auto`), `webhook_url`, the enforcement method `enforcement_backend` (`iam_deny` default / `notify_only`), services to deny `deny_antigravity` (on by default), `deny_ge_app`, `deny_agent_platform`, `block_batch_prediction` (`on` / `off`, empty = as set in the Caps API), `service_account_caps` (`explicit_only` alert only / `inherit` block like people, empty = as set in the Caps API, [8.8](#88-service-accounts-services-to-deny-and-the-preview-before-saving-v2100-caps-api-190-or-newer)), `surge_guard_min`, `surge_guard_ratio`, `spend_caps` (allows project hard caps, [8.3](#83-what-each-screen-does)), deployment setting `scheduler_invokers`. Cap and settlement period values are synced to the Caps API policy on save, and the page shows the Caps API policy ([8.2](#82-getting-started)) | Antigravity cap policy |
 | `chargeback` | `allocation_mode` (`credit_share` default / `list`), `project_unit_label`, `seat_prices`, `close_dataset` | Chargeback ([7.12](#712-chargeback-people-projects-organization)) |
 | `telemetry` | `discovery.*`, `ai.*` (`model` default `gemini-4-argon`), `inference.*`, `routing.*` (dataset `telemetry_routed`, sampling, minimum severity, retention, daily GiB caps) | Telemetry Extensions |
-| `caps_api` | `base_url` (`CAPS_API_BASE_URL`), `read_timeout_seconds` (15), `write_timeout_seconds` (60), `max_retries` (2, idempotent GETs only; timeouts are not retried), `cache_ttl_seconds` (60), `stale_ttl_seconds` (3600), `swr_ttl_seconds` (600) | Caps API connection. The key is never in the settings; it is read only from the `CAPS_API_KEY` environment variable (Secret Manager mount). Not editable in the UI. |
+| `caps_api` | `base_url` (`CAPS_API_BASE_URL`), `read_timeout_seconds` (15), `write_timeout_seconds` (180), `max_retries` (2, idempotent GETs only; timeouts are not retried), `cache_ttl_seconds` (60), `stale_ttl_seconds` (3600), `swr_ttl_seconds` (600) | Caps API connection. The key is never in the settings; it is read only from the `CAPS_API_KEY` environment variable (Secret Manager mount). Not editable in the UI. |
 | `analyst` | `max_bytes_billed`, `max_rows`, `allow_viewers` | AI Analyst query limits (default 10 GB, 500 rows), and whether viewers may use it (default `false`) |
 
 ### 9.3 Environment variables
@@ -1160,7 +1203,7 @@ If `workspace.project_id` is empty or starts with `your-`, the data APIs return 
 # 1. build the image
 gcloud artifacts repositories create ai-control-plane --repository-format=docker --location=REGION --project=PROJECT_ID
 gcloud builds submit --project=PROJECT_ID --region=REGION \
-  --tag REGION-docker.pkg.dev/PROJECT_ID/ai-control-plane/ai-control-plane:2.9.2 .
+  --tag REGION-docker.pkg.dev/PROJECT_ID/ai-control-plane/ai-control-plane:2.10.0 .
 
 # 2. write the variables file, then apply (terraform.tfvars is excluded from Git)
 cd terraform
@@ -1294,6 +1337,8 @@ The **Data sources** icon in the top bar shows the connection status and latency
 | Access denied on `discoveryengine.*` (licenseConfigs, userLicenses, engines) or on the `user_activity` table | The runtime service account has no access to the project where Gemini Enterprise runs, usually because the dashboard was installed into another project. Install into the Gemini Enterprise project or link it with `--link-projects`; for a dashboard that is already installed, run the grant commands in [14.5](#145-when-gemini-enterprise-lives-in-another-project). |
 | 0 Antigravity users | Whether the `inference_response` log exists in the project (Antigravity for organizations), and whether the Caps API collects that project's usage (see the Caps API documentation). Agents in a personal setup do not write this log. |
 | Caps pages answer `503 caps_api_not_configured` | `CAPS_API_BASE_URL` and the key secret (`CAPS_API_KEY`) are missing. Install the Caps API and deploy again with `--caps-api-url` (and `--caps-api-project` if needed) ([8.6](#86-when-the-caps-api-is-not-configured-or-unreachable)). |
+| Gemini Platform blocking cannot be turned on ("not protected") | The Caps API does not list the account this dashboard runs as as protected. Check that the key has `caps:write` and `users:write`; if not, deploy again with `ROTATE_CAPS_API_KEY=1`. Outside Cloud Run, set `RUNTIME_SERVICE_ACCOUNT`. |
+| A save is refused because the enforcer job has not run since the upgrade to 1.9.0 | Run the Caps API enforcer job once, then save again. |
 | All Antigravity states are `UNKNOWN` (`CAPS_API_UNAVAILABLE`) | Check the Caps API item on the health page (connected, version). A revoked key or missing scope gives 401 or 403; deploying again with `ROTATE_CAPS_API_KEY=1` issues a new key. |
 | Antigravity Controls is empty on the first day of a new month (settlement period) | Expected. Only this period's usage is 0; log collection is judged over the last 30 days. Pick **Last 30 days** or last month in the period selector, or press **View last 30 days** or **View YYYY-MM** (last month) on the empty screen. The monthly report has **View YYYY-MM report** ([8.3](#83-what-each-screen-does)). |
 | The health page reports a Caps API time zone mismatch | The Caps API counts days in its own workspace time zone. Align the two time zones, or allow for different day boundaries. |

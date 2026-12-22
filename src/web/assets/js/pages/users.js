@@ -6,7 +6,7 @@ import { t } from '../core/i18n.js';
 import { fmt, isNum, DASH } from '../core/format.js';
 import { store, on, isAdmin, setRange } from '../core/state.js';
 import {
-  pageHeader, kpi, card, dataTable, chip, badge, banner, userCell, selectInput, segmented,
+  pageHeader, kpi, card, dataTable, chip, badge, banner, selectInput, segmented,
   progress, emptyState, dateRangeControl,
 } from '../core/components.js';
 import { proportionBar } from '../core/charts.js';
@@ -15,6 +15,7 @@ import {
   modelCostCell, costShareCell, filteredCostSummary, quotaCostCell, extractQuota, quotaMiniBar, policySourceBadges,
 } from './_shared.js';
 import { accessMembers } from './settings.js';
+import { identityCell, isAgentIdentity } from './_accounts.js';
 
 function userCostCell(row, ccy, costField) {
   return quotaCostCell(row, row.currency || ccy, { showSub: true, costField });
@@ -28,6 +29,11 @@ const MODEL_SURFACE_LABELS = {
   antigravity: 'Antigravity',
   agent_platform: 'Gemini Platform',
 };
+
+function accountFlags(u) {
+  const iam = u.iam || {};
+  return { protected: iam.protected, protectedReason: iam.protectedReason, onLimit: iam.onLimit };
+}
 
 function userGroupsOf(u) {
   const raw = u && u.iam && Array.isArray(u.iam.groups) ? u.iam.groups : [];
@@ -79,6 +85,9 @@ export default async function render(ctx) {
 function renderPage(ctx, body, d) {
   const k = d.kpis || {};
   const users = d.users || [];
+  // Service accounts are listed with their own filter and badge; no people figure of this page counts them.
+  const accounts = d.serviceAccounts || [];
+  const everyone = [...users, ...accounts];
   const ccy = d.currency || 'USD';
   const userModels = Array.isArray(d.userModels) ? d.userModels : [];
   let incTok = 0;
@@ -159,11 +168,12 @@ function renderPage(ctx, body, d) {
     kpi({
       label: t('Estimated cost'),
       value: isNum(k.estimatedCost) ? fmt.currency(k.estimatedCost, ccy, { precise: true }) : DASH,
-      meta: h('div', { class: 'cell-stack', style: 'width:100%' }, h('span', null, costKpiMeta), costKpiBar),
+      meta: h('div', { class: 'cell-stack', style: 'width:100%' }, h('span', null, costKpiMeta), costKpiBar,
+        accounts.length ? h('span', { class: 'cell-sub' }, t('Plus {n} service accounts: {v}', { n: fmt.int(accounts.length), v: fmt.currency(k.serviceAccountCost || 0, ccy) })) : null),
       tip: costKpiTip,
       onClick: () => ctx.navigate('#/antigravity'),
     }),
-    kpi({ label: t('Over cap'), value: fmt.int(k.overCap), meta: h('span', null, t('Against the active Antigravity cap policy')), onClick: () => ctx.navigate('#/antigravity') }),
+    kpi({ label: t('Over cap'), value: fmt.int(k.overCap), meta: h('span', null, t('Against the active cap policy')), onClick: () => ctx.navigate('#/antigravity') }),
     kpi({ label: t('Enforceable coverage'), value: fmt.pct(k.enforceableCoverage), meta: isNum(k.enforceableCoverage) ? progress(k.enforceableCoverage, k.enforceableCoverage >= 0.8 ? 'success' : 'warning') : null, tip: t('Share of users whose access can be safely controlled through individual project bindings.') })));
 
   if (isAdmin()) {
@@ -197,7 +207,17 @@ function renderPage(ctx, body, d) {
       }))) : emptyState({ icon: 'alert-triangle', tone: 'warning', compact: true, title: t('User list unavailable'), body: t('None of the user activity sources could be read. See the data source notices above.') }),
   }));
 
-  const filters = { view: 'users', surface: 'all', state: 'all', group: 'all', project: 'all', modelUser: 'all', modelName: 'all', modelSurface: 'all' };
+  if (d.noIdentity) {
+    const note = banner({
+      tone: 'info',
+      title: t('No identity: {v} \u00b7 {n} requests', { v: isNum(d.noIdentity.cost) ? fmt.currency(d.noIdentity.cost, ccy) : DASH, n: fmt.int(d.noIdentity.requests) }),
+      text: t('These calls name no person or service account (for example API keys), so no personal cap can stop them. Use the project cap to limit them.'),
+    });
+    note.setAttribute('data-testid', 'no-identity');
+    body.append(note);
+  }
+
+  const filters = { view: 'users', type: 'all', surface: 'all', state: 'all', group: 'all', project: 'all', modelUser: 'all', modelName: 'all', modelSurface: 'all' };
   const chipsBar = h('div', { class: 'table-toolbar' });
   const chips = h('div', { class: 'chips' });
   chipsBar.append(h('div', { class: 'left' }, chips));
@@ -207,7 +227,7 @@ function renderPage(ctx, body, d) {
   const groupMap = new Map();
   const projectSet = new Set();
   const userByEmail = new Map();
-  users.forEach((u) => {
+  everyone.forEach((u) => {
     if (u.email) userByEmail.set(u.email, u);
     userGroupsOf(u).forEach((g) => { if (!groupMap.has(g.id)) groupMap.set(g.id, g.label); });
     userProjectsOf(u).forEach((p) => projectSet.add(p));
@@ -219,6 +239,12 @@ function renderPage(ctx, body, d) {
     if (filters.project !== 'all' && !userProjectsOf(u).includes(filters.project)) return false;
     return true;
   };
+  const listed = () => (filters.type === 'people' ? users : (filters.type === 'accounts' ? accounts : everyone));
+  const typeSel = () => (accounts.length ? selectInput([
+    { value: 'all', label: t('People and service accounts') },
+    { value: 'people', label: t('People ({n})', { n: fmt.int(users.length) }) },
+    { value: 'accounts', label: t('Service accounts ({n})', { n: fmt.int(accounts.length) }) },
+  ], filters.type, (v) => { filters.type = v; renderView(); }, { 'aria-label': t('Filter by type') }) : null);
   const activeRangeOpt = () => ({ start: store.range.start, end: store.range.end, key: store.range.preset });
 
   const distinctEmails = Array.from(new Set(userModels.map((r) => r.email).filter(Boolean))).sort();
@@ -228,7 +254,9 @@ function renderPage(ctx, body, d) {
   const renderView = () => {
     chipsBar.hidden = filters.view !== 'users';
     if (filters.view === 'models') {
+      const shownEmails = new Set(listed().map((u) => u.email));
       const mRows = userModels.filter((r) => {
+        if (filters.type !== 'all' && !shownEmails.has(r.email)) return false;
         if (filters.modelUser !== 'all' && r.email !== filters.modelUser) return false;
         if (filters.modelName !== 'all' && r.model !== filters.modelName) return false;
         if (filters.modelSurface !== 'all' && r.surface !== filters.modelSurface) return false;
@@ -239,6 +267,7 @@ function renderPage(ctx, body, d) {
         return true;
       });
       const toolbarItems = [
+        typeSel(),
         selectInput(
           [{ value: 'all', label: t('All users') }, ...distinctEmails.map((em) => ({ value: em, label: em }))],
           filters.modelUser, (v) => { filters.modelUser = v; renderView(); }, { 'aria-label': t('Filter by user') }),
@@ -265,7 +294,7 @@ function renderPage(ctx, body, d) {
         filteredCostSummary(mRows, ccy),
         dataTable({
           columns: [
-            { key: 'email', label: t('User'), render: (r) => userCell(r.email) },
+            { key: 'email', label: t('User'), render: (r) => identityCell(userByEmail.get(r.email) || r) },
             { key: 'surface', label: t('Surface'), render: (r) => badge(t(MODEL_SURFACE_LABELS[r.surface] || r.surface || ''), r.surface === 'antigravity' ? 'accent' : 'info', { size: 'sm' }), value: (r) => r.surface || '' },
             { key: 'model', label: t('Model'), render: (r) => h('span', { class: 'cell-mono' }, r.model || DASH), value: (r) => r.model || '' },
             { key: 'requests', label: t('Requests'), align: 'num', format: fmt.int },
@@ -277,16 +306,17 @@ function renderPage(ctx, body, d) {
             { key: 'costShare', label: t('Cost share'), align: 'num', render: (r) => costShareCell(r.costShare), value: (r) => r.costShare, csv: (r) => (isNum(r.costShare) ? r.costShare : '') },
           ],
           rows: mRows, pageSize: 15, exportName: 'users-by-model', initialSort: { key: 'cost', dir: 'desc' },
-          toolbar: h('div', { class: 'row wrap' }, ...toolbarItems),
+          toolbar: h('div', { class: 'row wrap' }, ...toolbarItems.filter(Boolean)),
           emptyText: t('No per-user model usage was recorded in this window.'),
-          onRowClick: (r) => r.uid && openUserDrawer(r.uid, { email: r.email, range: activeRangeOpt(), onChanged: () => ctx.rerender() }),
+          onRowClick: (r) => r.uid && !isAgentIdentity(r.email) && openUserDrawer(r.uid, { email: r.email, range: activeRangeOpt(), onChanged: () => ctx.rerender() }),
         }));
       return;
     }
-    const rows = users.filter((u) => (filters.surface === 'all' || (u.surfaces || []).includes(filters.surface))
+    const rows = listed().filter((u) => (filters.surface === 'all' || (u.surfaces || []).includes(filters.surface))
       && (filters.state === 'all' || effectiveState(u) === filters.state)
       && matchesGroupProject(u));
     const userToolbarItems = [
+      typeSel(),
       selectInput(
         [{ value: 'all', label: t('All access states') }, ...stateDefs.map((d0) => ({ value: d0.key, label: d0.label }))],
         filters.state, (v) => { filters.state = v; renderView(); }, { 'aria-label': t('Access state') }),
@@ -306,7 +336,7 @@ function renderPage(ctx, body, d) {
             const sub = grps.length
               ? `${grps.slice(0, 2).map((g) => g.label).join(' \u00b7 ')}${grps.length > 2 ? ` +${grps.length - 2}` : ''}`
               : null;
-            return userCell(u.email, sub);
+            return identityCell({ ...u, ...accountFlags(u) }, sub);
           },
         },
         { key: 'surfaces', label: t('Surfaces'), title: surfaceLegend(), sortable: false, render: (u) => surfaceMatrix(u.surfaces), csv: (u) => (u.surfaces || []).join('|') },
@@ -341,7 +371,7 @@ function renderPage(ctx, body, d) {
       rows: d.users === null ? null : rows, pageSize: 15, exportName: 'users-access', initialSort: { key: 'estimatedCost', dir: 'desc' },
       toolbar: userToolbarItems.length > 1 ? h('div', { class: 'row wrap' }, ...userToolbarItems) : userToolbarItems[0],
       emptyText: t('No users match the selected filters.'),
-      onRowClick: (u) => openUserDrawer(u.uid, { email: u.email, range: activeRangeOpt(), onChanged: () => ctx.rerender() }),
+      onRowClick: (u) => !isAgentIdentity(u.email) && openUserDrawer(u.uid, { email: u.email, range: activeRangeOpt(), onChanged: () => ctx.rerender() }),
     }));
   };
   const viewToggle = segmented(
