@@ -24,6 +24,11 @@ const METHOD_LABELS = {
 const LIMIT_LABELS = { median: 'Median', p70: '70th percentile', p85: '85th percentile' };
 
 const SCORE_LIMIT = 'p85';
+const MIN_POINTS = 20;
+const POOL_LABELS = { weekly: 'weekly pool', rolling5h: '5-hour rolling pool' };
+const MODE_LABELS = { prior: 'limit from prior pools', fixed: 'fixed limit' };
+const fewPoints = (r) => !(r.points >= MIN_POINTS);
+const dimmed = (r, node) => (fewPoints(r) ? h('span', { class: 'muted' }, node) : node);
 const BINS = [[0, 0.2], [0.2, 0.4], [0.4, 0.6], [0.6, 0.8], [0.8, 1]];
 
 const methodLabel = (m) => (METHOD_LABELS[m] ? t(METHOD_LABELS[m]) : String(m));
@@ -83,42 +88,53 @@ function exhaustionCard(d) {
   });
 }
 
-function scorecardTable(rows) {
+function scorecardTable(sc) {
+  const rows = sc.rows;
+  const basis = `${t(POOL_LABELS[sc.pool] || sc.pool)} \u00b7 ${t(MODE_LABELS[sc.mode] || sc.mode)}`;
+  const num = (f) => (v, r) => dimmed(r, f(v));
   return card({
     title: t('Scorecard'),
     subtitle: t('Every 6 hours the forecast is scored against what happened. Lower Brier score is better.'),
     flush: true,
-    body: dataTable({
-      columns: [
-        { key: 'limit', label: t('Limit'), render: (r) => t(LIMIT_LABELS[r.limit] || r.limit), value: (r) => r.limit },
-        { key: 'method', label: t('Method'), render: (r) => methodLabel(r.method), value: (r) => r.method },
-        { key: 'brier', label: t('Brier score'), align: 'num', format: (v) => orDash(v, (x) => fmt.num(x, 3)) },
-        { key: 'accuracy', label: t('Accuracy'), align: 'num', format: (v) => fmt.pct(v, 0) },
-        { key: 'misses', label: t('Misses'), align: 'num', format: fmt.int },
-        { key: 'falseAlarms', label: t('False alarms'), align: 'num', format: fmt.int },
-        { key: 'points', label: t('Points'), align: 'num', format: fmt.int },
-        { key: 'weeks', label: t('Weeks'), align: 'num', format: fmt.int },
-      ],
-      rows, pageSize: 12, searchable: false, exportName: 'forecast-scorecard',
-    }),
+    body: h('div', null,
+      h('div', { class: 'muted', style: 'padding: 0 16px 8px' }, basis),
+      dataTable({
+        columns: [
+          { key: 'limit', label: t('Limit'), render: (r) => dimmed(r, t(LIMIT_LABELS[r.limit] || r.limit)), value: (r) => r.limit },
+          {
+            key: 'method', label: t('Method'), value: (r) => r.method,
+            render: (r) => h('span', { class: fewPoints(r) ? 'muted' : null }, methodLabel(r.method),
+              fewPoints(r) ? badge(t('too few points (n<20)'), 'neutral', { size: 'sm' }) : null),
+          },
+          { key: 'brier', label: t('Brier score'), align: 'num', render: (r) => dimmed(r, orDash(r.brier, (x) => fmt.num(x, 3))), value: (r) => r.brier },
+          { key: 'accuracy', label: t('Accuracy'), align: 'num', render: (r) => dimmed(r, fmt.pct(r.accuracy, 0)), value: (r) => r.accuracy },
+          { key: 'misses', label: t('Misses'), align: 'num', render: (r) => dimmed(r, fmt.int(r.misses)), value: (r) => r.misses },
+          { key: 'falseAlarms', label: t('False alarms'), align: 'num', render: (r) => dimmed(r, fmt.int(r.falseAlarms)), value: (r) => r.falseAlarms },
+          { key: 'points', label: t('Points'), align: 'num', format: fmt.int },
+          { key: 'weeks', label: t('Weeks'), align: 'num', format: fmt.int },
+        ],
+        rows, pageSize: 12, searchable: false, exportName: 'forecast-scorecard',
+      })),
   });
 }
 
 function calibrationCard(rows) {
   const tones = [TONES.amber || '#E8A100', TONES.teal, TONES.violet];
-  const series = rows.filter((r) => r.limit === SCORE_LIMIT).map((r, i) => {
+  const scored = rows.filter((r) => r.limit === SCORE_LIMIT);
+  const series = scored.map((r, i) => {
     const byLo = new Map((r.buckets || []).map((b) => [b.lo, b]));
     return {
       key: r.method, name: methodLabel(r.method), color: tones[i % tones.length],
       values: BINS.map(([lo]) => { const b = byLo.get(lo); return b && b.n > 0 ? b.observedRate * 100 : null; }),
     };
   });
-  series.push({ key: 'ideal', name: t('Perfectly calibrated'), color: TONES.info, values: BINS.map(([lo, hi]) => ((lo + hi) / 2) * 100) });
   const c = chartCard({
     title: t('Calibration'),
-    subtitle: t('Predicted probability against how often the pool really ran out ({limit} limit)', { limit: t(LIMIT_LABELS[SCORE_LIMIT]) }),
+    subtitle: scored.some(fewPoints)
+      ? t('Predicted probability against how often the pool really ran out ({limit} limit). Some methods have too few points (n<20).', { limit: t(LIMIT_LABELS[SCORE_LIMIT]) })
+      : t('Predicted probability against how often the pool really ran out ({limit} limit)', { limit: t(LIMIT_LABELS[SCORE_LIMIT]) }),
     build: (host) => barChart(host, {
-      buckets: BINS.map(([lo, hi]) => `${Math.round(lo * 100)}-${Math.round(hi * 100)}%`), series,
+      buckets: BINS.map(([lo, hi]) => t('{range} (ideal {mid})', { range: `${Math.round(lo * 100)}\u2013${Math.round(hi * 100)}%`, mid: `${Math.round(((lo + hi) / 2) * 100)}%` })), series,
       yFormat: (v) => `${fmt.int(v)}%`, valueFormat: (v) => `${fmt.num(v, 0)}%`, height: 240,
     }),
   });
@@ -146,11 +162,11 @@ function capsCard(c) {
     body.append(emptyState({ icon: 'users', title: t('No per-user totals'), body: t('Per-user caps need per-user usage totals.'), compact: true }));
   }
   if (c && c.intervention && c.intervention.length) {
-    body.append(h('div', { class: 'muted' }, t('Chance of breaching the 85th percentile target, by how far along the period is')));
+    body.append(h('div', { class: 'muted' }, t('Chance of breaching the 85th percentile target, by how far usage has climbed against the percentile line. The general formula is our own derivation from the book figures.')));
     body.append(dataTable({
       columns: [
-        { key: 'agePct', label: t('Period elapsed'), align: 'num', format: (v) => `${fmt.int(v)}%` },
-        { key: 'violationProbability', label: t('Chance of breach'), align: 'num', format: (v) => orDash(v, (x) => fmt.pct(x, 0)) },
+        { key: 'agePct', label: t('Usage has reached the \u2026 percentile line'), align: 'num', render: (r) => (r.agePct === 0 ? t('Not started (0th)') : t('{n}th percentile', { n: fmt.int(r.agePct) })), value: (r) => r.agePct },
+        { key: 'violationProbability', label: t('Chance of breach'), align: 'num', render: (r) => (r.violationProbability >= 1 ? t('100% (breached)') : orDash(r.violationProbability, (x) => fmt.pct(x, 0))), value: (r) => r.violationProbability },
       ],
       rows: c.intervention, searchable: false, pageSize: 6,
     }));
@@ -192,7 +208,7 @@ export default async function render(ctx) {
       body.append(exhaustionCard(d.ex || {}));
       const rows = (d.sc && d.sc.rows) || [];
       if (rows.length) {
-        body.append(scorecardTable(rows));
+        body.append(scorecardTable(d.sc));
         const chart = h('div', { class: 'grid' });
         body.append(chart);
         mountCharts(chart, [calibrationCard(rows)]);
