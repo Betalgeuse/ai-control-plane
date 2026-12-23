@@ -51,6 +51,21 @@ class BacktestToolTest(unittest.TestCase):
                 for limit in ("median", "p70", "p85"):
                     self.assertEqual(sum(1 for r in table[:18] if r.startswith("| %s" % pool) and "| %s |" % limit in r), 3)
 
+    def test_prior_mode_skips_early_pools_and_cli_rejects_bad_n(self):
+        tool = load_tool()
+        with tempfile.TemporaryDirectory() as d:
+            synthetic_replay(d)
+            hourly = tool.load(d)
+            fixed = tool.run(hourly, 20, 0, "fixed")
+            prior = tool.run(hourly, 20, 0, "prior")
+            self.assertEqual(len(fixed), len(prior))
+            for f, p in zip(fixed, prior):
+                if f["pool"].startswith("weekly"):
+                    self.assertLess(p["scored_pools"], f["scored_pools"])
+            for bad in ("0", "-3"):
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    tool.main(["--replay", d, "--n", bad, "--out", os.path.join(d, "x.md")])
+
 
 if __name__ == "__main__":
     unittest.main()

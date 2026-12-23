@@ -153,6 +153,8 @@ def montecarlo_forecast(
     least that size. ``exhaust_prob_before_reset`` is always present next to the dates. It is
     ``None`` (and every date ``None``) only when there is no history to sample from.
     """
+    if n <= 0:
+        raise ValueError("n must be greater than 0")
     out = {
         "label": "montecarlo",
         "exhaust_prob_before_reset": None,

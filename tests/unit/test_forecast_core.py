@@ -83,6 +83,13 @@ class MonteCarloTest(unittest.TestCase):
             self.assertIsNone(r["exhaust_prob_before_reset"])
             self.assertEqual(r["exhaust_at"], {"p50": None, "p85": None, "p95": None})
 
+    def test_rejects_non_positive_n(self):
+        hourly = flat(10, 24 * 8)
+        now = T0 + dt.timedelta(hours=24 * 8)
+        for n in (0, -5):
+            with self.subTest(n=n), self.assertRaises(ValueError):
+                fc.montecarlo_forecast(hourly, 0, 100, now, None, n=n)
+
     def test_deterministic_history_gives_exact_date(self):
         # Every past hour is 10 tokens, so every run burns 10/h: 100 tokens go in exactly 10 h.
         hourly = flat(10, 24 * 8)
