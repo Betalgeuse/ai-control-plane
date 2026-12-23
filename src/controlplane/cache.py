@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextvars
 import logging
 import threading
 import time
@@ -9,15 +10,15 @@ from collections import OrderedDict
 
 LOG = logging.getLogger("controlplane.cache")
 
-_REVALIDATING = threading.local()
+_REVALIDATING = contextvars.ContextVar("cache_revalidating", default=False)
 DEFAULT_MIN_STALE_TTL = 600
 DEFAULT_STALE_MULTIPLIER = 5
 DEFAULT_MAX_SWR_WORKERS = 16
 
 
 def is_revalidating():
-    """True when the current thread is executing a background SWR cache refresh."""
-    return bool(getattr(_REVALIDATING, "active", False))
+    """True when the current execution context is running a background SWR cache refresh."""
+    return bool(_REVALIDATING.get())
 
 
 def _effective_stale_ttl(ttl, stale_ttl, swr, default_stale_ttl):
@@ -148,8 +149,7 @@ class TTLCache:
             self._refreshing.add(key)
 
         def _bg_refresh():
-            prev_flag = getattr(_REVALIDATING, "active", False)
-            _REVALIDATING.active = True
+            token = _REVALIDATING.set(True)
             try:
                 new_value = fn()
                 if ttl and ttl > 0 and (cacheable is None or cacheable(new_value)):
@@ -157,7 +157,7 @@ class TTLCache:
             except Exception:  # pylint: disable=broad-except
                 LOG.debug("background SWR refresh failed key=%r", key, exc_info=True)
             finally:
-                _REVALIDATING.active = prev_flag
+                _REVALIDATING.reset(token)
                 with self._lock:
                     self._refreshing.discard(key)
                 self._swr_sem.release()

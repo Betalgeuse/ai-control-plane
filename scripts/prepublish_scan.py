@@ -34,7 +34,26 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 SELF = pathlib.Path(__file__).resolve()
 TERMS_FILE = ".prepublish-terms"
 LOCAL_CONFIG_FILES = ("deploy.env", "config.local.yaml", "terraform/terraform.tfvars")
+LOCAL_DEPLOY_ENV_RE = re.compile(r"^deploy\..*\.env$")
 MAX_BYTES = 2_000_000
+
+# Existing non-secret dummy suffixes (after "gcpai_") used inside tests/unit/. Any other gcpai_ token (including
+# inside tests/, or any token outside tests/) is reported as a Caps API key.
+_TEST_GCPAI_SUFFIXES = frozenset({
+    "test_key_not_a_secret",
+    "supersecretvalue",
+    "dont_store_me",
+    "really_secret_value_123456",
+    "test_preflight_key",
+    "bootstrap_test_key_not_a_secret",
+    "revoked_test_key_not_a_secret",
+    "issued_test_key_",
+    "from_env_test_key",
+    "env_test_key_not_a_secret",
+    "stored_test_key_not_a_secret",
+    "leak_should_redact",
+    "v282_test_key_not_a_secret",
+})
 
 SECRETS = [
     (r"-----BEGIN [A-Z ]*PRIVATE KEY-----", "private key"),
@@ -49,6 +68,7 @@ SECRETS = [
     (r"xox[baprs]-[0-9A-Za-z\-]{10,}", "Slack token"),
     (r"hooks\.slack\.com/services/T[A-Z0-9]{6,}/B[A-Z0-9]{6,}/[A-Za-z0-9]{12,}", "Slack webhook"),
     (r"chat\.googleapis\.com/v1/spaces/[A-Za-z0-9_\-]+/messages\?key=[A-Za-z0-9_\-]{20,}", "Chat webhook key"),
+    (r"gcpai_[A-Za-z0-9_\-]{12,}", "Caps API key"),
 ]
 EMAIL_RE = re.compile(r"(?<![A-Za-z0-9:/])[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
 OK_EMAIL_DOMAINS = ("example.com", "example.net", "example.org", "localhost",
@@ -140,10 +160,20 @@ def _is_identifier(low):
     return True
 
 
+def is_local_config_name(name):
+    """True for git-ignored local config filenames (including per-project deploy.*.env snapshots)."""
+    if name in (TERMS_FILE,) + tuple(pathlib.Path(f).name for f in LOCAL_CONFIG_FILES):
+        return True
+    if name.endswith(".example") or name.endswith(".example.env"):
+        return False
+    return bool(LOCAL_DEPLOY_ENV_RE.fullmatch(name))
+
+
 def local_values():
     found = set()
-    for rel in LOCAL_CONFIG_FILES:
-        path = ROOT / rel
+    paths = [ROOT / rel for rel in LOCAL_CONFIG_FILES]
+    paths += [p for p in sorted(ROOT.glob("deploy.*.env")) if is_local_config_name(p.name)]
+    for path in paths:
         if not path.is_file():
             continue
         for value in _scalar_values(path.read_text(encoding="utf-8", errors="replace")):
@@ -180,8 +210,13 @@ def check_text(rel, text, terms=(), values=(), allowed=()):
     named = low
     for phrase in allowed:
         named = named.replace(phrase, " ")
+    in_tests = rel.replace("\\", "/").startswith("tests/")
     for pattern, label in SECRETS:
-        if re.search(pattern, text):
+        if label == "Caps API key" and in_tests:
+            matches = [m.group(0)[6:] for m in re.finditer(pattern, text)]
+            if any(suffix not in _TEST_GCPAI_SUFFIXES for suffix in matches):
+                problems.append("%s: %s" % (rel, label))
+        elif re.search(pattern, text):
             problems.append("%s: %s" % (rel, label))
     for term in terms:
         if re.search(r"(?<![a-z0-9])" + re.escape(term) + r"(?![a-z0-9])", named):
@@ -220,7 +255,7 @@ def main():
         if path.resolve() == SELF or "__pycache__" in path.parts:
             continue
         rel = str(path.relative_to(base))
-        if path.name in (TERMS_FILE,) + tuple(pathlib.Path(f).name for f in LOCAL_CONFIG_FILES):
+        if is_local_config_name(path.name):
             problems.append("%s: local configuration file in the publish set" % rel)
             continue
         try:

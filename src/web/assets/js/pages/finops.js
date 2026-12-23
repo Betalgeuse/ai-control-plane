@@ -15,7 +15,8 @@ import { errorText, serverText } from '../core/messages.js';
 import { barChart, lineChart, hbarList, mapList, TONES, colorAt } from '../core/charts.js';
 import { pageFlow, rangeText, chartCard, mountCharts } from './_shared.js';
 
-let selectedProject = 'all';
+let selectedProject = null;
+let lastStoreProject = null;
 let selectedCurrency = null;
 
 const SOURCE_LABELS = {
@@ -146,15 +147,24 @@ export default async function render(ctx) {
     desc: t('Billing export spend (or automatic token-based cost estimation from official Google prices and synced exchange rates), service and SKU breakdowns, and AI spike investigation.'),
     actions: actionSlot,
   });
-  const queryArgs = { project: selectedProject };
+  const globalProject = store.project || 'all';
+  if (lastStoreProject !== globalProject) {
+    lastStoreProject = globalProject;
+    selectedProject = null;
+  }
+  const activeProject = selectedProject !== null ? selectedProject : globalProject;
+  const queryArgs = {};
+  if (selectedProject !== null) queryArgs.project = selectedProject;
   if (selectedCurrency) queryArgs.currency = selectedCurrency;
   return pageFlow(ctx, {
     header,
     kpiCount: 5,
     fetcher: () => api.get('/api/v1/finops/summary', rangeParams(queryArgs), { signal: ctx.signal }),
-    render: (body, d) => {
+    render: (body, raw) => {
+      const d = raw || {};
       const projects = ['all', ...(d.projects || []).filter((p) => p !== 'all')];
-      if (!projects.includes(selectedProject)) selectedProject = 'all';
+      const effectiveProject = projects.includes(activeProject) ? activeProject : 'all';
+      if (selectedProject !== null && !projects.includes(selectedProject)) selectedProject = null;
       const currencies = Array.isArray(d.supportedCurrencies) && d.supportedCurrencies.length ? d.supportedCurrencies : [d.currency || 'USD'];
       const activeCcy = currencies.includes(d.currency) ? d.currency : currencies[0];
 
@@ -186,7 +196,7 @@ export default async function render(ctx) {
               tone: (p.newAlertsCount || 0) > 0 ? 'warning' : 'success',
               timeout: 3600,
             });
-            ctx.rerender();
+            if (!ctx.signal.aborted) ctx.rerender();
           } catch (err) {
             setBusy(syncBtn, false);
             toast({ title: t('Sync failed'), text: errorText(err), tone: 'danger' });
@@ -211,7 +221,7 @@ export default async function render(ctx) {
       mount(actionSlot,
         ccyToggle,
         h('span', { class: 'muted' }, t('Billing scope')),
-        selectInput(projects.map((p) => ({ value: p, label: p === 'all' ? t('All projects') : p })), selectedProject, (v) => { selectedProject = v; ctx.rerender(); }, { 'aria-label': t('Billing scope') }),
+        selectInput(projects.map((p) => ({ value: p, label: p === 'all' ? t('All projects') : p })), effectiveProject, (v) => { selectedProject = v === globalProject ? null : v; ctx.rerender(); }, { 'aria-label': t('Billing scope') }),
         syncBtn,
         settingsBtn);
       return renderPage(ctx, body, d);

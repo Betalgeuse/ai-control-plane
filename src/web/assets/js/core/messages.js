@@ -141,6 +141,11 @@ const TEMPLATES = [
   // IAM policy API quota and accounts IAM does not find (governance._deny_warnings, governance._apply_deny)
   [/^(\d+) deny policy attachment points: every run reads each of them, and the IAM policy API allows (\d+) policy reads and (\d+) writes per minute per project by default\. Choose the folders or organization of the workspace scope as the deny policy attachment, or ask for a higher quota\.$/, '{a} deny policy attachment points: every run reads each of them, and the IAM policy API allows {b} policy reads and {c} writes per minute per project by default. Choose the folders or organization of the workspace scope as the deny policy attachment, or ask for a higher quota.'],
   [/^(\d+) account\(s\) could not be listed in the deny policy because IAM does not find them \(deleted, or not a Google account\)\.$/, '{a} account(s) could not be listed in the deny policy because IAM does not find them (deleted, or not a Google account).'],
+  [/^usage_source=logging reads (\d+) projects one by one and can exceed the Cloud Logging read quota \(recommended up to (\d+)\)\. Use the BigQuery log sink for this scope\.$/, 'The Caps API reads {a} projects one by one from Cloud Logging and can exceed the read quota (recommended up to {b}). Use the BigQuery log sink for this scope.'],
+  [/^Approved (cost_cap|token_cap|request_cap) \(([\d.]+)\) cannot be lower than current effective \1 \(([\d.]+)\)\.$/, 'The approved amount ({b}) cannot be lower than the current cap ({c}).'],
+  [/^Approved (cost_cap|token_cap|request_cap) \(([\d.]+)\) cannot lower an explicit unlimited \(0\) user override\.$/, 'This person has no limit now, so approving {b} would lower it.'],
+  [/^User '(.+)' currently has an unlimited 'allow' rule; approving a finite cap would lower it\.$/, '{a} is allowed without a limit now, so approving a cap would lower it.'],
+  [/^Policy period '(\w+)' has no reset boundary; approve with duration='permanent'\.$/, 'The cap period has no reset, so approve the cap permanently.'],
   // Caps API (BFF) notices, health details and the project-cap comparison of the monthly budgets
   [/^The Caps API request failed \(HTTP (\d+)\)\.$/, 'The Caps API request failed (HTTP {a}).'],
   [/^(\d+) license configuration\(s\) found \((.+)\)$/, '{a} license configuration(s) found ({b})'],
@@ -211,6 +216,7 @@ const NOTICE_CODES = {
   table_not_found: 'The table was not found.',
   dataset_not_found: 'The dataset was not found.',
   disabled: 'This connector is disabled.',
+  logging_mode_scale_limit: 'The Caps API reads Cloud Logging project by project, which can exceed the read quota with this many projects.',
   legacy_caps_api: 'The connected Caps API does not support the exclude_included_quota policy toggle (requires Caps API v1.5.0+). Other policy changes were applied.',
 };
 

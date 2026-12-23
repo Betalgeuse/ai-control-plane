@@ -767,8 +767,45 @@ def agy_fields(src, alias="t"):
         "candidates": tokens("candidatesTokenCount"),
         # Optional: the column exists only after the first call served from the prompt cache.
         "cached": tokens("cachedContentTokenCount"),
+        # Written by newer Antigravity clients: outcome of the call, consumed quota and the cost Google computed.
+        "status": expr(alias, s, *payload_paths(s, "metadata.status"), cast="STRING"),
+        "wtu": tokens("quotaUnitsConsumedWtu"),
+        "cost_usd": expr(alias, s, *payload_paths(s, "metadata.estimatedPaygCostUsd"), cast="FLOAT64"),
         "ts": "%s.%s" % (alias, quote_ident(src.time_column())),
     }
+
+
+def reported_cost_usd(value):
+    """metadata.estimatedPaygCostUsd of a log row as a positive finite number of USD (to 1e-9), else 0.0."""
+    if value is None or isinstance(value, bool):
+        return 0.0
+    try:
+        cost = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    return round(cost, 9) if math.isfinite(cost) and cost > 0 else 0.0
+
+
+def agy_outcome(meta):
+    """(cost in USD reported by Google, failed) of one Antigravity log row, the rules of the Caps API: a call that did
+    not end OK is no usage and is not charged, unless the row records consumed quota or a cost."""
+    meta = meta if isinstance(meta, dict) else {}
+    cost = reported_cost_usd(meta.get("estimatedPaygCostUsd"))
+    status = str(meta.get("status") or "").strip().upper()
+    return cost, status not in ("", "OK") and not cost and to_int(meta.get("quotaUnitsConsumedWtu")) <= 0
+
+
+def agy_outcome_sql(fields):
+    """(cost in USD, failed) BigQuery expressions with the rules of agy_outcome; columns that a sink table does not
+    have yet count as absent."""
+    usd = fields.get("cost_usd")
+    cost = ("(CASE WHEN IS_INF(%s) OR IS_NAN(%s) OR NOT IFNULL(%s, 0) > 0 THEN 0 ELSE ROUND(%s, 9) END)"
+            % (usd, usd, usd, usd) if usd else "0.0")
+    if not fields.get("status"):
+        return cost, "FALSE"
+    wtu = "IFNULL(%s, 0)" % fields["wtu"] if fields.get("wtu") else "0"
+    return cost, "(IFNULL(NULLIF(UPPER(TRIM(%s)), ''), 'OK') != 'OK' AND %s = 0 AND %s <= 0)" % (
+        fields["status"], cost, wtu)
 
 
 USAGE_COUNTERS = ("requests", "tokens", "promptTokens", "candidateTokens", "cachedTokens")
@@ -1058,7 +1095,9 @@ POLICY_KEYS = frozenset({
     "cycle_start", "token_cap", "request_cap", "cost_cap", "currency", "pricing_source", "model_prices",
     "input_price_per_million", "output_price_per_million", "credit_per_user_month", "paid_budget_month",
     "org_paid_budget_month", "credit_model_prefixes", "credit_source", "credit_by_tier", "enforcement_mode",
-    "cap_scope", "exclude_included_quota"})
+    "enforcement_backend", "deny_antigravity", "deny_ge_app", "deny_agent_platform", "service_account_caps",
+    "block_batch_prediction", "group_resolution", "user_warning_thresholds",
+    "wtu_anchor_project", "wtu_edition", "cap_scope", "exclude_included_quota"})
 
 
 # ---------------------------------------------------------------------------
@@ -1468,6 +1507,9 @@ def release_markers(ctx, trigger="scheduled"):
         holders = sorted(idx.direct_users(cfg.markers))
         out["holders"] = len(holders)
         if not holders:
+            prev = governance_state(ctx).get("markers")
+            if isinstance(prev, dict) and prev.get("holders") == 0 and not prev.get("error"):
+                return out
             return _save_markers(ctx, out)
         release, waiting, manual = _marker_candidates(ctx, idx, cfg, holders)
         out["manual"] = len(manual)

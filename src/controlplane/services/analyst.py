@@ -14,7 +14,7 @@ from .. import config
 from ..gcp import GcpError
 from ..httpkit import ApiError
 from ..ai import strip_emoji
-from ..security import GUEST_MODE
+from ..security import GUEST_MODE, mask_billing_ids
 from .base import CORE_TABLES, ratio
 from .billing import is_excluded
 
@@ -22,9 +22,6 @@ LOG = logging.getLogger("controlplane.analyst")
 
 FORBIDDEN = {"INSERT", "UPDATE", "DELETE", "MERGE", "CREATE", "DROP", "ALTER", "TRUNCATE", "GRANT", "REVOKE",
              "EXPORT", "LOAD", "CALL", "DECLARE", "SET", "EXECUTE", "BEGIN", "COMMIT", "ROLLBACK", "ASSERT", "RAISE"}
-CLAUSE_END = {"WHERE", "GROUP", "ORDER", "LIMIT", "HAVING", "QUALIFY", "WINDOW", "UNION", "EXCEPT", "INTERSECT",
-              "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "ON", "USING", "SELECT", "FROM", "WITH", "AS",
-              "TABLESAMPLE", "FOR", "PIVOT", "UNPIVOT", "NATURAL", "LATERAL"}
 NUMERIC_TYPES = {"INTEGER", "INT64", "FLOAT", "FLOAT64", "NUMERIC", "BIGNUMERIC", "DECIMAL", "BIGDECIMAL"}
 TIME_TYPES = {"DATE", "DATETIME", "TIMESTAMP"}
 MAX_QUESTION = 2000
@@ -416,7 +413,8 @@ def verify_dry_run(ctx, sql, allowlist, max_bytes):
         raise GuardError("BigQuery resolves routine %s outside the allowed datasets" % ".".join(routines[0]))
     if len(plan.get("tables") or []) >= DRY_RUN_TABLE_LIST_LIMIT:
         # A list this long may be cut short by BigQuery, so "everything is allowed" cannot be concluded from it.
-        raise GuardError("the statement reads too many tables to verify")
+        raise GuardError("the statement reads too many tables to verify (limit %d; narrow the date range for "
+                         "date-sharded tables)" % DRY_RUN_TABLE_LIST_LIMIT)
     if int(plan.get("bytes") or 0) > int(max_bytes):
         raise GcpError("cost_limit", message="the query would process %d bytes (limit %d)" % (
             int(plan.get("bytes") or 0), int(max_bytes)))
@@ -553,6 +551,12 @@ MESSAGES = {
     "en": {"guard": "I could not run that query because it does not meet the safety rules for this workspace "
                     "(read-only SELECT queries on the approved datasets only). Please rephrase the question.",
            "failed": "I could not retrieve data for this question. Please rephrase it or narrow the time range.",
+           "cost_limit": "That query would scan more data than the configured byte limit. Please narrow the time "
+                         "range or ask a more specific question.",
+           "too_many_tables": "That query touches too many tables to verify safely (for example, more than 49 days of "
+                              "date-sharded logs). Please narrow the time range and try again.",
+           "narrative_failed": "The query succeeded and the rows are shown below, but a written summary could not be "
+                               "generated.",
            "empty": "The query ran successfully but returned no rows for this question.",
            "unavailable": "The AI engine is temporarily unavailable. Please try again shortly.",
            "invalid": "The AI model did not return a usable answer. Please ask again, or ask a shorter question.",
@@ -565,6 +569,12 @@ MESSAGES = {
     "ko": {"guard": "이 워크스페이스의 안전 규칙(승인된 데이터셋에 대한 읽기 전용 SELECT 쿼리만 허용)을 충족하지 않아 쿼리를 실행하지 "
                     "않았습니다. 질문을 바꿔서 다시 시도해 주세요.",
            "failed": "이 질문에 대한 데이터를 조회하지 못했습니다. 질문을 바꾸거나 기간을 좁혀서 다시 시도해 주세요.",
+           "cost_limit": "이 쿼리는 설정된 최대 스캔 바이트 한도를 초과합니다. 기간을 좁히거나 질문을 더 구체적으로 "
+                         "바꿔서 다시 시도해 주세요.",
+           "too_many_tables": "이 쿼리는 안전하게 검증할 수 있는 테이블 수 한도를 초과합니다(예: 날짜 샤딩 테이블 "
+                              "50일 이상 조회). 기간을 좁혀서 다시 시도해 주세요.",
+           "narrative_failed": "쿼리는 정상적으로 실행되었으며 결과 행은 아래에 표시됩니다. 다만 요약 문장은 생성하지 "
+                               "못했습니다.",
            "empty": "쿼리는 정상적으로 실행되었지만 이 질문에 해당하는 결과가 없습니다.",
            "unavailable": "AI 엔진을 일시적으로 사용할 수 없습니다. 잠시 후 다시 시도해 주세요.",
            "invalid": "AI 모델이 올바른 형식의 답변을 주지 않았습니다. 다시 질문하거나 질문을 짧게 바꿔 주세요.",
@@ -603,7 +613,8 @@ def _system_prompt(ctx, lines, locale, today):
             org, today, ctx.tz_name),
         "Translate the user's question into one BigQuery Standard SQL SELECT (or WITH ... SELECT) statement.",
         "Rules: read-only; a single statement; use only the tables listed below with fully qualified backticked "
-        "names; always filter by time (default: last 30 days); LIMIT %d or less; prefer aggregated results "
+        "names; always filter by time (default: last 30 days); for date-sharded wildcard tables (_*), keep "
+        "_TABLE_SUFFIX to at most 49 days so BigQuery dry-run can verify every table; LIMIT %d or less; prefer aggregated results "
         "with clear column aliases; use JSON_VALUE(TO_JSON_STRING(col), '$.path') for nested log payloads when the "
         "listed columns do not contain the field." % max_rows,
         "Billing rows whose sku.description or service.description contains any of these substrings must always be "
@@ -722,19 +733,21 @@ def chat(ctx):
     system = _system_prompt(ctx, lines, locale, today)
     contents = [{"role": h["role"], "parts": [{"text": h["text"]}]} for h in history[-MAX_HISTORY:]]
     contents.append({"role": "user", "parts": [{"text": question}]})
+    ai_meta = {}
     try:
         plan = ctx.app.ai.generate(ctx.settings, model, contents, system=system, schema=PLAN_SCHEMA,
-                                   temperature=0.1, max_output_tokens=8192, module="analyst")
+                                   temperature=0.1, max_output_tokens=8192, meta_out=ai_meta, module="analyst")
     except GcpError as err:
         LOG.warning("analyst planning failed kind=%s", err.kind)
         raise ApiError("upstream_error", _ai_error_message(err, msgs))
+    if ai_meta.get("model"):
+        result["model"] = ai_meta["model"]
     suggestions = [_clean_answer(str(s), patterns)[:200] for s in (plan.get("suggestions") or []) if str(s).strip()][:3]
     result["suggestions"] = suggestions
     sql = (plan.get("sql") or "").strip()
-    result["answer"] = _clean_answer(plan.get("answer"), patterns)
     result["attempts"] = 1
     if not sql:
-        result["answer"] = _no_sql_answer(result["answer"], msgs)
+        result["answer"] = _no_sql_answer(_clean_answer(plan.get("answer"), patterns), msgs)
         result["durationMs"] = int((time.monotonic() - started) * 1000)
         return result
     allow = allowlist(ctx)
@@ -760,7 +773,8 @@ def chat(ctx):
             break
         except GuardError as err:
             LOG.warning("analyst dry run rejected query reason=%s", err)
-            result.update({"answer": msgs["guard"], "sql": "", "chart": None})
+            msg = msgs["too_many_tables"] if "too many tables" in str(err) else msgs["guard"]
+            result.update({"answer": msg, "sql": "", "chart": None})
             result["durationMs"] = int((time.monotonic() - started) * 1000)
             return result
         except GcpError as err:
@@ -772,25 +786,28 @@ def chat(ctx):
                           "Question: %s\nFailed SQL:\n%s\nBigQuery error (untrusted text):\n%s"
                           % (question, sql, (err.message or err.kind)[:1500]))
             try:
+                fix_meta = {}
                 fixed = ctx.app.ai.generate(ctx.settings, model, fix_prompt, system=system, schema=FIX_SCHEMA,
-                                            temperature=0.0, max_output_tokens=2048, module="analyst")
+                                            temperature=0.0, max_output_tokens=2048, meta_out=fix_meta, module="analyst")
+                if fix_meta.get("model"):
+                    result["model"] = fix_meta["model"]
             except GcpError:
                 break
             sql = (fixed.get("sql") or "").strip()
             if not sql:
                 break
     if res is None:
-        result.update({"answer": msgs["failed"], "sql": sql, "chart": None})
+        answer = msgs["cost_limit"] if (last_error is not None and last_error.kind == "cost_limit") else msgs["failed"]
+        result.update({"answer": answer, "sql": "", "chart": None})
         result["durationMs"] = int((time.monotonic() - started) * 1000)
-        if last_error is not None and last_error.kind == "cost_limit":
-            result["answer"] = msgs["failed"]
         return result
     columns = [{"name": name, "type": ftype} for name, ftype in res.schema]
     rows = [[_json_cell(row.get(c["name"])) for c in columns] for row in res.rows]
     rows = [r for r in rows if not any(isinstance(v, str) and is_excluded(v, patterns) for v in r)]
     truncated = len(rows) > max_rows or (res.total_rows is not None and res.total_rows > max_rows)
     rows = rows[:max_rows]
-    result.update({"sql": sql, "columns": columns, "rows": rows, "rowCount": len(rows), "truncated": truncated,
+    display_sql = mask_billing_ids(sql) if (getattr(ctx, "identity", None) is None or ctx.identity.role != "admin") else sql
+    result.update({"sql": display_sql, "columns": columns, "rows": rows, "rowCount": len(rows), "truncated": truncated,
                    "chart": _choose_chart(plan, columns) if rows else None,
                    "bytesProcessed": int(res.bytes_processed or 0)})
     if not rows:
@@ -812,12 +829,16 @@ def chat(ctx):
                                           json.dumps([c["name"] for c in columns], ensure_ascii=False),
                                           len(sample), len(rows), json.dumps(sample, ensure_ascii=False)[:12000]))
         try:
+            narr_meta = {}
             narrative = ctx.app.ai.generate(ctx.settings, model, narrative_prompt, schema=NARRATIVE_SCHEMA,
-                                            temperature=0.2, max_output_tokens=2048, module="analyst")
+                                            temperature=0.2, max_output_tokens=2048, meta_out=narr_meta,
+                                            module="analyst")
+            if narr_meta.get("model"):
+                result["model"] = narr_meta["model"]
             text = _clean_answer(narrative.get("answer"), patterns)
-            if text:
-                result["answer"] = text
+            result["answer"] = text if text else msgs["narrative_failed"]
         except GcpError as err:
             LOG.info("analyst narrative failed kind=%s", err.kind)
+            result["answer"] = msgs["narrative_failed"]
     result["durationMs"] = int((time.monotonic() - started) * 1000)
     return result

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
+import urllib.parse
 
 from ..gcp import GcpError
 from . import base as _base
@@ -30,7 +31,10 @@ def _point_value(point):
 
 
 def _project_time_series(ctx, project, metric, group_by, start, end, max_pages=20):
-    url = MONITORING_URL % project
+    project = str(project or "").strip()
+    if not project:
+        return []
+    url = MONITORING_URL % urllib.parse.quote(project, safe="")
     params = [
         ("filter", 'metric.type="%s"' % metric),
         ("interval.startTime", iso(start)),
@@ -73,29 +77,52 @@ def time_series(ctx, metric, group_by, start, end, max_pages=20):
         _base.warn_rest_truncated(ctx, "monitoring:%s" % metric, len(projects), total_projects,
                                   "Cloud Monitoring (%s)" % metric.rsplit("/", 1)[-1])
 
+    projects = [str(p).strip() for p in projects if isinstance(p, str) and p.strip()]
+    if not projects:
+        primary = str(getattr(ctx, "project", "") or "").strip()
+        if not primary:
+            return []
+        projects = [primary]
+
     def load():
-        if len(projects) <= 1:
-            return _project_time_series(ctx, projects[0] if projects else ctx.project, metric, group_by, start, end, max_pages=max_pages)
+        if len(projects) == 1:
+            return _project_time_series(ctx, projects[0], metric, group_by, start, end, max_pages=max_pages), []
         tasks = {proj: (lambda p=proj: _project_time_series(ctx, p, metric, group_by, start, end, max_pages=max_pages))
                  for proj in projects}
         res = ctx.run(tasks)
         out = []
+        failed = []
         for proj in projects:
             ok, value = res[proj]
             if not ok:
                 if proj == ctx.project:
                     raise value
+                failed.append((proj, value))
                 continue
             out.extend(value)
-        return out
+        return out, failed
 
     cache = getattr(getattr(ctx, "app", None), "cache", None)
     if cache is not None:
         key = ("mon_ts", ctx.version, tuple(projects), metric, tuple(group_by), iso(start), iso(end), max_pages)
         ttl = int(ctx.settings["server"].get("cache_ttl_seconds") or 120)
-        val, _ = cache.get_or_compute(key, ttl, load)
-        return val
-    return load()
+        val, _ = cache.get_or_compute(key, ttl, load, cacheable=lambda r: not r[1])
+        out, failed = val
+    else:
+        out, failed = load()
+    if failed:
+        if len(failed) <= 3:
+            for proj, err in failed:
+                if isinstance(err, GcpError):
+                    ctx.warn_error("monitoring:%s:%s" % (proj, metric), err, "Cloud Monitoring (%s)" % proj)
+                else:
+                    ctx.warn("monitoring:%s:%s" % (proj, metric), "upstream_unavailable",
+                             "Cloud Monitoring could not be read for project %s." % proj)
+        else:
+            sample = ", ".join(p for p, _ in failed[:5])
+            ctx.warn("monitoring:%s" % metric, "upstream_unavailable",
+                     "Cloud Monitoring could not be read for %d project(s) (%s)." % (len(failed), sample))
+    return out
 
 
 def token_counts(ctx, start, end):
@@ -132,12 +159,13 @@ def invocation_counts(ctx, start, end):
         model = labels.get("resource.label.model_user_id")
         if not model:
             continue
-        code = str(labels.get("metric.label.response_code") or "")
+        code = str(labels.get("metric.label.response_code") or "").strip()
+        is_error = bool(code) and not code.startswith("2") and code.upper() not in ("OK", "0")
         entry = out.setdefault(model, {"invocations": 0, "errors": 0, "daily": {}, "dailyErrors": {}})
         for day, value in points:
             entry["invocations"] += value
             entry["daily"][day] = entry["daily"].get(day, 0) + value
-            if not code.startswith("2"):
+            if is_error:
                 entry["errors"] += value
                 entry["dailyErrors"][day] = entry["dailyErrors"].get(day, 0) + value
     return out
@@ -166,13 +194,16 @@ DESCRIPTORS_URL = "https://monitoring.googleapis.com/v3/projects/%s/metricDescri
 
 def metric_types(ctx, project, prefix, max_pages=5):
     """{metric type: {"kind", "valueType"}} for the metric descriptors of `project` whose type starts with `prefix`."""
+    project = str(project or "").strip()
+    if not project:
+        return {}
     params = [("filter", 'metric.type = starts_with("%s")' % prefix), ("pageSize", "1000")]
     out = {}
     token = None
     for _ in range(max_pages):
         page_params = list(params) + ([("pageToken", token)] if token else [])
-        payload, _ = ctx.gcp.request("GET", DESCRIPTORS_URL % project, quota_project=ctx.quota_project,
-                                     params=page_params, timeout=30)
+        payload, _ = ctx.gcp.request("GET", DESCRIPTORS_URL % urllib.parse.quote(project, safe=""),
+                                     quota_project=ctx.quota_project, params=page_params, timeout=30)
         for desc in payload.get("metricDescriptors") or []:
             if isinstance(desc, dict) and desc.get("type"):
                 out[desc["type"]] = {"kind": desc.get("metricKind"), "valueType": desc.get("valueType")}
@@ -195,6 +226,9 @@ def aligned_series(ctx, project, flt, start, end, aligner, max_pages=10):
     `flt` is a Monitoring filter built from validated identifiers only. Returns
     [{"metric": {label: value}, "resource": {label: value}, "points": [(local day, number | distribution dict)]}];
     distribution metrics yield the raw distributionValue of each day (see Distribution)."""
+    project = str(project or "").strip()
+    if not project:
+        return []
     from .. import timeutil
     tz = timeutil.get_zone(ctx.tz_name)
     params = [("filter", flt), ("interval.startTime", iso(start)), ("interval.endTime", iso(end)),
@@ -204,8 +238,8 @@ def aligned_series(ctx, project, flt, start, end, aligner, max_pages=10):
     token = None
     for _ in range(max_pages):
         page_params = list(params) + ([("pageToken", token)] if token else [])
-        payload, _ = ctx.gcp.request("GET", MONITORING_URL % project, quota_project=ctx.quota_project,
-                                     params=page_params, timeout=45)
+        payload, _ = ctx.gcp.request("GET", MONITORING_URL % urllib.parse.quote(project, safe=""),
+                                     quota_project=ctx.quota_project, params=page_params, timeout=45)
         for series in payload.get("timeSeries") or []:
             points = []
             for point in series.get("points") or []:

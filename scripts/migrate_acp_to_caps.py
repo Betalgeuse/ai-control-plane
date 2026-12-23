@@ -33,6 +33,7 @@ import argparse
 import copy
 import datetime as dt
 import json
+import math
 import os
 import sys
 import urllib.parse
@@ -161,6 +162,10 @@ def build_plan(settings_doc, budgets_doc, caps_policy, caps_rows, caps_projects,
     """The migration plan: {"steps": [...], "skipped": [...], "notes": [...], "policy": {...}}. caps_rows is
     {email: Caps UserCap row}; caps_projects {project: configured record}."""
     now = now or dt.datetime.now(dt.timezone.utc)
+    if cost_fx is not None:
+        _fx = float(cost_fx)
+        if not math.isfinite(_fx) or _fx <= 0:
+            raise InputError("--cost-fx must be a finite positive number.")
     ag, tz = effective_governance(settings_doc)
     state = settings_doc.get("governance") if isinstance(settings_doc.get("governance"), dict) else {}
     steps, skipped, notes = [], [], []
@@ -168,7 +173,10 @@ def build_plan(settings_doc, budgets_doc, caps_policy, caps_rows, caps_projects,
     caps_currency = str((caps_policy or {}).get("currency") or "USD").upper()
 
     # Policy.
-    wanted = caps_governance.policy_body(ag, tz)
+    # Fields newer than Caps API 1.9.0 stay out: an older one ignores them silently, and how several group caps are
+    # combined can suspend people, which the dashboard shows first.
+    wanted = {k: v for k, v in caps_governance.policy_body(ag, tz).items()
+              if k not in caps_governance.NEWER_POLICY_FIELDS}
     diff = {k: wanted[k] for k in POLICY_FIELDS if k in wanted and (caps_policy or {}).get(k) != wanted[k]}
     if not diff:
         skipped.append({"what": "policy", "reason": "the Caps policy already matches"})
@@ -211,8 +219,11 @@ def build_plan(settings_doc, budgets_doc, caps_policy, caps_rows, caps_projects,
                 if item.get("costCap") is not None:
                     if not acp_currency or acp_currency == caps_currency:
                         body["cost_cap"] = float(item["costCap"])
-                    elif cost_fx:
-                        body["cost_cap"] = round(float(item["costCap"]) / float(cost_fx), 6)
+                    elif cost_fx is not None:
+                        fx = float(cost_fx)
+                        if not math.isfinite(fx) or fx <= 0:
+                            raise InputError("--cost-fx must be a finite positive number.")
+                        body["cost_cap"] = round(float(item["costCap"]) / fx, 6)
                     else:
                         warning = ("cost cap %s %s left out: the Caps currency is %s; pass --cost-fx (%s per %s)"
                                    % (item["costCap"], acp_currency, caps_currency, acp_currency, caps_currency))
@@ -228,17 +239,24 @@ def build_plan(settings_doc, budgets_doc, caps_policy, caps_rows, caps_projects,
             steps.append(_step("PUT", "/v1/caps/users/%s" % _quote(email), body, "%s rule" % kind, email, warning))
         elif kind == "block":
             body = {"type": "block", "note": note}
+            if item.get("until"):
+                body["until"] = item["until"]
             if not _same_rule(row.get("rule"), body):
                 steps.append(_step("PUT", "/v1/caps/users/%s" % _quote(email), body, "block rule", email))
-            if row.get("status") == "blocked" and not row.get("restore_at"):
+            want_until = _parse(item.get("until"))
+            cur_restore = _parse(row.get("restore_at"))
+            if row.get("status") == "blocked" and cur_restore == want_until:
                 skipped.append({"what": "block %s" % email, "reason": "already blocked in the Caps API"})
             else:
-                steps.append(_step("POST", "/v1/users/%s/block" % _quote(email),
-                                   {"reason": note or "Migrated block rule of the AI Control Plane."}, "block", email))
+                block_body = {"reason": note or "Migrated block rule of the AI Control Plane."}
+                if item.get("until"):
+                    block_body["until"] = item["until"]
+                steps.append(_step("POST", "/v1/users/%s/block" % _quote(email), block_body, "block", email))
 
     # Running suspensions (approved and held ones too).
-    rule_blocks = {str(e.get("email")).lower() for e in state.get("exceptions") or []
-                   if isinstance(e, dict) and e.get("type") == "block" and _active(e, now)}
+    rule_blocks = {str(e.get("email")).strip().lower() for e in state.get("exceptions") or []
+                   if isinstance(e, dict) and e.get("email") and str(e.get("email")).strip()
+                   and e.get("type") == "block" and _active(e, now)}
     for susp in state.get("suspensions") or []:
         if not isinstance(susp, dict) or not susp.get("email"):
             continue
@@ -267,7 +285,10 @@ def build_plan(settings_doc, budgets_doc, caps_policy, caps_rows, caps_projects,
         if node.get("scope") != "project" or not project:
             continue
         try:
-            amount = round(float(node.get("monthlyPaidUsd")), 2)
+            raw_amount = float(node.get("monthlyPaidUsd"))
+            if not math.isfinite(raw_amount):
+                raise ValueError("non-finite")
+            amount = round(raw_amount, 2)
         except (TypeError, ValueError):
             skipped.append({"what": "project budget %s" % project, "reason": "invalid amount"})
             continue
@@ -299,13 +320,20 @@ def caps_state(client):
     policy = client.get("/v1/caps/policy", fresh=True).data or {}
     rows = {}
     reply = client.get_all("/v1/caps/users", {"limit": 500, "fresh": True}, max_pages=40, fresh=True)
+    if (reply.data or {}).get("truncated"):
+        raise CapsApiError(500, "pagination_truncated",
+                           "Caps API /v1/caps/users response was truncated at 40 pages.")
     for row in (reply.data or {}).get("data") or []:
         if isinstance(row, dict) and row.get("email"):
-            rows[str(row["email"]).lower()] = row
+            rows[str(row["email"]).strip().lower()] = row
     projects = {}
-    for row in (client.get("/v1/caps/projects", fresh=True).data or {}).get("data") or []:
+    proj_reply = client.get_all("/v1/caps/projects", {"fresh": True}, max_pages=40, fresh=True)
+    if (proj_reply.data or {}).get("truncated"):
+        raise CapsApiError(500, "pagination_truncated",
+                           "Caps API /v1/caps/projects response was truncated at 40 pages.")
+    for row in (proj_reply.data or {}).get("data") or []:
         if isinstance(row, dict) and isinstance(row.get("configured"), dict) and row.get("project_id"):
-            projects[str(row["project_id"]).lower()] = row["configured"]
+            projects[str(row["project_id"]).strip().lower()] = row["configured"]
     return policy, rows, projects
 
 
@@ -355,8 +383,8 @@ def main(argv=None, environ=None, gcs_reader=None, client_factory=None, out=sys.
             raise InputError("%s does not exist." % args.settings)
         budgets_location = args.budgets or default_budgets_location(args.settings)
         budgets_doc = read_document(budgets_location, gcs_reader) or {}
-        if args.cost_fx is not None and not args.cost_fx > 0:
-            raise InputError("--cost-fx must be a positive number.")
+        if args.cost_fx is not None and (not math.isfinite(args.cost_fx) or args.cost_fx <= 0):
+            raise InputError("--cost-fx must be a finite positive number.")
     except InputError as err:
         print("error: %s" % err, file=sys.stderr)
         return 2

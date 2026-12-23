@@ -99,8 +99,9 @@ Options
   --access-mode MODE  --org-name NAME  --service-name NAME  --billing-account ID
   --oauth-client-json FILE            Web application OAuth client JSON downloaded from Google Cloud Console.
                                       Automatically sets --access-mode google_oauth (bypassing Cloud Run managed IAP
-                                      ServiceNotAllowed) unless --access-mode iap is explicitly passed (secret goes to
-                                      Secret Manager only, never into deploy.*.env or logs)
+                                      ServiceNotAllowed) unless another --access-mode (e.g. google, password, iap) is
+                                      explicitly passed (secret goes to Secret Manager only, never into deploy.*.env or
+                                      logs)
   --iap-oauth-client-json FILE        Web application OAuth client JSON wired into Cloud Run IAP (gcloud iap settings set)
   --dataset NAME  --dataset-location LOC  --ge-locations LIST
   --vpc-network NAME  --vpc-subnet NAME  --vpc-egress MODE  ("none" clears --vpc-network/--vpc-subnet)
@@ -233,6 +234,7 @@ CLI_OAUTH_CLIENT_JSON=""
 CLI_IAP_OAUTH_CLIENT_JSON=""
 CLI_VPC_NETWORK_NONE=0
 CLI_VPC_SUBNET_EXPLICIT=0
+ALLOW_CONFIG_CHANGE=0
 NEW_DEPLOYMENT=0
 EXTRA_ARGS=()      # passed to scripts/deploy.sh
 PREPARE_ARGS=()    # passed to scripts/prepare.sh (--prepare-only); it takes fewer flags than deploy.sh
@@ -383,7 +385,8 @@ while [[ $# -gt 0 ]]; do
     --skip-preflight-blockers|--rotate-caps-api-key) EXTRA_ARGS+=("$1"); shift ;;
     # This run only as well: change an existing deployment's region / settings bucket / session secret on purpose, deploy
     # a separate new dashboard, or add the first-install IAP allowlist entries on an update.
-    --allow-config-change|--sync-iap-access) EXTRA_ARGS+=("$1"); shift ;;
+    --allow-config-change) ALLOW_CONFIG_CHANGE=1; EXTRA_ARGS+=("$1"); shift ;;
+    --sync-iap-access) EXTRA_ARGS+=("$1"); shift ;;
     --new-deployment) NEW_DEPLOYMENT=1; EXTRA_ARGS+=("$1"); shift ;;
     # Resources of an existing deployment (saved): normally inherited from the running dashboard.
     --settings-bucket) need_val "$@"; save_setting SETTINGS_BUCKET "$2"; EXTRA_ARGS+=("$1" "$2"); shift 2 ;;
@@ -401,9 +404,10 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# When --oauth-client-json is passed without --access-mode iap, automatically use direct Google OAuth (google_oauth)
-# and save only the file path / mode in deploy.<project>.env (never raw client_secret contents).
-if [[ -n "$CLI_OAUTH_CLIENT_JSON" && "$CLI_ACCESS_MODE" != "iap" ]]; then
+# When --oauth-client-json is passed without another explicit --access-mode (such as google, password, or iap),
+# automatically use direct Google OAuth (google_oauth) and save only the file path / mode in deploy.<project>.env
+# (never raw client_secret contents).
+if [[ -n "$CLI_OAUTH_CLIENT_JSON" && ( -z "$CLI_ACCESS_MODE" || "$CLI_ACCESS_MODE" == "google_oauth" ) ]]; then
   save_setting ACCESS_MODE google_oauth
   save_setting OAUTH_CLIENT_JSON "$CLI_OAUTH_CLIENT_JSON"
 fi
@@ -577,7 +581,7 @@ NORMALIZED_LINK_PROJECTS=""
 if [[ -n "$CLI_LINK_PROJECTS" && "$CLI_LINK_PROJECTS" != "none" ]]; then
   LINK_OUT=()
   IFS=',' read -r -a RAW_LINK_ARR <<<"$CLI_LINK_PROJECTS"
-  for rlp in "${RAW_LINK_ARR[@]}"; do
+  for rlp in ${RAW_LINK_ARR[@]+"${RAW_LINK_ARR[@]}"}; do
     nlp="$(normalize_project_id "$rlp")"
     [[ -n "$nlp" ]] || continue
     [[ " ${LINK_OUT[*]-} " == *" ${nlp} "* ]] || LINK_OUT+=("$nlp")
@@ -588,12 +592,13 @@ fi
 if [[ "$PREPARE_ONLY" == "1" ]]; then
   PREP_LIST=()
   IFS=',' read -r -a _raw_prep <<<"${TARGET_PROJECTS}${NORMALIZED_LINK_PROJECTS:+,${NORMALIZED_LINK_PROJECTS}}"
-  for _pp in "${_raw_prep[@]}"; do
+  for _pp in ${_raw_prep[@]+"${_raw_prep[@]}"}; do
     _npp="$(normalize_project_id "$_pp")"
     [[ -n "$_npp" ]] || continue
     [[ " ${PREP_LIST[*]-} " == *" ${_npp} "* ]] || PREP_LIST+=("$_npp")
   done
-  PREP_ALL="$(IFS=','; echo "${PREP_LIST[*]}")"
+  PREP_ALL="$(IFS=','; echo "${PREP_LIST[*]-}")"
+  [[ -n "$PREP_ALL" ]] || die "no project selected"
   # prepare.sh takes only the log collection flags (PREPARE_ARGS); a later --dataset-location there wins.
   if [[ "$PREP_ALL" == *,* ]]; then
     exec "$ROOT/scripts/prepare.sh" --projects "$PREP_ALL" --dataset-location "${CLI_REGION:-asia-northeast3}" ${PREPARE_ARGS[@]+"${PREPARE_ARGS[@]}"}
@@ -613,13 +618,20 @@ if [[ "$CLI_VIEWERS" == "none" ]]; then
 elif [[ -n "$CLI_VIEWERS" ]]; then
   save_setting ALLOWED_USERS "$CLI_VIEWERS"
 fi
+saved_in_run() {
+  local i val=""
+  for i in ${SAVE_KEYS[@]+"${!SAVE_KEYS[@]}"}; do
+    [[ "${SAVE_KEYS[$i]}" == "$1" ]] && val="${SAVE_VALS[$i]}"
+  done
+  printf '%s' "$val"
+}
 # running_dashboard PROJECT: true when the dashboard (SERVICE_NAME of this run, default ai-control-plane) already runs
 # in PROJECT in any region (read-only lookup).
 running_dashboard() {
-  local svc="ai-control-plane" i
-  for i in ${SAVE_KEYS[@]+"${!SAVE_KEYS[@]}"}; do
-    [[ "${SAVE_KEYS[$i]}" == "SERVICE_NAME" ]] && svc="${SAVE_VALS[$i]}"
-  done
+  local svc
+  svc="$(saved_in_run SERVICE_NAME)"
+  [[ -n "$svc" ]] || svc="$(saved_setting "$1" SERVICE_NAME)"
+  [[ -n "$svc" ]] || svc="${SERVICE_NAME:-ai-control-plane}"
   acp_discover_existing "$1" "$svc" "" | grep -q $'^STATUS\tfound'
 }
 update_snapshot() {  # update_snapshot FILE KEY=VALUE...: replaces each KEY's line in FILE, or appends it
@@ -651,13 +663,60 @@ PY
 }
 if [[ "$DRY_RUN" != "1" || "${ACP_SAVE_ENV_ON_DRY_RUN:-0}" == "1" ]]; then
   IFS=',' read -r -a SAVE_PROJECTS <<<"$TARGET_PROJECTS"
-  for raw_pid in "${SAVE_PROJECTS[@]}"; do
+  for raw_pid in ${SAVE_PROJECTS[@]+"${SAVE_PROJECTS[@]}"}; do
     pid="$(normalize_project_id "$raw_pid")"
     [[ -n "$pid" ]] || continue
     validate_project_id "$pid" "--project"
     ENV_OUT="$ROOT/deploy.${pid}.env"
+    _disc_status="none"
+    _disc_chosen=""
+    _disc_regions=""
+    _disc_region=""
+    _disc_bucket=""
+    _disc_secret=""
+    if [[ "$NEW_DEPLOYMENT" != "1" ]]; then
+      _disc_svc="$(saved_in_run SERVICE_NAME)"
+      [[ -n "$_disc_svc" ]] || _disc_svc="$(saved_setting "$pid" SERVICE_NAME)"
+      [[ -n "$_disc_svc" ]] || _disc_svc="${SERVICE_NAME:-ai-control-plane}"
+      _eff_region="$CLI_REGION"
+      [[ -n "$_eff_region" || ! -f "$ENV_OUT" ]] || _eff_region="$(saved_setting "$pid" REGION)"
+      while IFS=$'\t' read -r _dk _dk2 _dv; do
+        case "$_dk" in
+          STATUS) _disc_status="$_dk2" ;;
+          REGIONS) _disc_regions="$_dk2" ;;
+          CHOSEN) _disc_chosen="$_dk2" ;;
+          MAP)
+            case "$_dk2" in
+              REGION) _disc_region="$_dv" ;;
+              SETTINGS_BUCKET) _disc_bucket="$_dv" ;;
+              SESSION_SECRET_NAME) _disc_secret="$_dv" ;;
+            esac ;;
+        esac
+      done < <(acp_discover_existing "$pid" "$_disc_svc" "$(trim_ws "$_eff_region")")
+      if [[ "$_disc_status" == "found" && "$ALLOW_CONFIG_CHANGE" != "1" ]]; then
+        _eff_bucket="$(saved_in_run SETTINGS_BUCKET)"
+        [[ -n "$_eff_bucket" || ! -f "$ENV_OUT" ]] || _eff_bucket="$(saved_setting "$pid" SETTINGS_BUCKET)"
+        _eff_secret="$(saved_in_run SESSION_SECRET_NAME)"
+        [[ -n "$_eff_secret" || ! -f "$ENV_OUT" ]] || _eff_secret="$(saved_setting "$pid" SESSION_SECRET_NAME)"
+        _disc_conflicts=()
+        if [[ -z "$_disc_chosen" ]]; then
+          _disc_conflicts+=("REGION: multiple (${_disc_regions})")
+        else
+          [[ -n "$_disc_region" && -n "$_eff_region" && "$(lower_trim "$_eff_region")" != "$_disc_region" ]] \
+            && _disc_conflicts+=("REGION: ${_disc_region} -> $(lower_trim "$_eff_region")")
+          [[ -n "$_disc_bucket" && -n "$_eff_bucket" && "$_eff_bucket" != "$_disc_bucket" ]] \
+            && _disc_conflicts+=("SETTINGS_BUCKET: ${_disc_bucket} -> ${_eff_bucket}")
+          [[ -n "$_disc_secret" && -n "$_eff_secret" && "$_eff_secret" != "$_disc_secret" ]] \
+            && _disc_conflicts+=("SESSION_SECRET_NAME: ${_disc_secret} -> ${_eff_secret}")
+        fi
+        if [[ ${#_disc_conflicts[@]} -gt 0 ]]; then
+          warn "${pid}: skipping $(basename "$ENV_OUT") write because this run conflicts with the running dashboard (${_disc_conflicts[*]-}); deploy.sh will stop with the conflict guide"
+          continue
+        fi
+      fi
+    fi
     PAIRS=("PROJECT_ID=${pid}")
-    if [[ ! -f "$ENV_OUT" && "$NEW_DEPLOYMENT" != "1" ]] && running_dashboard "$pid"; then
+    if [[ ! -f "$ENV_OUT" && "$NEW_DEPLOYMENT" != "1" && "$_disc_status" == "found" ]]; then
       # No snapshot on this machine, but the dashboard already runs: deploy.sh inherits its settings (region, settings
       # bucket, session secret, administrators, ...) and saves them here; only this run's flags are written now.
       printf '# AI Control Plane settings for %s, saved by scripts/install.sh (git-ignored).\n' "$pid" >"$ENV_OUT"
@@ -708,7 +767,7 @@ if [[ "$DRY_RUN" != "1" || "${ACP_SAVE_ENV_ON_DRY_RUN:-0}" == "1" ]]; then
     elif [[ -n "$NORMALIZED_LINK_PROJECTS" ]]; then
       FILT_LINKS=()
       IFS=',' read -r -a _larr <<<"$NORMALIZED_LINK_PROJECTS"
-      for _lp in "${_larr[@]}"; do
+      for _lp in ${_larr[@]+"${_larr[@]}"}; do
         [[ -n "$_lp" && "$_lp" != "$pid" ]] && FILT_LINKS+=("$_lp")
       done
       PER_PID_LINKS=""

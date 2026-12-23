@@ -44,10 +44,20 @@ terraform {
       # google_iap_web_cloud_run_service_iam_member are available in the GA provider.
       version = ">= 7.0.0, < 8.0.0"
     }
+    google-beta = {
+      source  = "hashicorp/google-beta"
+      version = ">= 7.0.0, < 8.0.0"
+    }
   }
 }
 
 provider "google" {
+  project = var.project_id
+  region  = var.region
+}
+
+# Only for google_project_service_identity (the IAP service agent does not exist yet in a brand-new project).
+provider "google-beta" {
   project = var.project_id
   region  = var.region
 }
@@ -163,14 +173,16 @@ resource "google_service_account" "dashboard_sa" {
   display_name = "AI Control Plane runtime"
   description  = "Least-privilege identity for the AI Control Plane Cloud Run service"
   project      = var.project_id
+  depends_on   = [google_project_service.apis]
 }
 
 # 2. Read-path roles on the workspace project.
 resource "google_project_iam_member" "read" {
-  for_each = toset(local.read_roles)
-  project  = var.project_id
-  role     = each.value
-  member   = local.sa_member
+  for_each   = toset(local.read_roles)
+  project    = var.project_id
+  role       = each.value
+  member     = local.sa_member
+  depends_on = [google_project_service.apis]
 }
 
 # Billing export in a different project: read access on that dataset only.
@@ -180,23 +192,26 @@ resource "google_bigquery_dataset_iam_member" "billing_reader" {
   dataset_id = var.billing_dataset_id
   role       = "roles/bigquery.dataViewer"
   member     = local.sa_member
+  depends_on = [google_project_service.apis]
 }
 
 # Separate quota project: allow it to be used as x-goog-user-project.
 resource "google_project_iam_member" "quota_consumer" {
-  count   = local.quota_project != var.project_id ? 1 : 0
-  project = local.quota_project
-  role    = "roles/serviceusage.serviceUsageConsumer"
-  member  = local.sa_member
+  count      = local.quota_project != var.project_id ? 1 : 0
+  project    = local.quota_project
+  role       = "roles/serviceusage.serviceUsageConsumer"
+  member     = local.sa_member
+  depends_on = [google_project_service.apis]
 }
 
 # Optional: read folder/organization IAM policies so inherited Antigravity grants can be
 # detected (otherwise affected users are reported as UNKNOWN / ANCESTOR_UNCHECKED).
 resource "google_organization_iam_member" "ancestor_policy_reader" {
-  count  = var.organization_id != "" ? 1 : 0
-  org_id = var.organization_id
-  role   = "roles/iam.securityReviewer"
-  member = local.sa_member
+  count      = var.organization_id != "" ? 1 : 0
+  org_id     = var.organization_id
+  role       = "roles/iam.securityReviewer"
+  member     = local.sa_member
+  depends_on = [google_project_service.apis]
 }
 
 # The audit log writer used to be a governance role; keep an existing binding instead of re-creating it.
@@ -207,10 +222,11 @@ moved {
 
 # 3. Optional governance write roles (disabled by default).
 resource "google_project_iam_member" "governance" {
-  for_each = (var.grant_project_iam_admin || var.enable_governance_actions) ? toset(local.governance_roles) : toset([])
-  project  = var.project_id
-  role     = each.value
-  member   = local.sa_member
+  for_each   = (var.grant_project_iam_admin || var.enable_governance_actions) ? toset(local.governance_roles) : toset([])
+  project    = var.project_id
+  role       = each.value
+  member     = local.sa_member
+  depends_on = [google_project_service.apis]
 }
 
 # 4. Private, versioned bucket for settings saved from the UI.
@@ -235,6 +251,8 @@ resource "google_storage_bucket" "settings" {
       type = "Delete"
     }
   }
+
+  depends_on = [google_project_service.apis]
 }
 
 resource "google_storage_bucket_iam_member" "settings_object_admin" {
@@ -253,11 +271,12 @@ resource "google_project_service" "apis" {
 
 # 6. Cloud Run v2 service (not public: there is no allUsers invoker binding).
 resource "google_cloud_run_v2_service" "dashboard" {
-  name        = var.service_name
-  location    = var.region
-  project     = var.project_id
-  ingress     = var.ingress
-  iap_enabled = var.enable_iap
+  name                = var.service_name
+  location            = var.region
+  project             = var.project_id
+  ingress             = var.ingress
+  iap_enabled         = var.enable_iap
+  deletion_protection = var.deletion_protection
 
   template {
     service_account = google_service_account.dashboard_sa.email
@@ -319,8 +338,9 @@ resource "google_cloud_run_v2_service" "dashboard" {
 # Caps API key secret: must exist before apply (scripts/deploy.sh issues the key with the Caps bootstrap key and stores
 # it; or create it and add the key as a version by hand). Only the runtime service account may read it.
 data "google_secret_manager_secret" "caps_api_key" {
-  project   = var.project_id
-  secret_id = local.caps_api_key_secret
+  project    = var.project_id
+  secret_id  = local.caps_api_key_secret
+  depends_on = [google_project_service.apis]
 }
 
 resource "google_secret_manager_secret_iam_member" "caps_api_key_accessor" {
@@ -328,16 +348,27 @@ resource "google_secret_manager_secret_iam_member" "caps_api_key_accessor" {
   secret_id = data.google_secret_manager_secret.caps_api_key.secret_id
   role      = "roles/secretmanager.secretAccessor"
   member    = local.sa_member
+
+  depends_on = [google_project_service.apis]
 }
 
-# 7. IAP: the IAP service agent invokes the service; listed principals may pass IAP.
+# 7. IAP: the IAP service agent is created lazily on new projects; ensure it exists before granting roles/run.invoker.
+resource "google_project_service_identity" "iap" {
+  count      = var.enable_iap ? 1 : 0
+  provider   = google-beta
+  project    = var.project_id
+  service    = "iap.googleapis.com"
+  depends_on = [google_project_service.apis]
+}
+
 resource "google_cloud_run_v2_service_iam_member" "iap_invoker" {
-  count    = var.enable_iap ? 1 : 0
-  project  = var.project_id
-  location = var.region
-  name     = google_cloud_run_v2_service.dashboard.name
-  role     = "roles/run.invoker"
-  member   = "serviceAccount:service-${data.google_project.this.number}@gcp-sa-iap.iam.gserviceaccount.com"
+  count      = var.enable_iap ? 1 : 0
+  project    = var.project_id
+  location   = var.region
+  name       = google_cloud_run_v2_service.dashboard.name
+  role       = "roles/run.invoker"
+  member     = "serviceAccount:service-${data.google_project.this.number}@gcp-sa-iap.iam.gserviceaccount.com"
+  depends_on = [google_project_service.apis, google_project_service_identity.iap]
 }
 
 resource "google_iap_web_cloud_run_service_iam_member" "access" {
@@ -347,6 +378,7 @@ resource "google_iap_web_cloud_run_service_iam_member" "access" {
   cloud_run_service_name = google_cloud_run_v2_service.dashboard.name
   role                   = "roles/iap.httpsResourceAccessor"
   member                 = each.value
+  depends_on             = [google_project_service.apis, google_project_service_identity.iap]
 }
 
 # 8. Retired local enforcement engine. The Caps API (installed first) runs per-user usage, caps and their enforcement:

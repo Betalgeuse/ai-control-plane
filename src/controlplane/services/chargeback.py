@@ -445,6 +445,8 @@ def _rollup(month, report, org, facts, rows, index, mode, currency, seat_pricing
                               kind=parsed.kind if parsed else identity.OTHER, unitId=unit_id, unitPath=unit["path"],
                               costCenter=unit["costCenter"], via=via, projects=sorted(item["projects"]),
                               byModel=list(source.get("byModel") or []),
+                              failedRequests=source.get("failedRequests"),
+                              providerMetering=source.get("providerMetering"),
                               tier=source.get("tier") or (tiers[0] if tiers else None),
                               creditSource=source.get("creditSource")))
     user_rows.sort(key=lambda r: (-(r["total"] or 0), r["person"]))
@@ -535,34 +537,65 @@ def close(ctx):
     facts = model["facts"]
     if len(facts) + len(model["users"]) > MAX_CLOSE_ROWS:
         raise ApiError("bad_request", "The month close has too many rows (more than %d)." % MAX_CLOSE_ROWS)
-    seq = len(earlier) + 1
-    close_id = "c_%s_%d" % (month.replace("-", ""), seq)
-    doc_name = "chargeback_close_%s_%d" % (month.replace("-", "_"), seq)
+    base_count = len(earlier)
+    max_seq = base_count
+    month_compact = month.replace("-", "")
+    prefix = "c_%s_" % month_compact
+    for item in earlier:
+        cid = str(item.get("closeId") or "")
+        if cid.startswith(prefix) and cid[len(prefix):].isdigit():
+            max_seq = max(max_seq, int(cid[len(prefix):]))
     fact_rows = _fact_rows(facts)
     digest = hashlib.sha256(json.dumps(fact_rows, separators=(",", ":"), ensure_ascii=False)
                             .encode("utf-8")).hexdigest()
     closed_at = iso(governance.utcnow())
-    snapshot = {"closeId": close_id, "month": month, "closedAt": closed_at, "closedBy": ctx.identity.email,
-                "orgVersion": model["orgVersion"], "inputsSha256": digest, "summary": model["summary"],
-                "users": model["users"]}
+    seq = close_id = doc_name = snapshot = None
+    for offset in range(16):
+        cand_seq = max_seq + 1 + offset
+        cand_id = "c_%s_%d" % (month_compact, cand_seq)
+        cand_doc = "chargeback_close_%s_%d" % (month.replace("-", "_"), cand_seq)
+        cand_snap = {"closeId": cand_id, "month": month, "closedAt": closed_at, "closedBy": ctx.identity.email,
+                     "orgVersion": model["orgVersion"], "inputsSha256": digest, "summary": model["summary"],
+                     "users": model["users"]}
+        outcome = {"status": "saved", "snapshot": cand_snap}
 
-    def save_snapshot(doc):
-        if doc.get("closeId"):
+        def save_snapshot(doc, _id=cand_id, _snap=cand_snap, _out=outcome):
+            existing_id = doc.get("closeId")
+            if existing_id:
+                if existing_id == _id and doc.get("month") == month and doc.get("inputsSha256") == digest:
+                    _out["status"] = "reused"
+                    _out["snapshot"] = dict(doc)
+                    return False
+                _out["status"] = "occupied"
+                return False
+            doc.update(_snap)
+            return True
+
+        store.mutate(cand_doc, save_snapshot)
+        if outcome["status"] in ("saved", "reused"):
+            seq, close_id, doc_name, snapshot = cand_seq, cand_id, cand_doc, outcome["snapshot"]
+            closed_at = snapshot.get("closedAt") or closed_at
+            break
+        # Occupied by a different snapshot: if already indexed in CLOSES_DOC it is a concurrent close; otherwise it is
+        # an orphan from an interrupted attempt, so advance to the next sequence number.
+        if any(c.get("closeId") == cand_id for c in _closes(ctx)):
             raise ApiError("conflict", "Another month close was saved at the same time. Reload and try again.")
-        doc.update(snapshot)
-        return True
+    if snapshot is None:
+        raise ApiError("conflict", "Another month close was saved at the same time. Reload and try again.")
 
     def append(doc):
         closes = [c for c in doc.get("closes") or [] if isinstance(c, dict)]
-        if len([c for c in closes if c.get("month") == month]) != seq - 1:
+        if any(c.get("closeId") == close_id for c in closes):
+            return True
+        if len([c for c in closes if c.get("month") == month]) != base_count:
             raise ApiError("conflict", "Another month close was saved at the same time. Reload and try again.")
         closes.append({"month": month, "closeId": close_id, "doc": doc_name, "closedAt": closed_at,
-                       "closedBy": ctx.identity.email, "orgVersion": model["orgVersion"],
+                       "closedBy": snapshot.get("closedBy") or ctx.identity.email,
+                       "orgVersion": snapshot.get("orgVersion") or model["orgVersion"],
                        "inputsSha256": digest, "rows": len(facts)})
         doc["closes"] = closes
         return True
 
-    store.mutate(doc_name, save_snapshot)
     store.mutate(CLOSES_DOC, append)
     governance.write_audit(ctx, "chargeback_close", {"month": month, "closeId": close_id, "rows": len(facts),
                                                      "inputsSha256": digest, "orgVersion": model["orgVersion"],
@@ -609,12 +642,14 @@ def _decimal_text(cents):
 def _copy_to_bigquery(ctx, dataset_ref, snapshot, facts, summary):
     """Appends the close to <dataset>.chargeback_close (created on first use). Never raises: the internal snapshot is
     the record, a failed copy is a warning."""
-    project, _, dataset = dataset_ref.rpartition(".")
-    project = project or ctx.project
-    label = "bigquery:%s.%s" % (dataset, CLOSE_TABLE)
-    if not (config.valid_project(project) and re.match(r"^[A-Za-z0-9_]{1,1024}\Z", dataset or "")):
-        ctx.warn(label, "not_configured", "The chargeback close dataset is not a valid identifier.")
+    parsed_ref = config.parse_dataset_ref(dataset_ref, ctx.project)
+    if parsed_ref is None:
+        raw_ds = str(dataset_ref or "").strip().rsplit(":", 1)[-1].rsplit(".", 1)[-1]
+        ctx.warn("bigquery:%s.%s" % (raw_ds, CLOSE_TABLE), "not_configured",
+                 "The chargeback close dataset is not a valid identifier.")
         return None
+    project, dataset = parsed_ref
+    label = "bigquery:%s.%s" % (dataset, CLOSE_TABLE)
     base = "%s/projects/%s/datasets/%s/tables" % (BQ_V2, project, dataset)
     org = None
     try:

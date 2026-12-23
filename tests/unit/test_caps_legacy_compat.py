@@ -23,6 +23,7 @@ from fake_caps_api import API_KEY, FakeCapsState, fact, start_fake_caps
 
 from controlplane import timeutil
 from controlplane.caps_client import CapsClient
+from controlplane.httpkit import ApiError
 from controlplane.security import Identity, uid_for
 from controlplane.settings_store import AuxDocStore, MemoryStore, SettingsManager
 from controlplane.services import (
@@ -323,11 +324,11 @@ class LegacyV1412CompatTest(_CapsCompatBase):
         self.assertTrue(any(w["code"] == "scope_filtered" for w in ctx.warnings))
 
     def test_legacy_v1412_project_caps_preserve_services_exceptions_and_currency(self):
-        # Pre-existing custom project cap in Caps API v1.4.12 with non-USD currency (KRW: monthly_usd=None, amount=500.0)
+        # Pre-existing custom project cap in Caps API v1.4.12 with non-USD currency (KRW: monthly_usd=None, amount=500000.0)
         self.state.project_caps["hub-proj"] = {
             "project_id": "hub-proj",
             "monthly_usd": None,
-            "amount": 500.0,
+            "amount": 500000.0,
             "currency": "KRW",
             "action": "hard_cap",
             "services": ["antigravity"],
@@ -335,25 +336,39 @@ class LegacyV1412CompatTest(_CapsCompatBase):
         }
         s = copy.deepcopy(self.mgr.snapshot()[0])
         s["governance"]["antigravity"]["spend_caps"] = True
+        ctx_no_fx = self.ctx(body={"nodes": [{"scope": "project", "project": "hub-proj", "monthlyPaidUsd": 750.0,
+                                              "action": "hard_cap"}]}, settings=s)
+        # Without an FX rate, syncing a USD budget into a KRW cap must be refused (never write $750 as 750 KRW).
+        with self.assertRaises(ApiError) as cm_fx:
+            caps_budgets.save_budgets(ctx_no_fx)
+        self.assertEqual(cm_fx.exception.code, "conflict")
+        self.assertEqual((cm_fx.exception.details or {}).get("reason"), "fx_unavailable")
+        self.assertEqual(self.state.project_caps["hub-proj"]["amount"], 500000.0)
+
+        # With FX rate (1 USD = 1350 KRW), $750 converts to 1,012,500 KRW while preserving services/exceptions.
+        self.mgr.mutate_pricing(
+            lambda st: st.update({"fx": {"rates": {"KRW": {"rate": 1350.0, "source": "test"}}}}),
+            "admin@example.com",
+        )
         ctx = self.ctx(body={"nodes": [{"scope": "project", "project": "hub-proj", "monthlyPaidUsd": 750.0,
                                         "action": "hard_cap"}]}, settings=s)
         caps_budgets.save_budgets(ctx)
         saved = self.state.project_caps["hub-proj"]
         self.assertIsNone(saved["monthly_usd"])
-        self.assertEqual(saved["amount"], 750.0)
+        self.assertEqual(saved["amount"], 1012500.0)
         self.assertEqual(saved["services"], ["antigravity"])
         self.assertEqual(saved["exceptions"], ["vip@example.com", "svc@proj.iam.gserviceaccount.com"])
         self.assertEqual(saved["currency"], "KRW")
         put_writes = [b for m, p, b in self.state.writes if m == "PUT" and p == "/v1/caps/projects/hub-proj"]
-        self.assertEqual(put_writes[-1].get("amount"), 750.0)
+        self.assertEqual(put_writes[-1].get("amount"), 1012500.0)
         self.assertEqual(put_writes[-1].get("currency"), "KRW")
         self.assertNotIn("monthly_usd", put_writes[-1])
 
-        # apply_spend_caps MUST also send amount+currency and preserve services/exceptions!
+        # apply_spend_caps MUST also send converted amount+currency and preserve services/exceptions!
         ctx2 = self.ctx(body={"dryRun": False}, settings=s)
         caps_budgets.apply_spend_caps(ctx2)
         applied = self.state.project_caps["hub-proj"]
-        self.assertEqual(applied["amount"], 750.0)
+        self.assertEqual(applied["amount"], 1012500.0)
         self.assertEqual(applied["services"], ["antigravity"])
         self.assertEqual(applied["exceptions"], ["vip@example.com", "svc@proj.iam.gserviceaccount.com"])
         self.assertEqual(applied["currency"], "KRW")

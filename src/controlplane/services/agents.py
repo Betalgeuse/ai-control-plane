@@ -7,7 +7,7 @@ import datetime as dt
 import logging
 import re
 
-from .. import config, timeutil
+from .. import config, identity as _identity, timeutil
 from ..gcp import GcpError
 from ..security import uid_for
 from . import base as _base
@@ -639,20 +639,44 @@ def deployments(ctx):
             model_totals[key] = (tokens["total"] if tsource or entry["agy"] else None,
                                  entry["cost"] if mdata["status"]["billing"] else None)
     if ok and id_rows is not None:
-        usage = []
+        # Aggregate normalized model IDs before computing shares so raw aliases (e.g. versioned suffixes)
+        # neither emit duplicate (principal, model) rows nor double-count model_calls above 100%.
+        by_pair = {}
+        observed_by_model = {}
+        raw_totals_by_model = {}
         for row in id_rows:
             principal = row.get("principal")
             if not principal:
                 continue
-            raw_model = row.get("model")
+            raw_model = str(row.get("model") or "")
             key = models_service.normalize_model_id(raw_model)
+            if not key:
+                continue
             calls = to_int(row.get("calls"))
-            model_calls = to_int(row.get("model_calls")) or calls
-            share = calls / model_calls if model_calls else 0.0
+            if calls <= 0:
+                continue
+            pair = (principal, key)
+            by_pair[pair] = by_pair.get(pair, 0) + calls
+            observed_by_model[key] = observed_by_model.get(key, 0) + calls
+            raw_tot = to_int(row.get("model_calls")) or calls
+            bucket = raw_totals_by_model.setdefault(key, {})
+            if raw_tot > bucket.get(raw_model, 0):
+                bucket[raw_model] = raw_tot
+        usage = []
+        for (principal, key), calls in sorted(by_pair.items(), key=lambda kv: (-kv[1], kv[0][0], kv[0][1])):
+            model_calls = max(observed_by_model[key], sum(raw_totals_by_model.get(key, {}).values()))
+            share = min(1.0, calls / model_calls) if model_calls else 0.0
             tokens, cost = model_totals.get(key, (None, None))
-            human = "@" in principal and not principal.endswith(".gserviceaccount.com") and \
-                not principal.startswith("principal://")
-            usage.append({"principal": principal, "type": "user" if human else "service_account", "model": key,
+            parsed = _identity.parse(principal)
+            if parsed is not None and parsed.kind == _identity.WORKFORCE:
+                ptype = "workforce"
+            elif parsed is not None and parsed.kind == _identity.GOOGLE_USER:
+                ptype = "user"
+            elif isinstance(principal, str) and principal.lower().startswith("principal://agents."):
+                ptype = "agent_identity"
+            else:
+                ptype = "service_account"
+            usage.append({"principal": principal, "type": ptype, "model": key,
                           "calls": calls,
                           "allocatedTokens": int(round(tokens * share)) if tokens is not None else None,
                           "allocatedCost": round(cost * share, 4) if cost is not None else None,

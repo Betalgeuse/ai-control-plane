@@ -466,11 +466,11 @@ class SwrCacheTest(Base):
         c = self.client(cache_ttl=60, stale_ttl=900, swr_ttl=600)
         c.get("/v1/health")
         self.clock.now += 120
-        cache_mod._REVALIDATING.active = True
+        tok = cache_mod._REVALIDATING.set(True)
         try:
             c.get("/v1/health")
         finally:
-            cache_mod._REVALIDATING.active = False
+            cache_mod._REVALIDATING.reset(tok)
         # Must have fetched synchronously (not returned stale copy from CapsClient SWR).
         self.assertEqual(self.state.count("GET", "/v1/health"), 2)
 

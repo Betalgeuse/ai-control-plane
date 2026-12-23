@@ -633,7 +633,8 @@ function paintModels(state, el) {
   const q = state.filter.query.trim().toLowerCase();
   const filtered = configs.filter((c) => {
     if (!q) return true;
-    const text = `${c.project} ${c.location} ${(c.models.allowedModels || []).join(' ')} ${(c.models.allowedThirdPartyModels || []).join(' ')}`.toLowerCase();
+    const m = c.models || {};
+    const text = `${c.project || ''} ${c.location || ''} ${(m.allowedModels || []).join(' ')} ${(m.allowedThirdPartyModels || []).join(' ')}`.toLowerCase();
     return text.includes(q);
   });
   if (!filtered.length) {
@@ -710,6 +711,9 @@ function paintModelMatrix(state, configs, el) {
   const bodyRows = [];
   let provider = null;
   rows.forEach((r) => {
+    const vals = configs.map((c) => modelAvailability(c, r));
+    const mixed = new Set(vals.map((v) => v.code)).size > 1;
+    if (state.filter.mixedOnly && !mixed) return;
     if (r.provider !== provider) {
       provider = r.provider;
       const label = provider === 'partner' ? t('Third-party models (PAYG)') : t('Google (Gemini) models');
@@ -717,9 +721,6 @@ function paintModelMatrix(state, configs, el) {
         h('th', { class: 'fm-feature-col', scope: 'rowgroup' }, label),
         h('td', { colspan: configs.length })));
     }
-    const vals = configs.map((c) => modelAvailability(c, r));
-    const mixed = new Set(vals.map((v) => v.code)).size > 1;
-    if (state.filter.mixedOnly && !mixed) return;
     bodyRows.push(h('tr', { class: ['fm-row', mixed ? 'mixed' : ''] },
       h('th', { class: 'fm-feature-col', scope: 'row' },
         h('div', { class: 'fm-feature-text' },
@@ -730,6 +731,11 @@ function paintModelMatrix(state, configs, el) {
       vals.map((v) => h('td', { class: 'fm-cell-td' },
         badge(t(MODEL_AVAIL_LABELS[v.code] || v.code), v.tone, { size: 'sm', dot: v.tone !== 'neutral' })))));
   });
+
+  if (!bodyRows.length) {
+    mount(el, emptyState({ icon: 'filter', title: t('No models match the search'), body: t('Clear the search or turn off Mixed settings only.'), compact: true }));
+    return;
+  }
 
   mount(el, h('div', { class: 'fm-wrap' },
     h('table', { class: 'fm-table' },
@@ -834,6 +840,11 @@ function paintSettings(state, el) {
           badge(row.text(c), row.tone(c), { size: 'sm', dot: row.tone(c) !== 'neutral' }));
       })));
   });
+
+  if (!bodyRows.length) {
+    mount(el, emptyState({ icon: 'filter', title: t('No settings match the filters'), body: t('Clear the search or turn off Mixed settings only.'), compact: true }));
+    return;
+  }
 
   mount(el, h('div', { class: 'fm-wrap' },
     h('table', { class: 'fm-table' },

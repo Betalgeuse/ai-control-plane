@@ -641,6 +641,10 @@ def _group_usage_rows(client, start, end):
     return reply, rows
 
 
+def _has_calls(m):
+    return bool(m["tokens"] or m["requests"] or m["cost"] or caps_usage.sum_metering(m["meters"])["failedRequests"])
+
+
 def _enrich_groups_with_usage(groups, usage_rows=None, cap_rows=None, is_custom_range=False, policy=None, ctx=None):
     """Hydrates every group (Caps-managed AND inherited GCP IAM groups) with aggregated `models[]` and per-member
     `memberUsage[]` drill-down rows. Preserves all existing fields and backfills `usage` on inherited/local groups
@@ -674,6 +678,7 @@ def _enrich_groups_with_usage(groups, usage_rows=None, cap_rows=None, is_custom_
                 member_emails.append(norm)
 
         grp_models = {}
+        grp_bases = []
         member_usage = []
         tot_reqs = 0
         tot_toks = 0
@@ -702,7 +707,8 @@ def _enrich_groups_with_usage(groups, usage_rows=None, cap_rows=None, is_custom_
                 mtoks = to_int(m.get("total_tokens"))
                 mreqs = to_int(m.get("requests"))
                 mcost = _num_or_none(m.get("estimated_cost")) or 0.0
-                rec = per_model.setdefault(mname, {"model": mname, "tokens": 0, "requests": 0, "cost": 0.0})
+                rec = per_model.setdefault(mname, {"model": mname, "tokens": 0, "requests": 0, "cost": 0.0, "meters": []})
+                rec["meters"].append(caps_usage.metering(m))
                 rec["tokens"] += mtoks
                 rec["requests"] += mreqs
                 rec["cost"] += mcost
@@ -714,16 +720,19 @@ def _enrich_groups_with_usage(groups, usage_rows=None, cap_rows=None, is_custom_
                         "tokens": m["tokens"],
                         "requests": m["requests"],
                         "cost": round(m["cost"], 4),
+                        **caps_usage.sum_metering(m["meters"]),
                     }
                     for m in per_model.values()
-                    if m["tokens"] > 0 or m["requests"] > 0 or m["cost"] > 0
+                    if _has_calls(m)
                 ),
                 key=lambda m: (-m["cost"], -m["tokens"], -m["requests"], m["model"]),
             )
             for m in per_model.values():
-                if m["tokens"] == 0 and m["requests"] == 0 and m["cost"] == 0.0:
+                if not _has_calls(m):
                     continue
-                gm = grp_models.setdefault(m["model"], {"model": m["model"], "tokens": 0, "requests": 0, "cost": 0.0})
+                gm = grp_models.setdefault(m["model"], {"model": m["model"], "tokens": 0, "requests": 0, "cost": 0.0,
+                                                        "meters": []})
+                gm["meters"] += m["meters"]
                 gm["tokens"] += m["tokens"]
                 gm["requests"] += m["requests"]
                 gm["cost"] += m["cost"]
@@ -770,7 +779,11 @@ def _enrich_groups_with_usage(groups, usage_rows=None, cap_rows=None, is_custom_
                 "utilizationPct": util_out,
                 "status": status_out,
                 "models": models_list,
+                # A person with no model row: the person's own counters, unless other services are in them too.
+                **caps_usage.sum_metering([caps_usage.metering(m) for m in raw_models] if all_by_model
+                                          else [caps_usage.metering(urow)]),
             }
+            grp_bases += caps_usage.usage_bases(raw_models)
             if prot.get("protected"):
                 mu_row["protected"] = True
                 mu_row["protectedReason"] = prot.get("reason")
@@ -784,6 +797,7 @@ def _enrich_groups_with_usage(groups, usage_rows=None, cap_rows=None, is_custom_
                     "tokens": m["tokens"],
                     "requests": m["requests"],
                     "cost": round(m["cost"], 4),
+                    **caps_usage.sum_metering(m["meters"]),
                 }
                 for m in grp_models.values()
             ),
@@ -791,6 +805,13 @@ def _enrich_groups_with_usage(groups, usage_rows=None, cap_rows=None, is_custom_
         )
         g["models"] = models_out
         g["memberUsage"] = member_usage
+        # GET /v1/caps/groups has no basis, WTU, logged cost or failed calls of its own: they come from the members.
+        g.update(caps_usage.sum_metering(member_usage))
+        qb = g.get("quotaBreakdown")
+        if isinstance(qb, dict) and not (qb.get("excludeIncludedQuota") and qb.get("hasIncluded")):
+            bases = {b["costBasis"] for b in grp_bases}
+            if bases:
+                qb["costBasis"] = bases.pop() if len(bases) == 1 else "mixed"
         if is_custom_range:
             g["usage"] = {
                 "requests": tot_reqs,
@@ -1533,6 +1554,8 @@ def save_group(ctx):
     remove_rule = has_rule and rule_raw is None
 
     client = caps_governance._require_client(ctx)
+    if rule_raw is not None:
+        caps_rules.require_support(ctx, rule_raw)
     native = _is_caps_groups_supported(ctx, client)
     fw = caps_governance.Forwarder(ctx)
 
@@ -2033,12 +2056,17 @@ def _over_without_rule(email, row, fallback):
     if rule.get("metered_services") or any(r.get("pool") == "shared" or r.get("meteredServices") or r.get("projectCaps")
                                            or r.get("serviceCaps") for r in rules):
         return True
+    strictest = policy.get("group_resolution") == "strictest"
     first = rules[0] if rules else None
+    if strictest and any(r.get("type") == "block" for r in rules):
+        return True
+    if strictest and any(r.get("type") == "limit" for r in rules):
+        first = None   # an allow rule does not lift the limit of another group
     if first and first.get("type") != "limit":
         return first.get("type") == "block"
     tokens, requests, cost, _source = caps_governance._effective_group_caps(
         member_groups.get(email), groups_by_id, to_int(policy.get("token_cap")), to_int(policy.get("request_cap")),
-        float(policy.get("cost_cap") or 0.0), False)
+        float(policy.get("cost_cap") or 0.0), False, policy.get("group_resolution"))
     caps = [{"tokenCap": tokens, "requestCap": requests, "costCap": cost}]
     for entry in (policy.get("project_defaults") or {}).values():
         if isinstance(entry, dict):
@@ -2097,8 +2125,10 @@ def bulk_user_action(ctx):
     until = caps_governance._until_text(caps_governance._period_end(ctx, internal)) if scope == "period" else None
     admins = (ctx.settings.get("security") or {}).get("admins") or []
     fw = caps_governance.Forwarder(ctx)
-    previews = act in ("limit", "clear_rule") and \
-        caps_identity.POLICY_PREVIEW in caps_identity.features(ctx)["capabilities"]
+    feats = caps_identity.features(ctx)
+    if act in ("limit", "clear_rule") and not feats["known"]:
+        raise ApiError("unavailable", "The Caps API is unavailable, so the change was not applied. Try again later.")
+    previews = act in ("limit", "clear_rule") and caps_identity.POLICY_PREVIEW in feats["capabilities"]
     fallback = _fallback_caps(ctx) if previews and act == "clear_rule" else None
     cap_rows = dict(internal.get("capsRows") or {})
     service_rows = internal.get("capsServiceRows") or {}

@@ -19,7 +19,7 @@ import {
   tabs, progress, textInput, errorState, skeleton, openModal, infoTip, searchBox, field,
 } from '../core/components.js';
 import { errorText, noticeText, serverText } from '../core/messages.js';
-import { pageFlow, openUserDrawer, modelCostCell, costShareCell, filteredCostSummary, quotaCostCell, extractQuota } from './_shared.js';
+import { pageFlow, openUserDrawer, modelCostCell, costShareCell, filteredCostSummary, quotaCostCell, extractQuota, costBasisBadge, meteringColumns, withMetering } from './_shared.js';
 
 const MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
 const UNASSIGNED = 'u_unassigned';
@@ -113,7 +113,7 @@ function renderPage(ctx, body, d, actionSlot) {
 const UNIT_ACTIONS = ['suspend', 'review', 'notify'];
 const PROJECT_ACTIONS = ['notify', 'hard_cap'];
 const HARD_CAP_THRESHOLDS = [50, 80, 100];
-const PROJECT_ID_RE = /^[a-z][a-z0-9-]{4,61}[a-z0-9]$/;
+const PROJECT_ID_RE = /^(?:(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}:)?[a-z][a-z0-9-]{4,61}[a-z0-9]$/;
 
 function viewTabs(ctx, view, month) {
   return tabs([
@@ -423,7 +423,7 @@ function budgetEditor(ctx, doc, units, unitById, admin) {
       try {
         await api.post('/api/v1/budgets', { nodes: out });
         toast({ title: t('Budgets saved'), text: t('{n} budgets apply from the next enforcement run.', { n: fmt.int(out.length) }), tone: 'success' });
-        ctx.rerender();
+        if (!ctx.signal.aborted) ctx.rerender();
       } catch (e) {
         setBusy(save, false);
         err.textContent = errorText(e);
@@ -642,18 +642,25 @@ function spendCapsCard(ctx, admin) {
   });
   if (admin) c.append(actions);
   let liftCap = null;
+  let refreshSeq = 0;
+  let refreshAc = null;
+  if (ctx.signal) ctx.signal.addEventListener('abort', () => { if (refreshAc) refreshAc.abort(); }, { once: true });
   const refresh = async () => {
+    const seq = ++refreshSeq;
+    if (refreshAc) refreshAc.abort();
+    const ac = new AbortController();
+    refreshAc = ac;
     actions.hidden = true;
     mount(host, skeleton('lines'));
     try {
-      const res = await api.get(SPEND_CAPS_PATH, null, { signal: ctx.signal });
-      if (ctx.signal.aborted) return;
+      const res = await api.get(SPEND_CAPS_PATH, null, { signal: ac.signal });
+      if (seq !== refreshSeq || ac.signal.aborted || ctx.signal.aborted) return;
       const sc = res.data || {};
       mount(host);
       renderSpendCaps(ctx, host, sc, admin, liftCap);
       actions.hidden = !(admin && sc.enabled === true && sc.accountConfigured !== false && !sc.error);
     } catch (err) {
-      if (isAbort(err) || ctx.signal.aborted) return;
+      if (isAbort(err) || seq !== refreshSeq || ac.signal.aborted || ctx.signal.aborted) return;
       // A server without the spend caps routes, or a role that may not read them, leaves the card out.
       if (err instanceof ApiError && (err.status === 404 || err.status === 403)) {
         c.remove();
@@ -885,17 +892,17 @@ async function closeMonth(ctx, d, btn) {
       tone: notes.length ? 'warning' : 'success',
       timeout: notes.length ? 10000 : 5000,
     });
-    ctx.rerender();
+    if (!ctx.signal.aborted) ctx.rerender();
   } catch (err) {
     setBusy(btn, false);
     toast({ title: t('Month close failed'), text: errorText(err), tone: 'danger', timeout: 9000 });
     // Someone else closed the month meanwhile: show the current state.
-    if (err && err.code === 'conflict') ctx.rerender();
+    if (err && err.code === 'conflict' && !ctx.signal.aborted) ctx.rerender();
   }
 }
 
 /** The single basis label: what is charged follows the Regular quota billing setting (Settings > Governance policy). */
-function basisLine(ctx, d) {
+export function basisLine(ctx, d) {
   const qb = d.quotaBasis;
   const closed = d.status === 'closed';
   let label = t('Basis: as calculated at the month close');
@@ -908,6 +915,7 @@ function basisLine(ctx, d) {
   else if (d.complete === false && !d.current) note = t('Usage data for this month may still be incomplete.');
   return h('div', { class: 'row wrap cb-basis' },
     badge(label, 'neutral', { title: t('Set by Regular quota billing in Settings > Governance policy.') }),
+    costBasisBadge(d.costBasis),
     qb && isAdmin() ? button({ label: t('Change'), variant: 'ghost', size: 'sm', onClick: () => ctx.navigate('#/settings/governance') }) : null,
     note ? h('span', { class: 'muted' }, note) : null);
 }
@@ -1101,7 +1109,7 @@ function unitColumns(d, ccy, base) {
   ];
 }
 
-function peopleColumns(d, ccy) {
+function peopleColumns(d, ccy, rows = []) {
   return [
     {
       key: 'person',
@@ -1128,8 +1136,9 @@ function peopleColumns(d, ccy) {
       csv: (r) => (Array.isArray(r.byModel) ? r.byModel.map((m) => `${m.model}:${isNum(m.cost) ? m.cost : m.tokens}`).join('|') : ''),
     },
     { key: 'requests', label: t('Requests'), align: 'num', format: fmt.int },
-    { key: 'tokens', label: t('Tokens'), align: 'num', format: fmt.compact },
+    { key: 'tokens', label: t('Tokens'), align: 'num', render: (r) => withMetering(h('span', null, fmt.compact(r.tokens)), r), value: (r) => r.tokens, csv: (r) => r.tokens },
     ...amountColumns(d, ccy, (r) => r),
+    ...meteringColumns(rows, { exportOnly: true }),
   ].concat(d.seatPricing ? [{ key: 'tier', label: t('Edition'), render: (r) => tierLabel(r.tier) || DASH, value: (r) => tierLabel(r.tier), csv: (r) => tierLabel(r.tier) }] : []);
 }
 
@@ -1224,6 +1233,8 @@ function breakdownCard(ctx, d, orgEmpty) {
             excludeIncludedQuota: m.excludeIncludedQuota,
             surface: m.surface,
             costShare: share,
+            failedRequests: m.failedRequests,
+            providerMetering: m.providerMetering,
           });
         });
       });
@@ -1260,12 +1271,14 @@ function breakdownCard(ctx, d, orgEmpty) {
               key: 'cost', label: t('Usage cost'), align: 'num', title: t('List cost at unit prices'),
               render: (r) => {
                 const q = extractQuota(r);
-                return q && q.hasSplit ? quotaCostCell(r, ccy, { showSub: true, costField: 'cost' }) : moneyCell(r.cost, ccy, true);
+                return q && q.hasSplit ? quotaCostCell(r, ccy, { showSub: true, costField: 'cost' })
+                  : h('div', { class: 'cell-stack' }, moneyCell(r.cost, ccy, true), costBasisBadge(r.costBasis));
               },
               value: (r) => r.cost,
               csv: (r) => r.cost,
             },
             { key: 'costShare', label: t('Cost share'), align: 'num', render: (r) => costShareCell(r.costShare), value: (r) => r.costShare, csv: (r) => (isNum(r.costShare) ? r.costShare : '') },
+            ...meteringColumns(filtered),
           ],
           rows: filtered,
           pageSize: 25,
@@ -1284,7 +1297,7 @@ function breakdownCard(ctx, d, orgEmpty) {
     mount(hosts.people,
       notice ? h('div', { class: 'card-body flush-top' }, notice) : null,
       dataTable({
-        columns: peopleColumns(d, ccy),
+        columns: peopleColumns(d, ccy, baseRows),
         rows: baseRows,
         pageSize: 25,
         exportName: `chargeback-people-${month}`,
@@ -1417,14 +1430,22 @@ function orgSection(ctx, d) {
     summaryHost.hidden = false;
     if (editBtn) editBtn.disabled = false;
   };
-  const openEditor = () => {
+  const openEditor = async () => {
     if (!requireAdmin(t('Edit organization'))) return;
     summaryHost.hidden = true;
     editorHost.hidden = false;
     if (editBtn) editBtn.disabled = true;
-    load(editorHost, () => api.get('/api/v1/org/editor', null, { signal: ctx.signal }), (res) => {
-      mount(editorHost, orgEditor(ctx, res.data || {}, { onSaved: () => ctx.rerender(), onCancel: closeEditor }));
-    }, { skeletonKind: 'block', height: 240, signal: ctx.signal });
+    mount(editorHost, skeleton('block', 240));
+    try {
+      const res = await api.get('/api/v1/org/editor', null, { signal: ctx.signal });
+      if (ctx.signal.aborted || editorHost.hidden) return;
+      mount(editorHost, orgEditor(ctx, res.data || {}, { onSaved: () => { if (!ctx.signal.aborted) ctx.rerender(); }, onCancel: closeEditor }));
+    } catch (err) {
+      if (isAbort(err) || ctx.signal.aborted) return;
+      mount(editorHost, h('div', { class: 'stack' },
+        errorState(err, { compact: true, onRetry: openEditor }),
+        h('div', { class: 'row', style: { justifyContent: 'flex-end' } }, button({ label: t('Cancel'), onClick: closeEditor }))));
+    }
   };
   const editBtn = admin ? button({
     label: empty ? t('Create organization units') : t('Edit organization'),
@@ -1767,7 +1788,7 @@ function csvImport(ctx) {
         }),
         tone: 'success',
       });
-      ctx.rerender();
+      if (!ctx.signal.aborted) ctx.rerender();
     } catch (err) {
       setBusy(applyBtn, false);
       cancelBtn.disabled = false;

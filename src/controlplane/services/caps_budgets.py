@@ -25,10 +25,11 @@ from __future__ import annotations
 # pylint: disable=protected-access
 
 import logging
+import math
 
 from ..caps_client import CapsApiError, CapsClient
 from ..httpkit import ApiError
-from . import budgets, caps_governance, caps_identity, caps_policy
+from . import budgets, caps_governance, caps_identity, caps_policy, pricing_sync
 
 LOG = logging.getLogger("controlplane.caps_budgets")
 
@@ -95,16 +96,72 @@ def _explicit_project_extras(raw_nodes):
     return extras
 
 
-def _project_cap_body(amount, action, existing=None, explicit=None, apply=False, dry_run=False):
+def _rec_currency(rec):
+    raw = str((rec or {}).get("currency") or "").strip().upper() if isinstance(rec, dict) else ""
+    return raw if (len(raw) == 3 and raw.isalpha()) else "USD"
+
+
+def _rec_amount(rec):
+    if not isinstance(rec, dict):
+        return None
+    ccy = _rec_currency(rec)
+    if ccy == "USD" and rec.get("monthly_usd") is not None:
+        raw = rec.get("monthly_usd")
+    else:
+        raw = rec.get("amount") if rec.get("amount") is not None else rec.get("monthly_usd")
+    if isinstance(raw, bool) or raw is None:
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return val if math.isfinite(val) else None
+
+
+def _convert_usd_to_ccy(ctx, amount_usd, currency):
+    """Converts a USD budget amount to `currency` via pricing_sync.fx_rate, or returns None when FX is unavailable."""
+    ccy = str(currency or "USD").strip().upper()
+    if ccy == "USD":
+        return round(float(amount_usd), 2)
+    if ctx is None:
+        return None
+    try:
+        info = pricing_sync.fx_rate(ctx, ccy)
+    except Exception:  # pylint: disable=broad-except
+        return None
+    if not isinstance(info, dict):
+        return None
+    raw_rate = info.get("rate")
+    if isinstance(raw_rate, bool) or raw_rate is None:
+        return None
+    try:
+        rate = float(raw_rate)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(rate) or rate <= 0:
+        return None
+    return round(float(amount_usd) * rate, 2)
+
+
+def _project_cap_body(amount, action, existing=None, explicit=None, apply=False, dry_run=False, ctx=None, project=None):
     """Builds a PUT /v1/caps/projects/{project_id} body while preserving existing `services`, `exceptions`, and
     `currency` so budget saves / spend-cap applies never wipe custom project cap rules on legacy or current Caps API.
-    For non-USD currencies, sends `amount` + `currency` (Caps API rejects `monthly_usd`-only when currency != USD)."""
+    For non-USD currencies, converts the USD budget `amount` via FX and sends `amount` + `currency` (Caps API rejects
+    `monthly_usd`-only when currency != USD), refusing with 409 when no exchange rate is available."""
     existing = existing if isinstance(existing, dict) else {}
     explicit = explicit if isinstance(explicit, dict) else {}
     ccy = str(existing.get("currency") or "").strip().upper()
     valid_ccy = len(ccy) == 3 and ccy.isalpha()
     if valid_ccy and ccy != "USD":
-        body = {"amount": amount, "currency": ccy, "action": action, "apply": bool(apply), "dryRun": bool(dry_run)}
+        converted = _convert_usd_to_ccy(ctx, amount, ccy)
+        if converted is None:
+            raise ApiError(
+                "conflict",
+                "No exchange rate for USD/%s is available, so the USD budget for %s cannot be synced to its "
+                "existing %s project cap." % (ccy, project or "this project", ccy),
+                details={"reason": "fx_unavailable", "currency": ccy, "project": project},
+            )
+        body = {"amount": converted, "currency": ccy, "action": action, "apply": bool(apply), "dryRun": bool(dry_run)}
     else:
         body = {"monthly_usd": amount, "action": action, "apply": bool(apply), "dryRun": bool(dry_run)}
         if valid_ccy:
@@ -149,13 +206,13 @@ def _guard_hard_cap(ctx, project, record, body):
         raise
 
 
-def _call(fw, method, template, project, body=None, ok_statuses=()):
+def _call(fw, method, template, project, body=None, ok_statuses=(), *, invalidate=True):
     """A project-cap write through the Forwarder (path template recorded for the audit entry)."""
     path = _path(template, project)
     rec = {"method": method, "path": template, "target": project}
     body = fw.confirmed(body)
     try:
-        data, request_id = fw.client.write_ex(method, path, body)
+        data, request_id = fw.client.write_ex(method, path, body, invalidate=invalidate)
     except CapsApiError as err:
         rec.update(status=err.status, code=err.code, requestId=err.request_id)
         fw.calls.append(rec)
@@ -200,12 +257,24 @@ def get_budgets(ctx):
     configured = _configured(projects)
     nodes = {n["project"]: n for n in out.get("nodes") or [] if caps_action(ctx, n)}
     differ = []
+    missing_fx = set()
     for project, node in nodes.items():
         rec = configured.get(project)
-        if rec is None or rec.get("action") != caps_action(ctx, node) or \
-                round(float(rec.get("monthly_usd") or rec.get("amount") or 0), 2) != round(float(node.get(
-                    "monthlyPaidUsd") or 0), 2):
+        if rec is None or rec.get("action") != caps_action(ctx, node):
             differ.append(project)
+            continue
+        rec_ccy = _rec_currency(rec)
+        expected = _convert_usd_to_ccy(ctx, node.get("monthlyPaidUsd") or 0, rec_ccy)
+        actual = _rec_amount(rec)
+        if expected is None:
+            missing_fx.add(rec_ccy)
+            differ.append(project)
+        elif actual is None or round(actual, 2) != round(expected, 2):
+            differ.append(project)
+    if missing_fx:
+        ctx.warn("pricing:fx", "fx_unavailable",
+                 "No exchange rate for %s is available to compare non-USD project caps against USD budgets."
+                 % ", ".join("USD/%s" % c for c in sorted(missing_fx)))
     extra = sorted(set(configured) - set(nodes))
     if differ or extra:
         ctx.warn(caps_governance.caps_usage.source_label(PROJECTS_PATH), "partial_data",
@@ -247,30 +316,38 @@ def save_budgets(ctx):
     written = {}
     fw = caps_governance.Forwarder(ctx)
     synced = {"put": 0, "deleted": 0, "unchanged": 0, "kept": []}
-    for project, node in sorted(wanted.items()):   # every hard cap is checked before anything is written
+    planned_bodies = {}
+    for project, node in sorted(wanted.items()):   # every hard cap and FX conversion is checked before anything is written
         rec, amount = configured.get(project) or {}, round(float(node["monthlyPaidUsd"]), 2)
-        body = _project_cap_body(amount, caps_action(ctx, node), existing=rec, explicit=raw_extras.get(project) or {})
-        if not _cap_equals(rec, {"amount": amount, "action": body["action"]}) or \
-                body.get("services") != _clean_str_list(rec.get("services")):
-            _guard_hard_cap(ctx, project, rec, body)
+        put_body = _project_cap_body(amount, caps_action(ctx, node), existing=rec,
+                                     explicit=raw_extras.get(project) or {}, ctx=ctx, project=project)
+        planned_bodies[project] = put_body
+        target_ccy = put_body.get("currency") or "USD"
+        target_amt = put_body["amount"] if target_ccy != "USD" else amount
+        if not _cap_equals(rec, {"amount": target_amt, "action": put_body["action"], "currency": target_ccy}) or \
+                put_body.get("services") != _clean_str_list(rec.get("services")):
+            _guard_hard_cap(ctx, project, rec, put_body)
     try:
         for project, node in sorted(wanted.items()):
             rec = configured.get(project) or {}
             extra = raw_extras.get(project) or {}
             amount = round(float(node["monthlyPaidUsd"]), 2)
             action = caps_action(ctx, node)
+            put_body = planned_bodies[project]
+            target_ccy = put_body.get("currency") or "USD"
+            target_amt = put_body["amount"] if target_ccy != "USD" else amount
+            written_entry = {"amount": target_amt, "action": action, "currency": target_ccy}
             same_svcs = ("services" not in extra) or (_clean_str_list(rec.get("services")) == extra["services"])
             same_excs = ("exceptions" not in extra) or ((_clean_str_list(rec.get("exceptions")) or []) == extra["exceptions"])
-            if rec and _cap_equals(rec, {"amount": amount, "action": action}) and same_svcs and same_excs:
+            if rec and _cap_equals(rec, written_entry) and same_svcs and same_excs:
                 synced["unchanged"] += 1
                 # A matching cap that budgets did not write (created in the Caps API) stays foreign: removing the
                 # budget later never deletes it.
                 if _cap_equals(rec, written_before.get(project)):
-                    written[project] = {"amount": amount, "action": action}
+                    written[project] = written_entry
                 continue
-            put_body = _project_cap_body(amount, action, existing=rec, explicit=extra, apply=False, dry_run=False)
             _call(fw, "PUT", PROJECT_PATH, project, put_body)
-            written[project] = {"amount": amount, "action": action}
+            written[project] = written_entry
             synced["put"] += 1
         for project in sorted((set(previous) - set(wanted)) & set(configured)):
             # Money-critical: delete only a cap that this control plane wrote and that still has the written value.
@@ -297,16 +374,19 @@ def save_budgets(ctx):
 
 
 def _cap_equals(configured, written):
-    """True when a Caps project cap record ({monthly_usd | amount, action}) has the amount and action of `written`
-    ({"amount", "action"}); False when `written` is missing."""
+    """True when a Caps project cap record ({monthly_usd | amount, action, currency?}) has the amount, currency and
+    action of `written` ({"amount", "action", "currency?"}); False when `written` is missing."""
     if not isinstance(configured, dict) or not isinstance(written, dict):
         return False
-    amt = configured.get("monthly_usd") if configured.get("monthly_usd") is not None else configured.get("amount")
+    amt = _rec_amount(configured)
+    if amt is None:
+        return False
     try:
         same_amount = round(float(amt), 2) == round(float(written.get("amount")), 2)
     except (TypeError, ValueError):
         return False
-    return same_amount and configured.get("action") == written.get("action")
+    same_ccy = _rec_currency(configured) == _rec_currency(written)
+    return same_amount and same_ccy and configured.get("action") == written.get("action")
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -336,9 +416,12 @@ def spend_caps_status(ctx):
                              "reconciling": (deny or {}).get("enforcement_status") == "propagating"}
     for project, amount in sorted(desired.items()):
         cur = caps.get(project) or {}
-        op = "none" if cur.get("amount") is not None and round(float(cur["amount"]), 2) == round(float(amount), 2) \
-            else ("update" if cur else "create")
-        plan.append({"project": project, "amount": amount, "current": cur.get("amount"), "currency": "USD",
+        cur_ccy = _rec_currency(cur)
+        expected = _convert_usd_to_ccy(ctx, amount, cur_ccy) if cur.get("amount") is not None else None
+        op = "none" if (cur.get("amount") is not None and expected is not None and
+                        round(float(cur["amount"]), 2) == round(expected, 2)) else ("update" if cur else "create")
+        plan.append({"project": project, "amount": amount, "current": cur.get("amount"),
+                     "currency": (cur.get("currency") or currency) if cur else currency,
                      "state": cur.get("outputState"), "op": op, "blocked": None})
     sync = data.get("billing_sync") if isinstance(data.get("billing_sync"), dict) else {}
     return {"enabled": budgets._spend_caps_on(ctx),
@@ -382,10 +465,11 @@ def apply_spend_caps(ctx):
     for project, amount in desired:
         try:
             put_body = _project_cap_body(round(float(amount), 2), "hard_cap",
-                                         existing=configured.get(project), apply=True, dry_run=bool(dry_run))
+                                         existing=configured.get(project), apply=True, dry_run=bool(dry_run),
+                                         ctx=ctx, project=project)
             if not dry_run:
                 _guard_hard_cap(ctx, project, configured.get(project) or {}, put_body)
-            data = _call(fw, "PUT", PROJECT_PATH, project, put_body)
+            data = _call(fw, "PUT", PROJECT_PATH, project, put_body, invalidate=not dry_run)
         except ApiError as err:
             results.append({"project": project, "amount": amount, "status": "failed", "message": err.message})
             continue

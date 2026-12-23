@@ -42,7 +42,9 @@ VERSION="$(git -C "$ROOT" show "${SHA}:src/controlplane/__init__.py" 2>/dev/null
 [[ -n "$VERSION" ]] || { echo "error: cannot read __version__ of ${REF}" >&2; exit 1; }
 NAME="ai-control-plane-${VERSION}"
 
+[[ -n "$OUT" ]] || { echo "error: --out must not be empty" >&2; exit 2; }
 mkdir -p "$OUT"
+OUT="$(cd "$OUT" && pwd)"
 ARCHIVE="${OUT}/${NAME}.tar.gz"
 git -C "$ROOT" archive --format=tar.gz --prefix="${NAME}/" -o "$ARCHIVE" "$SHA"
 if command -v sha256sum >/dev/null 2>&1; then

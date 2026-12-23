@@ -7,14 +7,21 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   unit:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
       - name: Install dependencies
         run: pip install -r requirements.txt
       - name: Unit tests
@@ -22,7 +29,7 @@ jobs:
       - name: Unit tests with a fresh monotonic clock (time.monotonic() near 0, like a new Cloud Run sandbox)
         run: PYTHONPATH=tests/freshclock:src:. python -m unittest discover -s tests/unit
       - name: Shell scripts parse
-        run: for f in scripts/install.sh scripts/deploy.sh scripts/prepare.sh scripts/teardown.sh scripts/test.sh scripts/lib/common.sh; do bash -n "$f"; done
+        run: for f in scripts/*.sh scripts/lib/*.sh scripts/git-hooks/pre-push; do bash -n "$f"; done
       - name: Prepublish scan (secrets, e-mail addresses, Cloud Run URLs, local paths)
         run: python scripts/prepublish_scan.py
       - name: AI Analyst golden dataset (offline validation, no network)

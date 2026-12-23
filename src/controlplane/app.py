@@ -32,7 +32,8 @@ from .services import (agents, analyst, finops, gateway, gemini_enterprise, gove
                        model_armor, models, notebooklm, overview, pricing_sync, system, telemetry, telemetry_routing,
                        users)
 from .services import chargeback, org_model, scope
-from .services import caps_budgets, caps_chargeback, caps_control, caps_governance, caps_groups, caps_identity, caps_wtu
+from .services import (caps_budgets, caps_chargeback, caps_control, caps_governance, caps_groups, caps_identity,
+                       caps_requests, caps_wtu)
 from .services import ge_features
 
 LOG = logging.getLogger("controlplane.app")
@@ -45,7 +46,7 @@ REFRESH_PARAM = "refresh"
 # refreshes in the background (services/route_snapshots.py). Purged on every caps write and settings change.
 SNAPSHOT_ROUTES = frozenset((
     "/api/v1/overview/summary", "/api/v1/users", "/api/v1/finops/summary", "/api/v1/models/catalog",
-    "/api/v1/governance/antigravity/caps-onboarding", "/api/v1/gemini-enterprise/summary",
+    "/api/v1/gemini-enterprise/summary",
     "/api/v1/notebooklm/summary", "/api/v1/system/available-months", "/api/v1/gemini-enterprise/licenses",
     "/api/v1/gemini-enterprise/features", "/api/v1/gemini-enterprise/file-uploads", "/api/v1/gemini-enterprise/dev-tools",
     "/api/v1/models/usage", "/api/v1/model-armor/summary", "/api/v1/agent-platform/deployments",
@@ -256,9 +257,19 @@ _route("POST", caps_governance.USAGE_EVENT_ROUTE, caps_governance.usage_event, m
 # Caps policy (backend, services, surge guard), project caps and leftovers of the retired local engine. Viewers and
 # guests get only whether spend caps are on (viewer_view, after the cache): caps are keyed by project id.
 # Gemini Enterprise WTU pools (refill clock, forecast) and per-person quota status (Caps API v1.6+).
-_route("GET", "/api/v1/governance/antigravity/wtu", _CAPS(caps_wtu.pools), module="antigravity", cache=True, ttl=30)
+_route("GET", "/api/v1/governance/antigravity/wtu", _CAPS(caps_wtu.pools), module="antigravity", cache=True, ttl=30,
+       refreshable=True)
 _route("GET", "/api/v1/governance/antigravity/quota-status", _CAPS(caps_wtu.quota_status), module="antigravity",
        admin_read=True)
+# Requests of people for a higher cap (Caps API). They hold names and reasons, so only administrators read or decide them.
+_route("GET", "/api/v1/governance/antigravity/cap-requests", _CAPS(caps_requests.list_requests), module="antigravity",
+       admin_read=True, mask=False)
+_route("POST", "/api/v1/governance/antigravity/cap-requests/approve", _CAPS(caps_requests.approve),
+       module="antigravity", admin=True, rate="governance", mask=False)
+_route("POST", "/api/v1/governance/antigravity/cap-requests/reject", _CAPS(caps_requests.reject),
+       module="antigravity", admin=True, rate="governance", mask=False)
+_route("POST", "/api/v1/governance/antigravity/cap-requests/cancel", _CAPS(caps_requests.cancel),
+       module="antigravity", admin=True, rate="governance", mask=False)
 _route("GET", "/api/v1/governance/antigravity/enforcement", _CAPS(caps_governance.enforcement_status),
        module="antigravity", mask={"nulls": ("budget", "etag")}, cache=True, ttl=60,
        viewer_view=caps_governance.enforcement_viewer_view)
@@ -282,7 +293,7 @@ _route("POST", "/api/v1/scope/projects/exclude", scope.exclude_projects, admin=T
 # and organization unit, and the month close. The CSV import is the only route with a body above 64 KB.
 _route("GET", "/api/v1/org/tree", org_model.tree, module="chargeback", cache=True, ttl=60)
 # The body is the JSON {"csv": text}: escaped line breaks and quotes can make it up to about twice the CSV text, so
-# the body limit is above the CSV limit (org_model.MAX_CSV_BYTES, 8 MB) and the CSV check gives the precise answer.
+# the body limit is above the CSV limit (org_model.MAX_CSV_BYTES, 5 MB) and the CSV check gives the precise answer.
 _route("POST", "/api/v1/org/import", org_model.import_csv, module="chargeback", admin=True, rate="governance",
        max_body=2 * org_model.MAX_CSV_BYTES + 64 * 1024,
        too_large="The CSV file is larger than %d MB." % (org_model.MAX_CSV_BYTES // (1024 * 1024)))
@@ -442,8 +453,8 @@ class ControlPlaneHandler(BaseHandler):
         # Signed-in sessions (verified cp_session cookie) get their own general bucket (QA WS4-10).
         session_token = None
         if identity.auth_mode == "google" and not bearer and not opts.get("public"):
-            session_token = (read_cookie(self.headers, "__Host-" + SESSION_COOKIE)
-                             or read_cookie(self.headers, SESSION_COOKIE))
+            session_name = ("__Host-" + SESSION_COOKIE) if self.is_https else SESSION_COOKIE
+            session_token = read_cookie(self.headers, session_name)
         app.limiter.check_general(identity.rate_key, session_token,
                                   (opts.get("general") if bearer else None) or "general")
         if (not opts.get("public") and not bearer and app.auth is not None

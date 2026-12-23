@@ -376,10 +376,11 @@ def parse(text, default):
 
 rc, so, se = gcloud("run", "services", "list", "--project", project, "--format=json")
 if rc != 0:
-    msg = (se or so or "").strip().splitlines()
-    msg = msg[-1] if msg else "gcloud run services list failed"
+    full = "\n".join(part for part in (se, so) if part)
+    msg_lines = [ln for ln in full.strip().splitlines() if ln.strip()]
+    msg = msg_lines[-1] if msg_lines else "gcloud run services list failed"
     # A project where Cloud Run was never turned on has no earlier deployment.
-    if re.search(r"SERVICE_DISABLED|has not been used|is disabled|not enabled", msg, re.I):
+    if re.search(r"SERVICE_DISABLED|has not been used|is disabled|not enabled", full, re.I):
         out("STATUS", "none")
     else:
         out("STATUS", "error", msg[:240])
@@ -432,7 +433,7 @@ PLAIN = {  # environment variable of the service -> deploy setting
     "BILLING_PROJECT_ID": "BILLING_PROJECT_ID", "BILLING_DATASET_ID": "BILLING_DATASET",
     "BILLING_TABLE_ID": "BILLING_TABLE", "BILLING_ACCOUNT_ID": "BILLING_ACCOUNT_ID", "AI_LOCATION": "AI_LOCATION",
     "AI_DEFAULT_MODEL": "AI_DEFAULT_MODEL", "PRODUCT_NAME": "PRODUCT_NAME", "DISABLED_MODULES": "DISABLED_MODULES",
-    "CAPS_API_BASE_URL": "CAPS_API_BASE_URL", "PRICING_SYNC_TIME": "PRICING_SYNC_TIME",
+    "CAPS_API_BASE_URL": "CAPS_API_BASE_URL", "CAPS_API_PROJECT": "CAPS_API_PROJECT", "PRICING_SYNC_TIME": "PRICING_SYNC_TIME",
     "PRICING_CURRENCY": "PRICING_CURRENCY", "TELEMETRY_AI_MODEL": "TELEMETRY_AI_MODEL",
     "TELEMETRY_DATASET": "TELEMETRY_DATASET", "TELEMETRY_DATASET_LOCATION": "DATASET_LOCATION",
     "GOOGLE_OAUTH_CLIENT_ID": "GOOGLE_OAUTH_CLIENT_ID", "GOOGLE_OAUTH_REDIRECT_URI": "GOOGLE_OAUTH_REDIRECT_URI",
@@ -656,6 +657,45 @@ print(cid)
 PYOAUTH
 }
 
+# The two Python programs of configure_iap_custom_oauth. They are functions on purpose: bash 5.2 (Cloud Shell, Debian 13)
+# loses a here-document that belongs to an `if` inside "$( ... )" and feeds the following shell lines to Python.
+_iap_write_settings() {
+  python3 - "$1" "$2" <<'PYIAPSET'
+import json, os, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    raw = json.load(fh)
+web = raw["web"]
+cid = str(web["client_id"]).strip()
+csec = str(web["client_secret"]).strip()
+fd = os.open(sys.argv[2], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as fh:
+    fh.write("accessSettings:\n")
+    fh.write("  oauthSettings:\n")
+    fh.write("    clientId: %s\n" % json.dumps(cid))
+    fh.write("    clientSecret: %s\n" % json.dumps(csec))
+PYIAPSET
+}
+
+_iap_scrub_error() {
+  python3 - "$1" "$2" <<'PYSCRUB'
+import json, re, sys
+try:
+    with open(sys.argv[2], encoding="utf-8", errors="replace") as fh:
+        txt = " ".join(fh.read().splitlines()[-3:])
+except Exception:
+    txt = ""
+try:
+    with open(sys.argv[1], encoding="utf-8") as fh:
+        sec = str((json.load(fh).get("web") or {}).get("client_secret") or "").strip()
+    if sec:
+        txt = txt.replace(sec, "****")
+except Exception:
+    pass
+txt = re.sub(r"GOCSPX-[^\s\"']+", "GOCSPX-****", txt)
+sys.stdout.write(txt[:240])
+PYSCRUB
+}
+
 # configure_iap_custom_oauth PROJECT REGION SERVICE JSON_FILE
 # Wires a downloaded Web OAuth client JSON into Cloud Run IAP via `gcloud iap settings set`.
 # Never prints or persists client_secret (writes a 0600 temp YAML inside a 0700 dir with EXIT/INT/TERM trap cleanup).
@@ -687,21 +727,7 @@ configure_iap_custom_oauth() {
     trap 'rm -rf "$tmpdir"; exit 130' INT
     trap 'rm -rf "$tmpdir"; exit 143' TERM
     cfg="${tmpdir}/iap-settings.yaml"
-    if ! python3 - "$json_file" "$cfg" <<'PYIAPSET'
-import json, os, sys
-with open(sys.argv[1], encoding="utf-8") as fh:
-    raw = json.load(fh)
-web = raw["web"]
-cid = str(web["client_id"]).strip()
-csec = str(web["client_secret"]).strip()
-fd = os.open(sys.argv[2], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-with os.fdopen(fd, "w", encoding="utf-8") as fh:
-    fh.write("accessSettings:\n")
-    fh.write("  oauthSettings:\n")
-    fh.write("    clientId: %s\n" % json.dumps(cid))
-    fh.write("    clientSecret: %s\n" % json.dumps(csec))
-PYIAPSET
-    then
+    if ! _iap_write_settings "$json_file" "$cfg"; then
       printf '__PREP_ERR__'
       exit 1
     fi
@@ -710,23 +736,7 @@ PYIAPSET
         --project="$project" --resource-type=cloud-run --region="$region" --service="$service" --quiet >/dev/null 2>"$set_err"; then
       exit 0
     fi
-    python3 - "$json_file" "$set_err" <<'PYSCRUB' || true
-import json, re, sys
-try:
-    with open(sys.argv[2], encoding="utf-8", errors="replace") as fh:
-        txt = " ".join(fh.read().splitlines()[-3:])
-except Exception:
-    txt = ""
-try:
-    with open(sys.argv[1], encoding="utf-8") as fh:
-        sec = str((json.load(fh).get("web") or {}).get("client_secret") or "").strip()
-    if sec:
-        txt = txt.replace(sec, "****")
-except Exception:
-    pass
-txt = re.sub(r"GOCSPX-[^\s\"']+", "GOCSPX-****", txt)
-sys.stdout.write(txt[:240])
-PYSCRUB
+    _iap_scrub_error "$json_file" "$set_err" || true
     exit 1
   )" || set_rc=$?
   if [[ "$set_rc" == "0" ]]; then
@@ -1285,8 +1295,14 @@ preflight_environment() {
 # Every gcloud call and access token of the run is then the service account's, not the signed-in user's.
 gcloud_impersonated_account() {
   local sa
-  sa="$(trim_ws "$(gcloud config get-value auth/impersonate_service_account 2>/dev/null || true)")"
-  sa="${sa%%,*}"
+  sa="$(trim_ws "${CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT:-}")"
+  [[ "$sa" == "(unset)" ]] && sa=""
+  if [[ -z "$sa" ]]; then
+    sa="$(trim_ws "$(gcloud config get-value auth/impersonate_service_account 2>/dev/null || true)")"
+    [[ "$sa" == "(unset)" ]] && sa=""
+  fi
+  # In a delegation chain (sa1,sa2), gcloud impersonates the last service account as the effective target.
+  sa="$(trim_ws "${sa##*,}")"
   [[ "$sa" == *@*.gserviceaccount.com ]] && printf '%s' "$sa"
   return 0
 }
@@ -2629,21 +2645,41 @@ def managed_allowed_orgs(name):
     return sorted(orgs)
 
 
-GROUPS = {"asia": {"asia"}, "europe": {"eu", "europe"}, "us": {"us", "northamerica"},
+GROUPS = {"asia": {"asia"}, "europe": {"europe"}, "us": {"us", "northamerica"},
           "northamerica": {"northamerica"}, "southamerica": {"southamerica"}, "australia": {"australia"},
           "me": {"me"}, "africa": {"africa"}}
-KNOWN_GROUPS = set().union(*GROUPS.values())
+# Official GCP regions inside the European Union (excludes non-EU europe-west2 UK and europe-west6 Switzerland).
+EU_REGIONS = frozenset({
+    "europe-central2",
+    "europe-north1",
+    "europe-north2",
+    "europe-southwest1",
+    "europe-west1",
+    "europe-west3",
+    "europe-west4",
+    "europe-west8",
+    "europe-west9",
+    "europe-west10",
+    "europe-west12",
+})
+KNOWN_GROUPS = set().union(*GROUPS.values()) | {"eu"}
 
 
 def loc_match(loc, value):
     """True / False, or None for a value group this check cannot resolve. Effective policies list expanded members
     (us-west3-locations, us-west3-b, us, nam3, ...), so any concrete location that is not ours is False."""
+    loc = (loc or "").strip().lower()
+    value = (value or "").strip().lower()
     name = value[3:] if value.startswith("in:") else value
+    if name.startswith("under:"):
+        return None
     cont = loc.split("-")[0]
-    if name in (loc, loc + "-locations") or name.startswith(loc + "-"):
+    if name in (loc, loc + "-locations") or ("-" in loc and name.startswith(loc + "-")):
         return True
     if name.endswith("-locations"):
         group = name[:-len("-locations")]
+        if group == "eu":
+            return loc == "eu" or loc in EU_REGIONS
         if group in GROUPS.get(cont, set()) or group == loc:
             return True
         if loc == "eu" and group == "europe":

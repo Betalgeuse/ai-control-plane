@@ -28,7 +28,7 @@ MIN_SAVE_INTERVAL_SECONDS = 60
 MAX_BYTES = 4 * 1024 * 1024
 
 _LOCK = threading.Lock()
-_STATE = {"gen": 0, "saved": {}, "seen": set()}
+_STATE = {"gen": 0, "saved": {}, "seen": set(), "refreshing": set()}
 
 
 def _sig(key):
@@ -69,14 +69,15 @@ def mark_seen(key):
 def load(app, key):
     """The saved result envelope ({data, warnings, sources, generatedAt}) for key, or None. Only a key this process
     has never computed is answered from a snapshot (a cold instance)."""
+    sig = _sig(key)
     with _LOCK:
-        if _sig(key) in _STATE["seen"]:
+        if sig in _STATE["seen"]:
             return None
     shared = _shared_gen(app)
     if shared is None:
         return None
     try:
-        doc, _ = aux_docs(app).load(_doc_name(key))
+        doc, _ = aux_docs(app).load(DOC_PREFIX + sig)
     except Exception as err:  # pylint: disable=broad-except
         LOG.debug("route snapshot load failed: %s", type(err).__name__)
         return None
@@ -88,6 +89,13 @@ def load(app, key):
         return None
     if not isinstance(result, dict) or "data" not in result:
         return None
+    with _LOCK:
+        if sig in _STATE["seen"]:
+            return None
+        seen = _STATE["seen"]
+        if len(seen) > 8192:
+            seen.clear()
+        seen.add(sig)
     result.setdefault("warnings", [])
     result.setdefault("sources", [])
     return result
@@ -105,8 +113,10 @@ def _save(app, key, result, gen):
         if len(_STATE["saved"]) > 4096:
             _STATE["saved"].clear()
     try:
-        if len(json.dumps(result, default=str)) > MAX_BYTES:
+        encoded = json.dumps(result, default=str)
+        if len(encoded.encode("utf-8")) > MAX_BYTES:
             return False
+        safe_result = json.loads(encoded)
     except (TypeError, ValueError):
         return False
     shared = _shared_gen(app)
@@ -118,7 +128,7 @@ def _save(app, key, result, gen):
             if gen != _STATE["gen"]:
                 return False
         doc.clear()
-        doc.update({"gen": shared, "ts": now, "result": result})
+        doc.update({"gen": shared, "ts": now, "result": safe_result})
         return True
 
     try:
@@ -135,7 +145,12 @@ def save_async(app, key, result, gen=None):
 
 def refresh_async(app, key, ttl, compute, cacheable):
     """Recomputes key into the in-memory cache behind a snapshot answer, then saves the new snapshot."""
-    gen = generation()
+    sig = _sig(key)
+    with _LOCK:
+        if sig in _STATE["refreshing"]:
+            return
+        _STATE["refreshing"].add(sig)
+        gen = _STATE["gen"]
 
     def run():
         try:
@@ -145,6 +160,9 @@ def refresh_async(app, key, ttl, compute, cacheable):
                 _save(app, key, result, gen)
         except Exception as err:  # pylint: disable=broad-except
             LOG.debug("route snapshot refresh failed: %s", type(err).__name__)
+        finally:
+            with _LOCK:
+                _STATE["refreshing"].discard(sig)
 
     threading.Thread(target=run, name="cp-route-snapshot-refresh", daemon=True).start()
 

@@ -37,13 +37,14 @@ def nb_ctes(src, start_param="prev_start_ts"):
     if not (f["service"] and f["method"] and f["principal"]):
         return None
     resource = f["resource"] or "CAST(NULL AS STRING)"
+    ok_cond = "(%s IS NULL OR %s = 0)" % (f["code"], f["code"]) if f["code"] else "TRUE"
     ctes = [
         src.cte("da_src", start=start_param),
         ("nb AS (SELECT %s AS ts, LOWER(%s) AS email, %s AS method, "
          "REGEXP_EXTRACT(%s, r'notebooks/([^/]+)') AS notebook, "
-         "IF(%s = '%s', CONCAT(IFNULL(%s, ''), '|', IFNULL(%s, ''), '|', CAST(%s AS STRING)), NULL) AS prompt_key "
+         "IF(%s = '%s' AND %s, CONCAT(IFNULL(%s, ''), '|', IFNULL(%s, ''), '|', CAST(%s AS STRING)), NULL) AS prompt_key "
          "FROM da_src t WHERE %s = 'discoveryengine.googleapis.com' AND STARTS_WITH(%s, 'google.cloud.notebooklm.') "
-         "AND %s)" % (f["ts"], f["principal"], f["method"], resource, f["method"], PROMPT_METHOD, resource,
+         "AND %s)" % (f["ts"], f["principal"], f["method"], resource, f["method"], PROMPT_METHOD, ok_cond, resource,
                       f["principal"], f["ts"], f["service"], f["method"], human_sql("LOWER(%s)" % f["principal"]))),
     ]
     return ctes

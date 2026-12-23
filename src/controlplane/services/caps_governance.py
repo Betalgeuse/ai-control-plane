@@ -102,6 +102,8 @@ _CLOUD_RUN_SVC_RE = re.compile(r"^[a-z][a-z0-9-]{1,61}[a-z0-9]\Z")
 _RUN_APP_REGION_RE = re.compile(r"\.([a-z]+-[a-z]+[0-9]+)\.run\.app(?:/|\Z)")
 SURFACE = "antigravity"     # the control plane meters and caps Antigravity only (plan section 3)
 SOURCE = "caps_api"
+GROUP_RESOLUTIONS = ("priority", "strictest")
+USAGE_SOURCES = ("auto", "bigquery", "logging")
 
 GONE_SCHEDULED = ("Scheduled enforcement runs in the Caps API now. This control plane no longer enforces caps on a "
                   "schedule, so the call was refused to avoid enforcing twice. Delete this Cloud Scheduler job "
@@ -174,7 +176,7 @@ def caps_api_status(ctx, probe=True, fresh=False, probe_usage_tz=True):
            "hubProject": None, "hubRegion": None, "serviceName": None, "orgId": None,
            "runtimeServiceAccount": None, "enforcerServiceAccount": None,
            "auditProject": None, "auditDataset": None, "denyAttachment": None, "denyPolicyId": None,
-           "capabilities": None, "serviceAccountSubjects": None, "enforcer": None}
+           "capabilities": None, "serviceAccountSubjects": None, "enforcer": None, "usageSource": None}
     if client is None:
         out["error"] = "caps_api_not_configured"
         return out
@@ -237,6 +239,7 @@ def caps_api_status(ctx, probe=True, fresh=False, probe_usage_tz=True):
                 "serviceAccountSubjects": data.get("service_account_subjects")
                 if isinstance(data.get("service_account_subjects"), bool) else None,
                 "enforcer": _enforcer_view(data.get("enforcer")),
+                "usageSource": data.get("usage_source") if data.get("usage_source") in USAGE_SOURCES else None,
                 "batchPredictionBlock": {k: data["batch_prediction_block"].get(k) for k in ("setting", "complete")}
                 if isinstance(data.get("batch_prediction_block"), dict) else None,
                 "_timezone": _str_or_none(data.get("workspace_timezone") or data.get("timezone")),
@@ -458,6 +461,7 @@ def _note(ctx, path, reply):
     data = reply.data if isinstance(reply.data, dict) else {}
     if data.get("truncated"):
         ctx.warn(caps_usage.source_label(path), "truncated", "The Caps API returned more rows than are read.")
+    caps_usage.note_warnings(ctx, path, data)
 
 
 def caps_policy(ctx, client=None, fresh=False):
@@ -545,6 +549,31 @@ def _parse_enforce_run(entry):
         "review": to_int(details.get("review")),
         "actor": actor,
     }
+
+
+RUNS_READ = 100                # enforcement runs with a change or a finding; scheduled runs without one are not logged
+EXTERNAL_CHANGE_HOURS = 24
+
+
+def external_deny_changes(audit_data, now=None):
+    """{"people", "attachments", "firstSeenAt", "lastSeenAt"} when enforcement runs of the last 24 hours found denials
+    that an earlier run had applied missing from the deny policy, which means that something else changed it (usually a
+    second Caps API with the same deny policy id on the same project). None: not seen, or an older Caps API that does not
+    look. people is a number: who is suspended is on the page already."""
+    since = (now or governance.utcnow()) - dt.timedelta(hours=EXTERNAL_CHANGE_HOURS)
+    people, points, first, last = set(), set(), None, None
+    for entry in (audit_data or {}).get("data") or []:
+        details = entry.get("details") if isinstance(entry, dict) and entry.get("action") == "caps.enforce" else None
+        found = details.get("external_deny_changes") if isinstance(details, dict) else None
+        seen = parse_rfc3339(found.get("last_seen_at")) if isinstance(found, dict) else None
+        if seen is None or seen <= since:
+            continue
+        people.update(p for p in found.get("people") or () if isinstance(p, str))
+        points.update(a for a in found.get("attachments") or () if isinstance(a, str))
+        began = parse_rfc3339(found.get("first_seen_at")) or seen
+        first, last = min(first or began, began), max(last or seen, seen)
+    return {"people": len(people), "attachments": sorted(points), "firstSeenAt": iso(first),
+            "lastSeenAt": iso(last)} if last else None
 
 
 def _extract_last_runs(audit_data):
@@ -809,6 +838,10 @@ def _policy_view(ctx, p, ag, credit, cw, budget_n, pricing_public, mode, anchors
            "blockBatchPrediction": p.get("block_batch_prediction")
            if isinstance(p.get("block_batch_prediction"), bool) else None,
            "source": SOURCE}
+    if p.get("group_resolution") in GROUP_RESOLUTIONS:
+        out["groupResolution"] = p["group_resolution"]
+    if isinstance(p.get("user_warning_thresholds"), list):
+        out["userWarningThresholds"] = [to_int(v) for v in p["user_warning_thresholds"]]
     return out
 
 
@@ -955,6 +988,13 @@ def _merged_models(rows):
                                           "cost_basis": m.get("cost_basis"), "by_traffic": {}})
             for k in ("requests", "input_tokens", "output_tokens", "cached_tokens", "total_tokens"):
                 cur[k] += to_int(m.get(k))
+            if isinstance(m.get("failed_requests"), int):
+                cur["failed_requests"] = cur.get("failed_requests", 0) + m["failed_requests"]
+            if isinstance(m.get("provider_metering"), dict):
+                total = cur.setdefault("provider_metering", {})
+                for k, v in m["provider_metering"].items():
+                    if isinstance(v, (int, float)) and not isinstance(v, bool):
+                        total[k] = round(total.get(k, 0) + v, 6)
             for tkey, tval in (m.get("by_traffic") or {}).items():
                 if not isinstance(tval, dict):
                     continue
@@ -1832,6 +1872,11 @@ def _compare_caps_to_default(cap_limits, policy, credit=False):
     return "same"
 
 
+def source_groups(source):
+    """The group ids of a rule source: "group:a" -> ["a"], "group:a+group:b" (strictest caps) -> ["a", "b"]."""
+    return [part[6:] for part in str(source or "").split("+") if part.startswith("group:") and part[6:]]
+
+
 def derive_policy_source_meta(row, groups_by_id=None, policy=None, exc=None, state=None,
                               rule_source=None, block_source=None, cap_limits=None, credit=False):
     """Returns normalized Phase 2 policy source metadata (`effectiveSource`, `matchedGroupId`, `matchedGroupName`,
@@ -1860,7 +1905,11 @@ def derive_policy_source_meta(row, groups_by_id=None, policy=None, exc=None, sta
                 mg_id = bs.split(":", 1)[1]
             elif rs.startswith("group:"):
                 mg_id = rs.split(":", 1)[1]
-        if mg_id:
+        several = source_groups(rs) if not bs.startswith("group:") else []
+        if len(several) > 1:   # strictest: these groups supply the limits together
+            mg_id, mg_prio = several[0], None
+            mg_name = ", ".join(str((groups_by_id.get(g) or {}).get("name") or g) for g in several)
+        elif mg_id:
             ginfo = groups_by_id.get(mg_id) if isinstance(groups_by_id, dict) else None
             if not mg_name:
                 mg_name = (ginfo or {}).get("name") or mg_id
@@ -1895,8 +1944,33 @@ def derive_policy_source_meta(row, groups_by_id=None, policy=None, exc=None, sta
     }
 
 
-def _effective_group_caps(member_groups, groups_by_id, base_tcap, base_rcap, base_ccap, credit):
+def _strictest_group_caps(member_groups, groups_by_id, base, credit):
+    """_effective_group_caps with group_resolution=strictest: a block of any group wins; else each limit is the lowest
+    positive one of all groups, and the default where no group sets one. An allow rule counts only when no other group
+    sets a limit."""
+    rules = [(mg["id"], (groups_by_id.get(mg["id"]) or {}).get("capRule")) for mg in member_groups or ()]
+    rules = [(gid, r) for gid, r in rules if isinstance(r, dict) and r.get("pool") != "shared"]
+    blocked = next((gid for gid, r in rules if r.get("type") == "block"), None)
+    if blocked:
+        return base + ("group:%s" % blocked,)
+    out, used = [], set()
+    for name, default in zip(("tokenCap", "requestCap", "costCap"), base):
+        values = [] if (credit and name == "costCap") else [
+            (float(r[name]), gid) for gid, r in rules
+            if r.get("type") == "limit" and isinstance(r.get(name), (int, float)) and r[name] > 0]
+        low = min((v for v, _gid in values), default=None)
+        used |= {gid for v, gid in values if v == low}
+        out.append(default if low is None else (low if name == "costCap" else to_int(low)))
+    if used:
+        return tuple(out) + ("+".join("group:%s" % gid for gid, _r in rules if gid in used),)
+    allowed = next((gid for gid, r in rules if r.get("type") == "allow"), None)
+    return base + ("group:%s" % allowed if allowed else "policy",)
+
+
+def _effective_group_caps(member_groups, groups_by_id, base_tcap, base_rcap, base_ccap, credit, resolution=None):
     """Resolves the highest-priority group cap rule (lowest priority integer, then id) for a user without a Caps cap row."""
+    if resolution == "strictest":
+        return _strictest_group_caps(member_groups, groups_by_id, (base_tcap, base_rcap, base_ccap), credit)
     for mg in member_groups or ():
         g = groups_by_id.get(mg["id"])
         rule = (g or {}).get("capRule")
@@ -1971,7 +2045,7 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
         "users": lambda: client.get_all(USERS_PATH, {"limit": USERS_PAGE, "fresh": True if fresh else None},
                                         max_pages=USERS_MAX_PAGES, fresh=fresh),
         "pricing": lambda: client.get(caps_usage.PRICING_PATH),
-        "enforce_audit": lambda: client.get(AUDIT_PATH, {"action": "caps.enforce", "limit": 5}),
+        "enforce_audit": lambda: client.get(AUDIT_PATH, {"action": "caps.enforce", "limit": RUNS_READ}),
         # The Enforcer's latest "IAM could not resolve these principals" report (Caps API v1.6.1+), so a block of a
         # mistyped or deleted account shows the failure instead of a silent "blocked" (QA WS4-06).
         "unresolvable_audit": lambda: client.get(AUDIT_PATH, {"action": UNRESOLVABLE_ACTION, "limit": 1}),
@@ -2003,6 +2077,7 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
     else:
         _warn(ctx, caps_usage.PRICING_PATH, pr_reply)
     last_run, sched_run = _extract_last_runs(ea_reply.data) if ok_ea else (None, None)
+    outside = external_deny_changes(ea_reply.data, now) if ok_ea else None
     if ok_ea:
         _note(ctx, AUDIT_PATH, ea_reply)
     ok_ua, ua_reply = res.get("unresolvable_audit", (False, None))
@@ -2144,7 +2219,8 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
     else:
         # People with metered usage in the window but no Caps cap row yet (under every cap): listed as allowed.
         population |= {e for e, r in window_rows.items()
-                       if _service_counts(r, metered)["requests"] or _service_counts(r, metered)["tokens"]}
+                       if _service_counts(r, metered)["requests"] or _service_counts(r, metered)["tokens"]
+                       or caps_usage.metering(r)["failedRequests"]}
     if readable:
         # Include all licensed, IAM-authorized and grouped users (including 0-usage users) so admins can group & cap them.
         population |= set(elig_people) | set(member_groups)
@@ -2229,7 +2305,7 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
             rule_source = str(row.get("rule_source") or "").strip() or ("user" if exc else "policy")
         else:
             tcap, rcap, ccap, rule_source = _effective_group_caps(
-                u_groups, groups_by_id, base_tcap, base_rcap, base_ccap, credit
+                u_groups, groups_by_id, base_tcap, base_rcap, base_ccap, credit, p.get("group_resolution")
             )
             if exc:
                 rule_source = "user"
@@ -2336,7 +2412,7 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
                         "candidateTokens": u["candidateTokens"], "clients": [],
                         "models": sorted({m["model"] for m in by_model}), "byModel": by_model,
                         "estimatedCost": round(week_cost, 6) if known else None, "costPartial": partial,
-                        "quotaBreakdown": qb, "costBasis": qb["costBasis"],
+                        "quotaBreakdown": qb, "costBasis": qb["costBasis"], **caps_usage.sum_metering(by_model),
                         "overCap": over,
                         "capUsage": round(max(ratio_t or 0.0, governance._credit_ratio(led, budget)), 4)
                         if known else ratio_t,
@@ -2369,6 +2445,7 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
                         "models": sorted({m["model"] for m in by_model}), "byModel": by_model,
                         "estimatedCost": u["estimatedCost"], "costPartial": u["costPartial"],
                         "quotaBreakdown": qb, "costBasis": qb["costBasis"],
+                        **caps_usage.sum_metering(by_model or [caps_usage.metering(w_row)]),
                         "overCap": over, "capUsage": cap_usage, "overCapReasons": reasons})
         else:
             out.update({"requests": None, "tokens": None, "promptTokens": None, "candidateTokens": None,
@@ -2467,6 +2544,9 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
     used_models = {m["model"] for u in users for m in (u.get("byModel") or [])}
     policy_out = _policy_view(ctx, p, ag, credit, cw, budget_n, _pricing_public(pricing, used_models), mode, anchors)
     policy_out["features"] = caps_identity.public_features(caps_identity.features(ctx))
+    # "logging": the Caps API runs without BigQuery, so it has no Gemini Enterprise counts and no history beyond the log
+    # retention. None: an older Caps API does not say.
+    policy_out["capsUsageSource"] = caps_api_status(ctx, probe=False)["usageSource"]
     user_qbs = [u["quotaBreakdown"] for u in users if isinstance(u.get("quotaBreakdown"), dict)]
     if user_qbs:
         tot_qb = caps_usage.merge_quota_breakdowns(user_qbs, exclude_included_quota=caps_exclude_inc)
@@ -2487,6 +2567,7 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
               "overageTokens": tot_qb["overageTokens"] if usage_ok else None,
               "overageCost": tot_qb["overageCost"] if usage_ok else None,
               "quotaBreakdown": tot_qb if usage_ok else None,
+              **caps_usage.sum_metering(users if usage_ok else ()),
               "overCap": sum(1 for u in users if u["overCap"]) if usage_ok else None,
               "suspended": by_state[CAPPED] if readable else None,
               "review": len(plan["review"]), "exceptions": len(exception_rows),
@@ -2536,7 +2617,8 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
         except CapsApiError as err:
             LOG.debug("telemetry lookback unavailable: %s", err.code)
             telemetry_detected = None
-    inference_log = str(ag.get("inference_log_name") or "").strip() or DEFAULT_INFERENCE_LOG
+    raw_inf_log = str(ag.get("inference_log") or "").strip()
+    inference_log = urllib.parse.unquote(raw_inf_log) if raw_inf_log else DEFAULT_INFERENCE_LOG
     grp_list = groups_snap.get("groups") or []
     groups_summary = {
         "mode": groups_snap.get("mode") or "caps_api",
@@ -2578,6 +2660,9 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
                         "scheduler": {"configured": True, "lastRun": sched_run, "stale": False, "job": None},
                         "realtime": {"configured": None, "lastEventAt": None, "lastTriggerAt": None,
                                      "lastTriggerVia": None, "triggers": 0},
+                        # Every reader gets this answer, so it counts the attachment points; GET .../enforcement names
+                        # them (project ids) for administrators.
+                        "externalDenyChanges": dict(outside, attachments=len(outside["attachments"])) if outside else None,
                         "durable": True},
         "prerequisites": {"markerRoles": [], "permissions": {},
                           "telemetryDetected": telemetry_detected,
@@ -2649,9 +2734,14 @@ def _service_account_rows(ctx, service_rows, account_usage, p, mirror, groups_by
                         if s in _MODEL_SURFACES} or model_surfaces
         by_model = [m for m in caps_usage.model_entries(account_usage.get(email) or {}, prefixes, currency,
                                                         price_map=price_map) if m.get("surface") in row_surfaces]
+        caps_qb = row.get("quota_breakdown") or (account_usage.get(email) or {}).get("quota_breakdown")
+        qb = None
+        if by_model or isinstance(caps_qb, dict):
+            qb = caps_usage.summarize_quota(by_model, fallback_cost=usage["estimatedCost"], caps_qb=caps_qb)
         item = {"uid": uid_for(email), "email": email, "state": state, "reason": None, "plannedAction": "none",
                 "enforcementStatus": row.get("enforcement_status"), "restorePropagation": _restore_propagation(row),
-                "exception": governance.public_exception(exc), "caps": limits, "costBasis": "list_price",
+                "exception": governance.public_exception(exc), "caps": limits,
+                "costBasis": qb["costBasis"] if qb else "list_price",
                 "suspension": {"since": None, "until": until, "reasons": list(row.get("over_cap_reasons") or [])}
                 if state == CAPPED else None,
                 "restoreAt": until, "ruleSource": row.get("rule_source") or "policy",
@@ -2660,8 +2750,9 @@ def _service_account_rows(ctx, service_rows, account_usage, p, mirror, groups_by
                 "assignedProjects": sorted({str(pr["project"]) for pr in projects if pr.get("project")}),
                 "requests": usage["requests"], "tokens": usage["tokens"], "promptTokens": usage["promptTokens"],
                 "candidateTokens": usage["candidateTokens"], "estimatedCost": usage["estimatedCost"],
-                "costPartial": usage["costPartial"], "byModel": by_model, "quotaBreakdown": None,
+                "costPartial": usage["costPartial"], "byModel": by_model, "quotaBreakdown": qb,
                 "models": sorted({m["model"] for m in by_model}),
+                **caps_usage.sum_metering(by_model or [caps_usage.metering(account_usage.get(email))]),
                 "overCap": row.get("over_cap"), "overCapReasons": list(row.get("over_cap_reasons") or []),
                 "capUsage": round(float(util) / 100.0, 4) if isinstance(util, (int, float)) else None,
                 "hasUsage": bool(usage["requests"] or usage["tokens"]), "licensed": False}
@@ -2852,7 +2943,7 @@ def historical_usage(ctx):
     cost_known = True
     for email, row in sorted(raw_rows.items()):
         sc = caps_usage.surface_counts(row, SURFACE)
-        if sc["requests"] == 0 and sc["tokens"] == 0:
+        if sc["requests"] == 0 and sc["tokens"] == 0 and not caps_usage.metering(row)["failedRequests"]:
             continue
         by_model = [m for m in caps_usage.model_entries(row, prefixes, currency, price_map=price_map,
                                                         exclude_included_quota=hist_excl)
@@ -2870,7 +2961,9 @@ def historical_usage(ctx):
                 "cost": 0.0,
                 "_costKnown": True,
                 "_users": set(),
+                "_rows": [],
             })
+            mrec["_rows"].append(m)
             mrec["requests"] += to_int(m.get("requests"))
             mrec["tokens"] += to_int(m.get("tokens"))
             mrec["promptTokens"] += to_int(m.get("promptTokens"))
@@ -2880,7 +2973,8 @@ def historical_usage(ctx):
                 mrec["cost"] += float(m["cost"])
             elif to_int(m.get("tokens")) > 0:
                 mrec["_costKnown"] = False
-            mrec["_users"].add(email)
+            if m.get("requests") or m.get("tokens"):
+                mrec["_users"].add(email)
         priced = [m["cost"] for m in by_model if m.get("cost") is not None]
         est_cost = round(sum(priced), 6) if priced else None
         cost_partial = any(bool(m.get("costPartial")) for m in by_model)
@@ -2922,6 +3016,7 @@ def historical_usage(ctx):
             "costPartial": cost_partial,
             "costBasis": qb["costBasis"],
             "quotaBreakdown": qb,
+            **caps_usage.sum_metering(by_model or [caps_usage.metering(row)]),
             "lastActive": last_active,
             "projects": sorted(u_projs),
             "byProject": sorted(u_by_proj, key=lambda x: (-(x["estimatedCost"] or 0.0), -x["tokens"], x["project"])),
@@ -2933,8 +3028,10 @@ def historical_usage(ctx):
         tot_in += sc["promptTokens"]
         tot_out += sc["outputTokens"]
         tot_cached += sc["cachedTokens"]
-        if est_cost is None:
+        if est_cost is None and (sc["requests"] or sc["tokens"]):   # failed calls alone cost nothing
             cost_known = False
+        elif est_cost is None:
+            continue
         else:
             tot_cost += est_cost
     users.sort(key=lambda u: (-(u["tokens"] or 0), -(u["requests"] or 0), u["email"]))
@@ -2953,6 +3050,7 @@ def historical_usage(ctx):
             "cost": round(mrec["cost"], 4) if mrec["_costKnown"] else None,
             "estimatedCost": mcost,
             "users": len(mrec["_users"]),
+            **caps_usage.sum_metering(mrec["_rows"]),
             "costShare": round(mrec["cost"] / tot_model_cost, 4) if (mrec["_costKnown"] and tot_model_cost > 0) else None,
         })
     by_model_out.sort(key=lambda m: (-(m["cost"] if m["cost"] is not None else -1.0), -m["tokens"], -m["requests"], m["model"]))
@@ -2972,6 +3070,7 @@ def historical_usage(ctx):
                     "tokens": m["tokens"],
                     "requests": m["requests"],
                     "cost": round(m["cost"], 4),
+                    **caps_usage.sum_metering(m["meters"]),
                 }
                 for m in prec["models"].values()
             ),
@@ -2985,7 +3084,8 @@ def historical_usage(ctx):
             "tokens": prec["tokens"],
             "cost": pcost,
             "estimatedCost": round(prec["cost"], 6),
-            "users": len(prec["users"]),
+            "users": sum(1 for u in prec["users"].values() if u["requests"] or u["tokens"]),   # not who only failed
+            **caps_usage.sum_metering(prec["meters"]),
             "topModels": top_models,
         })
     by_project_out.sort(key=lambda p: (-p["cost"], -p["tokens"], -p["requests"], p["project"]))
@@ -3006,7 +3106,7 @@ def historical_usage(ctx):
         "currency": currency,
         "usageSource": SOURCE,
         "totals": {
-            "users": len(users),
+            "users": sum(1 for u in users if u["requests"] or u["tokens"]),   # not who only had failed calls
             "requests": tot_req,
             "tokens": tot_tok,
             "promptTokens": tot_in,
@@ -3023,6 +3123,7 @@ def historical_usage(ctx):
             "overageTokens": tot_qb["overageTokens"],
             "overageCost": tot_qb["overageCost"],
             "quotaBreakdown": tot_qb,
+            **caps_usage.sum_metering(users),
         },
         "users": users,
         "byModel": by_model_out,
@@ -3292,7 +3393,7 @@ def single_user_iam(ctx, email, fresh=None, groups_info=None, usage_row=None, pr
         or bool(block_source) or bool(g_list) or bool(row.get("groups")) or bool(row_projects)
     )
     return {"iamState": iam_state, "policy": policy_out, "capsPolicy": p, "readable": True, "traced": traced,
-            "capRow": row}
+            "capRow": row, "capQuota": raw_qb}
 
 
 def _mirror_put(ctx, item, required=False):
@@ -3443,10 +3544,11 @@ def run_now(ctx, dry_run=False, trigger="admin"):
     """The saved policy applied now: credit caps through credit_run, fixed period caps by the Caps API."""
     if governance.credit_mode(ctx.settings["governance"]["antigravity"]):
         return credit_run(ctx, dry_run=dry_run, trigger=trigger)
+    fw = Forwarder(ctx)
     try:
-        data, fw = caps_enforce(ctx, dry_run, trigger)
+        data, fw = caps_enforce(ctx, dry_run, trigger, fw=fw)
     except CapsApiError as err:
-        raise Forwarder(ctx).fail("enforce_run", "global", err, {"trigger": trigger})
+        raise fw.fail("enforce_run", "global", err, {"trigger": trigger})
     audited = None
     if not dry_run:
         changes = data.get("changes") or []
@@ -3999,60 +4101,74 @@ def review(ctx):
     period_end = _until_text(_period_end(ctx, internal))
     fw = Forwarder(ctx)
     results, mirrored, stopped = [], [], None
-    for uid in uids:
-        user = users.get(uid)
-        if user is None:
-            results.append({"uid": uid, "email": None, "status": "skipped", "message": "User not found."})
-            continue
-        email = user["email"]
-        skip = None
-        if decision == "suspend":
-            if backend == "notify_only":
-                skip = governance.NOTIFY_ONLY_REFUSED
-            elif user["state"] != EA:
-                skip = "The user has no access that can be suspended."
-            elif user["overCap"] is not True:
-                skip = "The user is not over the cap."
-            elif (user["exception"] or {}).get("type") == "allow":
-                skip = "An allow exception applies to this user."
-        elif user["state"] not in (EA, CAPPED):
-            skip = "The user cannot be allowed in its current state."
-        if skip:
-            results.append({"uid": uid, "email": email, "status": "skipped", "message": skip})
-            continue
-        if stopped is not None:
-            results.append({"uid": uid, "email": email, "status": "failed", "message": stopped})
-            continue
-        try:
+    try:
+        for uid in uids:
+            user = users.get(uid)
+            if user is None:
+                results.append({"uid": uid, "email": None, "status": "skipped", "message": "User not found."})
+                continue
+            email = user["email"]
+            skip = None
             if decision == "suspend":
-                until = user.get("resetAt") or _until_text(internal["nextReset"]) or period_end
-                fw.call("POST", BLOCK_PATH, email, {"until": until, "reason": note or "Suspension approved in the "
-                                                                                      "review queue."})
-                results.append({"uid": uid, "email": email, "status": "applied",
-                                "message": "Suspended until the period reset."})
-            else:
-                text = note or "Allowed for the rest of the period by an administrator."
-                fw.call("PUT", USER_RULE_PATH, email, _rule_body("allow", period_end, text))
-                item = governance._exception_item(ctx, email, "allow", None, text)
-                item["until"] = period_end
-                mirrored.append(item)
-                if user["state"] == CAPPED:
-                    fw.call("POST", UNBLOCK_PATH, email, {"reason": text})
-                    results.append({"uid": uid, "email": email, "status": "applied",
-                                    "message": "Restored for the rest of the period."})
+                if backend == "notify_only":
+                    skip = governance.NOTIFY_ONLY_REFUSED
+                elif user["state"] != EA:
+                    skip = "The user has no access that can be suspended."
+                elif user["overCap"] is not True:
+                    skip = "The user is not over the cap."
+                elif (user["exception"] or {}).get("type") == "allow":
+                    skip = "An allow exception applies to this user."
                 else:
+                    try:
+                        _refuse_lockout(ctx, email)
+                    except ApiError as err:
+                        skip = err.message
+            elif user["state"] not in (EA, CAPPED):
+                skip = "The user cannot be allowed in its current state."
+            if skip:
+                results.append({"uid": uid, "email": email, "status": "skipped", "message": skip})
+                continue
+            if stopped is not None:
+                results.append({"uid": uid, "email": email, "status": "failed", "message": stopped})
+                continue
+            try:
+                if decision == "suspend":
+                    until = user.get("resetAt") or _until_text(internal["nextReset"]) or period_end
+                    fw.call("POST", BLOCK_PATH, email, {"until": until, "reason": note or "Suspension approved in the "
+                                                                                          "review queue."})
                     results.append({"uid": uid, "email": email, "status": "applied",
-                                    "message": "Allowed for the rest of the period."})
-        except CapsApiError as err:
-            if err.unavailable and not any(r["status"] == "applied" for r in results):
-                raise fw.fail("review_%s" % decision, "%d users" % len(uids), err)
-            message = "The Caps API refused the change: %s" % err.message
-            if err.unavailable:
-                stopped = "Not applied: the Caps API became unavailable."
-                message = stopped
-            results.append({"uid": uid, "email": email, "status": "failed", "message": message})
-    for item in mirrored:
-        _mirror_put(ctx, item)
+                                    "message": "Suspended until the period reset."})
+                else:
+                    text = note or "Allowed for the rest of the period by an administrator."
+                    fw.call("PUT", USER_RULE_PATH, email, _rule_body("allow", period_end, text))
+                    item = governance._exception_item(ctx, email, "allow", None, text)
+                    item["until"] = period_end
+                    mirrored.append(item)
+                    if user["state"] == CAPPED:
+                        fw.call("POST", UNBLOCK_PATH, email, {"reason": text})
+                        results.append({"uid": uid, "email": email, "status": "applied",
+                                        "message": "Restored for the rest of the period."})
+                    else:
+                        results.append({"uid": uid, "email": email, "status": "applied",
+                                        "message": "Allowed for the rest of the period."})
+            except CapsApiError as err:
+                if err.unavailable and not any(r["status"] == "applied" for r in results):
+                    while mirrored:
+                        _mirror_put(ctx, mirrored.pop(0))
+                    raise fw.fail("review_%s" % decision, "%d users" % len(uids), err)
+                if err.code == "caps_api_timeout" or err.status == 504:
+                    stopped = "Not sent: an earlier request timed out, so remaining items were stopped."
+                    results.append({"uid": uid, "email": email, "status": "unknown", "resultUnknown": True,
+                                    "message": caps_client.UNKNOWN_RESULT})
+                    continue
+                message = "The Caps API refused the change: %s" % err.message
+                if err.unavailable:
+                    stopped = "Not applied: the Caps API became unavailable."
+                    message = stopped
+                results.append({"uid": uid, "email": email, "status": "failed", "message": message})
+    finally:
+        while mirrored:
+            _mirror_put(ctx, mirrored.pop(0))
     done = [r for r in results if r["status"] == "applied"]
     if fw.calls:
         after_write(ctx)
@@ -4129,7 +4245,7 @@ def enforcement_status(ctx):
     except CapsApiError as err:
         _warn(ctx, POLICY_PATH, err)
         p = {}
-    health = caps_api_status(ctx, probe=False)
+    health = caps_api_status(ctx, probe=True, probe_usage_tz=False)
     health_attachment = health.get("denyAttachment") if isinstance(health, dict) else None
     cap_view = _capacity_view(p.get("enforcement_capacity"), attachment_hint=health_attachment)
     derived_attachment = (
@@ -4154,7 +4270,12 @@ def enforcement_status(ctx):
            "realtime": {"configured": None, "lastEventAt": None, "lastTriggerAt": None, "lastTriggerVia": None,
                         "triggers": 0},
            "deny": None, "leftover": None, "spendCaps": None, "source": SOURCE,
-           "capacity": cap_view}
+           "capacity": cap_view, "externalDenyChanges": None}
+    try:
+        runs = _require_client(ctx).get(AUDIT_PATH, {"action": "caps.enforce", "limit": RUNS_READ})
+        out["externalDenyChanges"] = external_deny_changes(runs.data)
+    except CapsApiError as err:
+        _warn(ctx, AUDIT_PATH, err)
     try:
         out["projectCoverage"] = project_coverage(ctx, policy=p)
     except (ApiError, CapsApiError) as err:
@@ -4262,19 +4383,48 @@ COVERAGE_VIEWER_KEYS = ("capScope", "coveredCount", "uncoveredCount", "unknownCo
 
 def enforcement_viewer_view(data):
     """GET .../enforcement for viewers and guests (the route's viewer_view, applied after the cache, which does not
-    know the caller): spend caps keep only SPEND_CAP_VIEWER_KEYS and project coverage keeps only summary counts.
-    Project IDs are never exposed to viewers or guests."""
+    know the caller): spend caps keep only SPEND_CAP_VIEWER_KEYS, project coverage keeps only summary counts,
+    leftover drops attachment paths and policyId, capacity drops resource keys/hosts/tag keys, and policyId is
+    hidden. Project/folder/organization IDs are never exposed to viewers or guests."""
     if not isinstance(data, dict):
         return data
     caps = data.get("spendCaps")
     cov = data.get("projectCoverage")
+    leftover = data.get("leftover")
+    capacity = data.get("capacity")
+    outside = data.get("externalDenyChanges")
     changed = False
     out = dict(data)
+    if isinstance(outside, dict):
+        out["externalDenyChanges"] = dict(outside, attachments=len(outside.get("attachments") or ()))
+        changed = True
     if isinstance(caps, dict):
         out["spendCaps"] = dict({key: caps.get(key) for key in SPEND_CAP_VIEWER_KEYS}, adminOnly=True)
         changed = True
     if isinstance(cov, dict):
         out["projectCoverage"] = dict({key: cov.get(key) for key in COVERAGE_VIEWER_KEYS}, adminOnly=True)
+        changed = True
+    if isinstance(leftover, dict):
+        out["leftover"] = {
+            "foundCount": len(leftover.get("found") or []),
+            "unverifiedCount": len(leftover.get("unverified") or []),
+            "policyId": None,
+            "adminOnly": True,
+        }
+        changed = True
+    if isinstance(capacity, dict):
+        red_cap = dict(capacity)
+        sharded = capacity.get("sharded_attachments")
+        hosts = capacity.get("overflow_hosts")
+        red_cap["sharded_attachments"] = {}
+        red_cap["sharded_attachment_count"] = len(sharded) if isinstance(sharded, dict) else 0
+        red_cap["overflow_hosts"] = []
+        red_cap["overflow_hosts_count"] = len(hosts) if isinstance(hosts, list) else 0
+        red_cap["overflow_tag_key"] = None
+        out["capacity"] = red_cap
+        changed = True
+    if "policyId" in out and out["policyId"] is not None:
+        out["policyId"] = None
         changed = True
     return out if changed else data
 
@@ -4380,11 +4530,36 @@ def policy_body(ag, workspace_tz="UTC"):
         body["service_account_caps"] = ag["service_account_caps"]
     if ag.get("block_batch_prediction") in ("on", "off"):
         body["block_batch_prediction"] = ag["block_batch_prediction"] == "on"
+    if ag.get("group_resolution") in GROUP_RESOLUTIONS:
+        body["group_resolution"] = ag["group_resolution"]
+    if ag.get("user_warning_thresholds"):
+        body["user_warning_thresholds"] = sorted({to_int(v) for v in ag["user_warning_thresholds"]})
     body["exclude_included_quota"] = bool(ag.get("exclude_included_quota", False))
     currency = str(ag.get("currency") or "").strip().upper()
     if len(currency) == 3 and currency.isalpha():
         body["currency"] = currency
     return body
+
+
+# Policy fields newer than Caps API 1.9.0 -> the capability that names them. An older Caps API answers 200 and ignores
+# a field it does not know, so these are never sent to it.
+NEWER_POLICY_FIELDS = {"group_resolution": caps_identity.GROUP_RESOLUTION,
+                       "user_warning_thresholds": caps_identity.WARNING_THRESHOLDS}
+
+
+def supported_body(ctx, body):
+    """`body` without the policy fields the connected Caps API does not know. Dropping one is only silent when it asks
+    for what an older Caps API does anyway (reset of the whole section); any other value is refused."""
+    asked = [name for name in NEWER_POLICY_FIELDS if name in body]
+    if not asked:
+        return body
+    feats = caps_identity.features(ctx, fresh=True)
+    if not feats["known"]:
+        raise ApiError("unavailable", "The Caps API is unavailable, so the change was not applied. Try again later.")
+    missing = [name for name in asked if NEWER_POLICY_FIELDS[name] not in feats["capabilities"]]
+    if any(body[name] not in ("priority", []) for name in missing):
+        raise ApiError("caps_upgrade_required", caps_identity.NEWER_MESSAGE)
+    return {name: value for name, value in body.items() if name not in missing}
 
 
 def overlay_settings(ctx, effective):
@@ -4405,7 +4580,8 @@ def overlay_settings(ctx, effective):
     for name in ("token_cap", "request_cap", "reset_timezone", "reset_time", "reset_weekday", "reset_day",
                  "cycle_days", "cycle_start", "enforcement_mode", "enforcement_backend", "change_budget_min",
                  "change_budget_ratio", "surge_guard_min", "surge_guard_ratio", "currency", "cap_scope",
-                 "exclude_included_quota", "wtu_anchor_project", "wtu_edition", "service_account_caps"):
+                 "exclude_included_quota", "wtu_anchor_project", "wtu_edition", "service_account_caps",
+                 "group_resolution", "user_warning_thresholds"):
         if p.get(name) is not None:
             ag[name] = p[name]
     if isinstance(p.get("block_batch_prediction"), bool):
@@ -4481,6 +4657,7 @@ _POLICY_FIELDS = {
     "wtu_anchor_project": ("wtu_anchor_project",), "wtu_edition": ("wtu_edition",),
     "deny_antigravity": ("default_block_services", "metered_surfaces"),
     "service_account_caps": ("service_account_caps",), "block_batch_prediction": ("block_batch_prediction",),
+    "group_resolution": ("group_resolution",), "user_warning_thresholds": ("user_warning_thresholds",),
     "deny_ge_app": ("default_block_services", "metered_surfaces"),
     "deny_agent_platform": ("default_block_services", "metered_surfaces"),
     "cap_model": ("period", "window", "cost_cap"),
@@ -4492,6 +4669,7 @@ def policy_update(ag, keys, workspace_tz="UTC"):
     """The PUT /v1/caps/policy body for a settings save of `keys`: only the Caps fields those keys change (the Caps
     policy is the source of truth, so a save never overwrites fields it did not touch). Empty when none apply."""
     full = policy_body(ag, workspace_tz)
+    full.setdefault("user_warning_thresholds", [])   # asked for by its key: back to the default of the Caps API
     fields = set()
     for key in keys or ():
         fields.update(_POLICY_FIELDS.get(str(key), ()))
@@ -4514,7 +4692,7 @@ def sync_policy(ctx, ag, workspace_tz, keys=None, token=None):
     If connected to a legacy Caps API (v1.4.12) that returns 400 on `exclude_included_quota`, strips that unsupported
     field and retries cleanly without failing. Returns the Caps policy, or None when no Caps field changes."""
     from . import caps_policy
-    body = policy_update(ag, keys, workspace_tz)
+    body = supported_body(ctx, policy_update(ag, keys, workspace_tz))
     if not body:
         return None
     allowed = caps_policy.authorize(ctx, body, token)
@@ -4597,6 +4775,8 @@ def _public_caps_status(ctx, status, admin=True):
         if status.get("capabilities"):  # a Caps API before 1.9.0 reports none, and its status keeps the earlier shape
             out["capabilities"] = status["capabilities"]
             out["enforcer"] = status.get("enforcer")
+            if status.get("usageSource"):
+                out["usageSource"] = status["usageSource"]
             out["batchPredictionBlock"] = status.get("batchPredictionBlock")
             held = getattr(getattr(ctx, "app", None), "_caps_self_protection", None)
             out["selfProtection"] = dict(held["result"]) if isinstance(held, dict) else None
@@ -4631,6 +4811,19 @@ def sync_caps_timezone(ctx, body=None):
                or getattr(client, "caps_timezone_hint", None))
     health_confirmed_runtime_tz = bool(getattr(client, "caps_supports_runtime_tz", False))
 
+    policy_rev = payload.get("ifPolicyRevision")
+    if isinstance(policy_rev, bool) or not isinstance(policy_rev, (str, int)):
+        policy_rev = None
+    if policy_rev is None and health_confirmed_runtime_tz:
+        try:
+            cur_reply = client.get(POLICY_PATH, fresh=True)
+            cur_pol = cur_reply.data if isinstance(getattr(cur_reply, "data", None), dict) else {}
+            raw_rev = cur_pol.get("policy_revision")
+            if isinstance(raw_rev, (str, int)) and not isinstance(raw_rev, bool):
+                policy_rev = raw_rev
+        except CapsApiError:
+            pass
+
     fw = Forwarder(ctx)
     rejected_ws_tz = False
     policy_resp = {}
@@ -4642,9 +4835,15 @@ def sync_caps_timezone(ctx, body=None):
         if health_confirmed_runtime_tz
         else {"workspace_timezone": target_tz}
     )
+    if policy_rev is not None:
+        put_body["if_policy_revision"] = policy_rev
     try:
         policy_resp = fw.call("PUT", POLICY_PATH, body=put_body)
     except CapsApiError as err:
+        if err.status == 409 and err.code == "policy_revision_mismatch":
+            fw.fail("caps_timezone.synced", "global", err, {"targetTimezone": target_tz})
+            raise ApiError("conflict", "The Caps API policy changed while syncing the time zone. Reload and try again.",
+                           details={"code": "policy_revision_mismatch"})
         msg_l = (err.message or "").lower()
         if err.status == 400 and (not health_confirmed_runtime_tz or "workspace_timezone" in msg_l or "unknown" in msg_l):
             rejected_ws_tz = True
@@ -4657,9 +4856,17 @@ def sync_caps_timezone(ctx, body=None):
 
     if confirmed_tz == target_tz and not health_confirmed_runtime_tz:
         # Rare case: Caps API confirmed workspace_timezone on PUT even though /v1/health did not expose it yet.
+        follow_body = {"reset_timezone": target_tz}
+        new_rev = pol.get("policy_revision") if isinstance(pol, dict) else None
+        if isinstance(new_rev, (str, int)) and not isinstance(new_rev, bool):
+            follow_body["if_policy_revision"] = new_rev
         try:
-            fw.call("PUT", POLICY_PATH, body={"reset_timezone": target_tz})
+            fw.call("PUT", POLICY_PATH, body=follow_body)
         except CapsApiError as err:
+            if err.status == 409 and err.code == "policy_revision_mismatch":
+                fw.fail("caps_timezone.synced", "global", err, {"targetTimezone": target_tz})
+                raise ApiError("conflict", "The Caps API policy changed while syncing the time zone. Reload and try again.",
+                               details={"code": "policy_revision_mismatch"})
             LOG.warning("reset_timezone follow-up failed after workspace_timezone sync: %s", err.code)
 
     if confirmed_tz == target_tz:
@@ -4787,17 +4994,18 @@ def access_action(ctx, action, uid=None, email=None, note="", services=None):
             target = next((key for key in blocked if uid_for(key) == uid), "")
         else:
             target = user["email"]
-    from ..security import is_admin_email, is_human
     from .. import config
     if is_service_account(target) and config.EMAIL_RE.match(target):
         return _account_access(ctx, action, target, note, services)
-    if not target or not config.EMAIL_RE.match(target) or not is_human(target):
+    parsed = identity.parse(target)
+    if parsed is None or not parsed.is_person:
         raise ApiError("not_found", "User not found.")
-    if target == ctx.identity.email:
+    target = parsed.key
+    me = str(getattr(getattr(ctx, "identity", None), "email", "") or "").strip().lower()
+    if me and target == me:
         raise ApiError("conflict", "You cannot block your own account.")
-    if action == "block_all" and is_admin_email(target, ctx.settings["security"].get("admins")):
-        raise ApiError("conflict", "This user is a dashboard administrator. Remove administrator privileges in "
-                                   "Settings > Access control first.")
+    if action == "block_all":
+        _refuse_lockout(ctx, target)
     prior = blocked.get(target) or {}
     if action == "unblock_all" and prior.get("removedRoles"):
         # Blocked by the retired local path before the Caps API took over: it gives the removed roles back.

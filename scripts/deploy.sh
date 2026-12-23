@@ -29,9 +29,9 @@
 #   --org-name NAME         Organization display name (default: auto-detected from GCP Org / Project)
 #   --access-mode MODE      google | iap | password | google_oauth (default: google)
 #   --oauth-client-json FILE  Web application OAuth client JSON downloaded from Google Cloud Console. Sets
-#                           ACCESS_MODE=google_oauth automatically unless --access-mode iap is passed (stores
-#                           client_secret in Secret Manager only, never in deploy.*.env or logs; bypasses Cloud Run
-#                           managed IAP ServiceNotAllowed)
+#                           ACCESS_MODE=google_oauth automatically unless another --access-mode (e.g. google,
+#                           password, iap) is explicitly passed (stores client_secret in Secret Manager only, never in
+#                           deploy.*.env or logs; bypasses Cloud Run managed IAP ServiceNotAllowed)
 #   --iap-oauth-client-json FILE  Web application OAuth client JSON wired directly into Cloud Run IAP via
 #                           `gcloud iap settings set` (secret never written to env files or logs)
 #   --service-name NAME     Cloud Run service name (default: ai-control-plane)
@@ -251,7 +251,7 @@ if [[ -n "$CLI_PROJECTS" ]]; then
     FORWARD_ARGS+=("$arg")
     idx=$((idx + 1))
   done
-  for raw_pid in "${MULTI_LIST[@]}"; do
+  for raw_pid in ${MULTI_LIST[@]+"${MULTI_LIST[@]}"}; do
     pid="$(normalize_project_id "$raw_pid")"
     [[ -n "$pid" ]] || continue
     log "========================================================================"
@@ -266,13 +266,13 @@ if [[ -n "$CLI_PROJECTS" ]]; then
     fi
     SUMMARY_LINES+=("${pid}")
   done
-  guide_ctx projects "${SUMMARY_LINES[*]}"
+  guide_ctx projects "${SUMMARY_LINES[*]-}"
   if [[ "$PREFLIGHT_ONLY" == "1" ]]; then
-    log "Preflight finished for ${#SUMMARY_LINES[@]} project(s): ${SUMMARY_LINES[*]}"
+    log "Preflight finished for ${#SUMMARY_LINES[@]} project(s): ${SUMMARY_LINES[*]-}"
     guide_exit_intended "$multi_rc"
     exit "$multi_rc"
   fi
-  log "All ${#SUMMARY_LINES[@]} project deployment(s) completed: ${SUMMARY_LINES[*]}"
+  log "All ${#SUMMARY_LINES[@]} project deployment(s) completed: ${SUMMARY_LINES[*]-}"
   exit 0
 fi
 
@@ -319,9 +319,11 @@ SCAN_ALL_PROJECTS="${SCAN_ALL_PROJECTS:-${AUTO_DISCOVER_PROJECTS:-}}"
 if [[ -n "$CLI_OAUTH_CLIENT_JSON" ]]; then
   if [[ "$CLI_ACCESS_MODE" == "iap" ]]; then
     IAP_OAUTH_CLIENT_JSON="$CLI_OAUTH_CLIENT_JSON"
-  else
+  elif [[ -z "$CLI_ACCESS_MODE" || "$CLI_ACCESS_MODE" == "google_oauth" ]]; then
     OAUTH_CLIENT_JSON="$CLI_OAUTH_CLIENT_JSON"
     ACCESS_MODE="google_oauth"
+  else
+    warn "--oauth-client-json was given with explicit --access-mode ${CLI_ACCESS_MODE}; keeping ACCESS_MODE=${CLI_ACCESS_MODE} (omit --access-mode or pass --access-mode google_oauth for direct Google OAuth, or use --iap-oauth-client-json for IAP)"
   fi
 fi
 [[ -n "$CLI_IAP_OAUTH_CLIENT_JSON" ]] && IAP_OAUTH_CLIENT_JSON="$CLI_IAP_OAUTH_CLIENT_JSON"
@@ -337,7 +339,6 @@ fi
 [[ -n "$CLI_CAPS_API_PROJECT" ]] && CAPS_API_PROJECT="$CLI_CAPS_API_PROJECT"
 [[ -n "$CLI_ROTATE_CAPS_KEY" ]] && ROTATE_CAPS_API_KEY="1"
 # Flags the one-command installer forwards (install.sh); the installer's env snapshot cannot override them.
-[[ -n "$CLI_LOG_PROMPTS" ]] && GE_PROMPT_LOGGING="$CLI_LOG_PROMPTS"
 [[ -n "$CLI_DATASET" ]] && AUDIT_DATASET="$CLI_DATASET"
 [[ -n "$CLI_DATASET_LOCATION" ]] && DATASET_LOCATION="$CLI_DATASET_LOCATION"
 [[ -n "$CLI_GE_LOCATIONS" ]] && DISCOVERY_ENGINE_LOCATIONS="$CLI_GE_LOCATIONS"
@@ -381,7 +382,7 @@ is_none "${CLOUD_BUILD_WORKER_POOL:-}" && CLOUD_BUILD_WORKER_POOL=""
 # never appears on a command line or in the output. Step 1 stores it in Secret Manager; the file is deleted on exit.
 CAPS_KEY_DIR="$(umask 077; mktemp -d)"
 CAPS_KEY_FILE="${CAPS_KEY_DIR}/key"
-guide_add_cleanup 'rm -rf "$CAPS_KEY_DIR"'
+guide_add_cleanup 'if [[ -f "$CAPS_KEY_FILE" ]]; then : >"$CAPS_KEY_FILE" 2>/dev/null || true; fi; rm -rf "$CAPS_KEY_DIR"'
 CAPS_KEY_SOURCE=""   # env | secret | issued
 if [[ -n "${CAPS_API_KEY-}" ]]; then
   (umask 077; printf '%s' "$CAPS_API_KEY" >"$CAPS_KEY_FILE")
@@ -448,7 +449,7 @@ elif [[ "$PROJECT_ID" =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]$ ]]; then
     warn "could not check for a running ${_lookup_service} in ${PROJECT_ID} (${EXISTING_ERROR}): settings that are not saved on this machine fall back to the defaults. [한국어] 실행 중인 기존 대시보드를 확인하지 못했습니다. 이 PC에 저장되지 않은 설정은 기본값이 됩니다. 기존 배포를 업그레이드하는 중이라면 --region / --settings-bucket / --session-secret 를 기존 값으로 지정하세요."
   elif [[ "$EXISTING_STATUS" == "found" && -n "$EXISTING_REGION" ]]; then
     info "existing deployment: ${_lookup_service} in ${EXISTING_REGION} (settings that no flag or saved file gives are inherited from it)"
-    for _i in "${!EXISTING_KEYS[@]}"; do
+    for _i in ${EXISTING_KEYS[@]+"${!EXISTING_KEYS[@]}"}; do
       _key="${EXISTING_KEYS[$_i]}"
       # A value a flag, the environment or the settings file gives wins. An empty value there means "the default"
       # (deploy.env.example), so it is filled in, except for lists where empty is a choice of its own ("none").
@@ -529,8 +530,8 @@ CAPS_API_SERVICE="$(trim_ws "${CAPS_API_SERVICE:-gcp-ai-usage-caps-api}")"
 AUTO_UPGRADE_CAPS_API="$(trim_ws "${AUTO_UPGRADE_CAPS_API:-true}" | tr '[:upper:]' '[:lower:]')"
 # The Caps API release the hub auto-upgrade (maybe_upgrade_hub_caps_api) builds: a release tag AND the commit that tag
 # must be. Both are fixed in this file on purpose (no environment override): updating them is a reviewed change.
-readonly CAPS_UPGRADE_TAG="v1.7.2"
-readonly CAPS_UPGRADE_COMMIT="4ff856a64fdfa80776c0359b86411cf19b4fe547"
+readonly CAPS_UPGRADE_TAG="v1.10.0"
+readonly CAPS_UPGRADE_COMMIT="bcf4fed7a96e1951261376abb55f358267d82f4b"
 case "$(trim_ws "${ROTATE_CAPS_API_KEY:-0}" | tr '[:upper:]' '[:lower:]')" in
   1|true|yes) ROTATE_CAPS_API_KEY=1 ;;
   *) ROTATE_CAPS_API_KEY=0 ;;
@@ -1303,29 +1304,8 @@ PYISSUE
   esac
 fi
 
-# The identity this dashboard runs as is registered with the Caps API as protected (1.9.0 or newer), so that blocking
-# Gemini Platform can never stop the dashboard itself. The dashboard registers it again at startup and keeps Gemini
-# Platform blocking off until the Caps API lists it, so a failure here is reported and never stops the deployment.
-caps_protect_runtime() {
-  local code list="/v1/caps/protected-service-accounts"
-  code="$(caps_api_get "${list}/${SA_EMAIL/@/%40}" auth PUT '{"note":"AI Control Plane runtime identity"}')"
-  if [[ "$code" == "404" || "$code" == "405" ]]; then   # a Caps API before 1.9.0 has no such list
-    info "this Caps API has no protected service accounts (added in 1.9.0); Gemini Platform blocking cannot be newly turned on from the dashboard until it is upgraded. [한국어] 이 Caps API에는 보호 계정 기능(1.9.0)이 없습니다. 업그레이드하기 전에는 대시보드에서 Gemini Platform 차단을 새로 켤 수 없습니다."
-    return 0
-  fi
-  if [[ "$code" =~ ^20[01]$ ]] && [[ "$(caps_api_get "$list" auth)" == "200" ]] \
-      && grep -qF "\"${SA_EMAIL}\"" "${CAPS_KEY_DIR}/body"; then
-    info "${SA_EMAIL} is protected in the Caps API: no cap or block applies to it"
-  else
-    warn "could not confirm that ${SA_EMAIL} is protected in the Caps API (HTTP ${code:-000}); the deployment continues and the dashboard tries again when it starts. Gemini Platform blocking stays off until then. If it keeps failing, the key needs the scopes caps:write and users:write (--rotate-caps-api-key issues one). [한국어] ${SA_EMAIL}이 Caps API에서 보호되는지 확인하지 못했습니다. 배포는 계속되며 대시보드가 시작할 때 다시 시도합니다. 그때까지 Gemini Platform 차단은 켤 수 없습니다. 계속 실패하면 키에 caps:write와 users:write 권한이 필요합니다."
-  fi
-}
-if [[ "$DRY_RUN" == "1" ]]; then
-  info "[dry-run] register ${SA_EMAIL} as a protected service account in the Caps API (1.9.0 or newer) and check that it is listed"
-else
-  caps_protect_runtime
-fi
-rm -f "$CAPS_KEY_FILE"
+# Note: caps_protect_runtime runs after maybe_upgrade_hub_caps_api (step 4) so an older same-project Caps API
+# is upgraded to v1.9.0+ before registering SA_EMAIL, and the key file is kept until after that call completes.
 
 # ------------------------------------------------------------------------------- 2. settings bucket
 log "2/8 Settings bucket gs://${SETTINGS_BUCKET}"
@@ -1358,9 +1338,12 @@ if [[ "$ACCESS_MODE" == "google" ]]; then
   ensure_sa "$BRIDGE_SA_ID" "$BRIDGE_SA" "AI Control Plane sign-in bridge" \
     "Identity of the ${BRIDGE_NAME} sign-in bridge"
 fi
-if [[ -z "$IMAGE" ]]; then
+ensure_build_sa() {
   ensure_sa "$BUILD_SA_ID" "$BUILD_SA" "AI Control Plane image builder" \
     "Least-privilege Cloud Build identity for ${SERVICE_NAME}"
+}
+if [[ -z "$IMAGE" ]]; then
+  ensure_build_sa
 fi
 
 gcloud projects get-iam-policy "$PROJECT_ID" --format=json >"$IAM_CACHE" 2>/dev/null || echo "{}" >"$IAM_CACHE"
@@ -1580,7 +1563,7 @@ if [[ -n "$SCAN_PROJECTS" ]]; then
   # Telemetry routes of a linked project's logs are Log Router sinks in that project (cost-controlled from the hub).
   [[ "${ENABLE_LINKED_TELEMETRY_ROUTING:-true}" == "true" ]] && LINKED_READ_ROLES+=(roles/logging.configWriter)
   IFS=',' read -r -a raw_linked <<<"$SCAN_PROJECTS"
-  for raw_lp in "${raw_linked[@]}"; do
+  for raw_lp in ${raw_linked[@]+"${raw_linked[@]}"}; do
     lp="$(normalize_project_id "$raw_lp")"
     [[ -z "$lp" || "$lp" == "$PROJECT_ID" ]] && continue
     [[ " ${CLEAN_LINKED[*]-} " == *" ${lp} "* ]] && continue
@@ -1876,8 +1859,9 @@ else
   BUILD_USED="prebuilt"
 fi
 
-# Auto-upgrade an older hub Caps API (< 1.5.1) in the same project so large-org scale hardening (DENY_ATTACHMENT=auto,
-# bounded IAM Deny & Cloud Logging fan-out, and WORKSPACE_TIMEZONE alignment) takes effect without an extra manual step.
+# Auto-upgrade an older hub Caps API (< 1.9.0) in the same project so large-org scale hardening (DENY_ATTACHMENT=auto,
+# bounded IAM Deny & Cloud Logging fan-out, WORKSPACE_TIMEZONE alignment, and /v1/caps/protected-service-accounts)
+# takes effect without an extra manual step.
 # Best-effort only: failures log a warning and never block the AI Control Plane deployment.
 maybe_upgrade_hub_caps_api() {
   [[ "$DRY_RUN" == "1" ]] && return 0
@@ -1885,7 +1869,7 @@ maybe_upgrade_hub_caps_api() {
   [[ -n "$CAPS_API_PROJECT" && "$CAPS_API_PROJECT" == "$PROJECT_ID" ]] || return 0
   [[ "$CAPS_HEALTH_SERVICE" == "gcp-ai-usage-caps-api" ]] || return 0
   [[ -n "$CAPS_HEALTH_VERSION" ]] || return 0
-  local min_ver="1.5.1" need_upgrade="0"
+  local min_ver="1.9.0" need_upgrade="0"
   need_upgrade="$(python3 - "$CAPS_HEALTH_VERSION" "$min_ver" <<'PYVER'
 import re, sys
 def _parse(v):
@@ -1923,7 +1907,16 @@ PYVER
   info "[한국어 안내] 허브의 Caps API(${CAPS_API_SERVICE})가 구버전(v${CAPS_HEALTH_VERSION})입니다. 대규모 조직(50~500개 프로젝트) 보호 및 한국시간(${WORKSPACE_TIMEZONE}) 적용을 위해 검증된 릴리스 ${caps_tag} 로 자동 업그레이드합니다."
   info "Caps API source: ${caps_repo} tag ${caps_tag}, commit ${caps_commit} (pinned; verified before the image is built) [한국어] 받는 소스: 릴리스 태그 ${caps_tag} (커밋 ${caps_commit:0:12}). 태그가 이 커밋이 아니면 빌드하지 않습니다. 끄려면 AUTO_UPGRADE_CAPS_API=false"
 
-  # Ensure Artifact Registry repository and build SA permissions exist even when --image skipped step 4.
+  # Ensure BUILD_SA, Artifact Registry repository, and build SA permissions exist even when --image skipped steps 3-4.
+  if ! ensure_build_sa; then
+    warn "could not create build service account ${BUILD_SA} for Caps API auto-upgrade; leaving existing ${CAPS_API_SERVICE} v${CAPS_HEALTH_VERSION} unchanged"
+    return 1
+  fi
+  gcloud iam service-accounts add-iam-policy-binding "$BUILD_SA" --project "$PROJECT_ID" \
+    --member "$CALLER_MEMBER" --role roles/iam.serviceAccountUser --condition=None --quiet >/dev/null 2>&1 || true
+  gcloud iam service-accounts add-iam-policy-binding "$BUILD_SA" --project "$PROJECT_ID" \
+    --member "serviceAccount:${CB_SERVICE_AGENT}" --role roles/iam.serviceAccountTokenCreator \
+    --condition=None --quiet >/dev/null 2>&1 || true
   if ! gcloud artifacts repositories describe "$AR_REPOSITORY" --location "$REGION" --project "$PROJECT_ID" >/dev/null 2>&1; then
     gcloud artifacts repositories create "$AR_REPOSITORY" --repository-format=docker --location "$REGION" \
       --project "$PROJECT_ID" --description "AI Control Plane images" --quiet >/dev/null 2>&1 || true
@@ -2061,7 +2054,33 @@ maybe_align_hub_caps_timezone() {
   [[ -n "$WORKSPACE_TIMEZONE" ]] || return 0
   [[ "$WORKSPACE_TIMEZONE" =~ ^[A-Za-z_]+(/[A-Za-z0-9_+-]+)*$ ]] || return 0
 
-  local caps_region="" cur_tz="" svc_json="" target_proj=""
+  local caps_region="" cur_tz="" svc_json="" job_json="" job_tz="" job_exists="0" target_proj=""
+  _read_run_tz() {
+    python3 -c '
+import json, sys
+try:
+    doc = json.load(sys.stdin)
+except Exception:
+    print("__INVALID__")
+    sys.exit(0)
+if not isinstance(doc, dict) or not (doc.get("spec") or doc.get("metadata")):
+    print("__INVALID__")
+    sys.exit(0)
+spec_tmpl = (doc.get("spec") or {}).get("template") or {}
+inner = (spec_tmpl.get("spec") or {}).get("template")
+if isinstance(inner, dict):
+    containers = (inner.get("spec") or {}).get("containers") or []
+else:
+    containers = (spec_tmpl.get("spec") or {}).get("containers") or []
+val = ""
+if containers and isinstance(containers[0], dict):
+    for item in containers[0].get("env") or []:
+        if isinstance(item, dict) and item.get("name") == "WORKSPACE_TIMEZONE":
+            val = str(item.get("value") or "").strip()
+            break
+print(val)
+' 2>/dev/null || echo "__INVALID__"
+  }
   if [[ "$CAPS_API_BASE_URL" =~ \.([a-z]+-[a-z]+[0-9]+)\.run\.app ]]; then
     caps_region="${BASH_REMATCH[1]}"
   fi
@@ -2075,46 +2094,47 @@ maybe_align_hub_caps_timezone() {
     svc_json="$(gcloud run services describe "$CAPS_API_SERVICE" --project "$PROJECT_ID" --region "$caps_region" \
       --format=json 2>/dev/null || true)"
     [[ -n "$svc_json" ]] || return 0
-    cur_tz="$(python3 -c '
-import json, sys
-try:
-    doc = json.load(sys.stdin)
-except Exception:
-    print("__INVALID__")
-    sys.exit(0)
-if not isinstance(doc, dict) or not (doc.get("spec") or doc.get("metadata")):
-    print("__INVALID__")
-    sys.exit(0)
-containers = ((((doc.get("spec") or {}).get("template") or {}).get("spec") or {}).get("containers") or [])
-val = ""
-if containers and isinstance(containers[0], dict):
-    for item in containers[0].get("env") or []:
-        if isinstance(item, dict) and item.get("name") == "WORKSPACE_TIMEZONE":
-            val = str(item.get("value") or "").strip()
-            break
-print(val)
-' <<<"$svc_json" 2>/dev/null || echo "__INVALID__")"
+    cur_tz="$(_read_run_tz <<<"$svc_json")"
     [[ "$cur_tz" == "__INVALID__" ]] && return 0
-    if [[ "$cur_tz" == "$WORKSPACE_TIMEZONE" ]]; then
-      info "Caps API ${CAPS_API_SERVICE} WORKSPACE_TIMEZONE is already aligned (${WORKSPACE_TIMEZONE})"
-      return 0
-    fi
-    info "Aligning Caps API ${CAPS_API_SERVICE} WORKSPACE_TIMEZONE (${cur_tz:-unset} -> ${WORKSPACE_TIMEZONE})..."
-    info "[한국어 안내] 같은 프로젝트의 Caps API(${CAPS_API_SERVICE}) 시간대(${cur_tz:-미설정})를 AI Control Plane(${WORKSPACE_TIMEZONE})과 자동으로 맞춥니다."
-    if run gcloud run services update "$CAPS_API_SERVICE" --project "$PROJECT_ID" --region "$caps_region" \
-        --update-env-vars="WORKSPACE_TIMEZONE=${WORKSPACE_TIMEZONE}" --quiet; then
-      CAPS_HEALTH_TIMEZONE="$WORKSPACE_TIMEZONE"
-      info "Caps API ${CAPS_API_SERVICE} WORKSPACE_TIMEZONE updated to ${WORKSPACE_TIMEZONE}"
-    else
-      warn "could not update WORKSPACE_TIMEZONE on Cloud Run service ${CAPS_API_SERVICE} (check roles/run.developer); run manually:
+    if [[ "$cur_tz" != "$WORKSPACE_TIMEZONE" ]]; then
+      info "Aligning Caps API ${CAPS_API_SERVICE} WORKSPACE_TIMEZONE (${cur_tz:-unset} -> ${WORKSPACE_TIMEZONE})..."
+      info "[한국어 안내] 같은 프로젝트의 Caps API(${CAPS_API_SERVICE}) 시간대(${cur_tz:-미설정})를 AI Control Plane(${WORKSPACE_TIMEZONE})과 자동으로 맞춥니다."
+      if run gcloud run services update "$CAPS_API_SERVICE" --project "$PROJECT_ID" --region "$caps_region" \
+          --update-env-vars="WORKSPACE_TIMEZONE=${WORKSPACE_TIMEZONE}" --quiet; then
+        CAPS_HEALTH_TIMEZONE="$WORKSPACE_TIMEZONE"
+        info "Caps API ${CAPS_API_SERVICE} WORKSPACE_TIMEZONE updated to ${WORKSPACE_TIMEZONE}"
+      else
+        warn "could not update WORKSPACE_TIMEZONE on Cloud Run service ${CAPS_API_SERVICE} (check roles/run.developer); run manually:
   gcloud run services update ${CAPS_API_SERVICE} --project ${PROJECT_ID} --region ${caps_region} --update-env-vars=WORKSPACE_TIMEZONE=${WORKSPACE_TIMEZONE}"
-      return 0
+        return 0
+      fi
     fi
-    if gcloud run jobs describe "${CAPS_API_SERVICE}-enforcer" --project "$PROJECT_ID" --region "$caps_region" >/dev/null 2>&1; then
+    # Also inspect the -enforcer Cloud Run Job so enforcer-only timezone drift is detected and aligned.
+    if job_json="$(gcloud run jobs describe "${CAPS_API_SERVICE}-enforcer" --project "$PROJECT_ID" --region "$caps_region" \
+        --format=json 2>/dev/null)"; then
+      job_exists="1"
+    else
+      job_json=""
+      job_exists="0"
+    fi
+    if [[ "$job_exists" == "1" ]]; then
+      job_tz="__INVALID__"
+      [[ -n "$job_json" ]] && job_tz="$(_read_run_tz <<<"$job_json")"
+      if [[ "$cur_tz" == "$WORKSPACE_TIMEZONE" ]]; then
+        if [[ "$job_tz" == "__INVALID__" || "$job_tz" == "$WORKSPACE_TIMEZONE" ]]; then
+          info "Caps API ${CAPS_API_SERVICE} WORKSPACE_TIMEZONE is already aligned (${WORKSPACE_TIMEZONE})"
+          return 0
+        fi
+        info "Aligning Caps API job ${CAPS_API_SERVICE}-enforcer WORKSPACE_TIMEZONE (${job_tz:-unset} -> ${WORKSPACE_TIMEZONE})..."
+      elif [[ "$job_tz" == "$WORKSPACE_TIMEZONE" ]]; then
+        return 0
+      fi
       run gcloud run jobs update "${CAPS_API_SERVICE}-enforcer" --project "$PROJECT_ID" --region "$caps_region" \
         --update-env-vars="WORKSPACE_TIMEZONE=${WORKSPACE_TIMEZONE}" --quiet \
         || warn "could not update WORKSPACE_TIMEZONE on Cloud Run job ${CAPS_API_SERVICE}-enforcer; run manually:
   gcloud run jobs update ${CAPS_API_SERVICE}-enforcer --project ${PROJECT_ID} --region ${caps_region} --update-env-vars=WORKSPACE_TIMEZONE=${WORKSPACE_TIMEZONE}"
+    elif [[ "$cur_tz" == "$WORKSPACE_TIMEZONE" ]]; then
+      info "Caps API ${CAPS_API_SERVICE} WORKSPACE_TIMEZONE is already aligned (${WORKSPACE_TIMEZONE})"
     fi
     return 0
   fi
@@ -2129,6 +2149,35 @@ print(val)
 }
 
 maybe_upgrade_hub_caps_api || warn "hub Caps API auto-upgrade skipped; continuing AI Control Plane deployment"
+
+# The identity this dashboard runs as is registered with the Caps API as protected (1.9.0 or newer), so that blocking
+# Gemini Platform can never stop the dashboard itself. Runs AFTER maybe_upgrade_hub_caps_api so an upgraded same-project
+# hub Caps API already exposes /v1/caps/protected-service-accounts. The dashboard registers it again at startup and
+# keeps Gemini Platform blocking off until the Caps API lists it, so a failure here never stops the deployment.
+caps_protect_runtime() {
+  local code list="/v1/caps/protected-service-accounts"
+  code="$(caps_api_get "${list}/${SA_EMAIL/@/%40}" auth PUT '{"note":"AI Control Plane runtime identity"}')"
+  if [[ "$code" == "404" || "$code" == "405" ]]; then   # a Caps API before 1.9.0 has no such list
+    info "this Caps API has no protected service accounts (added in 1.9.0); Gemini Platform blocking cannot be newly turned on from the dashboard until it is upgraded. [한국어] 이 Caps API에는 보호 계정 기능(1.9.0)이 없습니다. 업그레이드하기 전에는 대시보드에서 Gemini Platform 차단을 새로 켤 수 없습니다."
+    return 0
+  fi
+  if [[ "$code" =~ ^20[01]$ ]] && [[ "$(caps_api_get "$list" auth)" == "200" ]] \
+      && grep -qF "\"${SA_EMAIL}\"" "${CAPS_KEY_DIR}/body"; then
+    info "${SA_EMAIL} is protected in the Caps API: no cap or block applies to it"
+  else
+    warn "could not confirm that ${SA_EMAIL} is protected in the Caps API (HTTP ${code:-000}); the deployment continues and the dashboard tries again when it starts. Gemini Platform blocking stays off until then. If it keeps failing, the key needs the scopes caps:write and users:write (--rotate-caps-api-key issues one). [한국어] ${SA_EMAIL}이 Caps API에서 보호되는지 확인하지 못했습니다. 배포는 계속되며 대시보드가 시작할 때 다시 시도합니다. 그때까지 Gemini Platform 차단은 켤 수 없습니다. 계속 실패하면 키에 caps:write와 users:write 권한이 필요합니다."
+  fi
+}
+if [[ "$DRY_RUN" == "1" ]]; then
+  info "[dry-run] register ${SA_EMAIL} as a protected service account in the Caps API (1.9.0 or newer) and check that it is listed"
+else
+  caps_protect_runtime
+fi
+if [[ -f "$CAPS_KEY_FILE" ]]; then
+  : >"$CAPS_KEY_FILE" 2>/dev/null || true
+  rm -f "$CAPS_KEY_FILE"
+fi
+
 maybe_align_hub_caps_timezone || warn "hub Caps API timezone alignment skipped; continuing AI Control Plane deployment"
 
 # ------------------------------------------------------------------------------- 5. secrets
@@ -2348,6 +2397,7 @@ fi
 # USAGE_EVENTS_SUBSCRIPTION and SCHEDULER_INVOKERS of earlier releases are not set any more; --set-env-vars replaces
 # every variable of the service, so an update also takes them off an existing service.
 add_env CAPS_API_BASE_URL "$CAPS_API_BASE_URL"
+add_env CAPS_API_PROJECT "$CAPS_API_PROJECT"
 # The maintenance tick authenticates as this deployment's own service account.
 add_env RUNTIME_SERVICE_ACCOUNT "$SA_EMAIL"
 add_env PRICING_SYNC_TIME "$PRICING_SYNC_TIME"
@@ -2660,10 +2710,19 @@ case "$ACCESS_MODE" in
     fi
     run retry gcloud run services add-iam-policy-binding "$SERVICE_NAME" --project "$PROJECT_ID" --region "$REGION" \
       --member "serviceAccount:${IAP_AGENT}" --role roles/run.invoker --condition=None >/dev/null
+    _iap_custom_ok=0
     if [[ -n "$IAP_OAUTH_CLIENT_JSON" ]]; then
-      configure_iap_custom_oauth "$PROJECT_ID" "$REGION" "$SERVICE_NAME" "$IAP_OAUTH_CLIENT_JSON" || true
+      if configure_iap_custom_oauth "$PROJECT_ID" "$REGION" "$SERVICE_NAME" "$IAP_OAUTH_CLIENT_JSON"; then
+        _iap_custom_ok=1
+      fi
     fi
     configure_iap_access "$PROJECT_ID" "$PROJECT_NUMBER" "$REGION" "$SERVICE_NAME" gate "$IAP_MEMBERS"
+    [[ "$_iap_custom_ok" == "1" ]] && IAP_OAUTH_CLIENT="custom"
+    if [[ "${IAP_OAUTH_CLIENT-}" == "custom" || "${IAP_OAUTH_CLIENT-}" == "managed" ]]; then
+      run gcloud run services update "$SERVICE_NAME" --project "$PROJECT_ID" --region "$REGION" \
+        --update-env-vars "IAP_OAUTH_CLIENT=${IAP_OAUTH_CLIENT}" --quiet \
+        || warn "could not set IAP_OAUTH_CLIENT=${IAP_OAUTH_CLIENT} on ${SERVICE_NAME}; run: gcloud run services update ${SERVICE_NAME} --project ${PROJECT_ID} --region ${REGION} --update-env-vars IAP_OAUTH_CLIENT=${IAP_OAUTH_CLIENT}"
+    fi
     grant_iap_admin_on_service "$SERVICE_NAME"
     if [[ "$DRY_RUN" != "1" ]] && ! probe_iap_bridge_ready "$BASE_URL"; then
       warn "Cloud Run IAP on ${SERVICE_NAME} returned HTTP 502 (project outside a GCP Organization has no IAP OAuth client yet). Open Cloud Console > Cloud Run > ${SERVICE_NAME} > Security to initialize IAP once, or re-deploy with --access-mode google / password."

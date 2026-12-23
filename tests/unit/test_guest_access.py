@@ -104,8 +104,11 @@ class GuestSwitchTest(unittest.TestCase):
         identity = authenticate({"X-Forwarded-For": "198.51.100.7"}, "127.0.0.1", settings, None, environ={},
                                 sessions=None)
         self.assertEqual((identity.email, identity.role, identity.auth_mode, identity.rate_key),
-                         ("", "viewer", GUEST_MODE, "guest:198.51.100.7"))
+                         ("", "viewer", GUEST_MODE, "guest:127.0.0.1"))
         self.assertFalse(identity.can_write)
+        cloud_identity = authenticate({"X-Forwarded-For": "198.51.100.7"}, "127.0.0.1", settings, None,
+                                      environ={"K_SERVICE": "svc"}, sessions=None)
+        self.assertEqual(cloud_identity.rate_key, "guest:198.51.100.7")
 
 
 class GuestHttpTest(unittest.TestCase):

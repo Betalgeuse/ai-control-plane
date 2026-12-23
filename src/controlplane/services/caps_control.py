@@ -1,15 +1,10 @@
-"""Project Spend Caps and Model Control BFF adapter over the Caps API.
+"""Project Spend Caps BFF adapter over the Caps API.
 
-Exposes 8 routes under /api/v1/governance/antigravity/:
+Exposes 4 routes under /api/v1/governance/antigravity/:
   - GET  /project-caps          -> aggregates /v1/caps/projects, /v1/caps/policy, /v1/health
   - POST /project-caps          -> PUT    /v1/caps/projects/{project_id}
   - POST /project-caps/delete   -> DELETE /v1/caps/projects/{project_id}
   - POST /project-caps/lift     -> POST   /v1/caps/projects/{project_id}/lift
-  - GET  /model-control         -> aggregates /v1/models, /v1/model-access, /v1/model-rules/default,
-                                   /v1/groups (+ /v1/groups/{id}/model-rules), /v1/model-violations
-  - POST /model-rules/group     -> PUT/DELETE /v1/groups/{group_id}/model-rules
-  - POST /model-rules/default   -> PUT/DELETE /v1/model-rules/default
-  - POST /model-rules/evaluate  -> POST /v1/model-rules/evaluate
 
 Every write forwards through caps_governance.Forwarder for control-plane audit logging and calls
 caps_governance.after_write(ctx) to invalidate both the Caps client cache and ACP route cache.
@@ -37,12 +32,6 @@ PROJECT_LIFT_PATH = "/v1/caps/projects/{project_id}/lift"
 POLICY_PATH = caps_governance.POLICY_PATH
 HEALTH_PATH = caps_governance.HEALTH_PATH
 
-MODELS_PATH = "/v1/models"
-MODEL_ACCESS_PATH = "/v1/model-access"
-DEFAULT_MODEL_RULE_PATH = "/v1/model-rules/default"
-GROUP_MODEL_RULE_PATH = "/v1/groups/{group_id}/model-rules"
-MODEL_VIOLATIONS_PATH = "/v1/model-violations"
-MODEL_EVALUATE_PATH = "/v1/model-rules/evaluate"
 GROUPS_PATH = "/v1/groups"
 
 ENDPOINTS = (
@@ -55,27 +44,13 @@ ENDPOINTS = (
     ("GET", caps_usage.FACTS_PATH),
     ("GET", caps_usage.USERS_PATH),
     ("GET", caps_governance.USERS_PATH),
-    ("GET", MODELS_PATH),
-    ("GET", MODEL_ACCESS_PATH),
-    ("GET", DEFAULT_MODEL_RULE_PATH),
-    ("PUT", DEFAULT_MODEL_RULE_PATH),
-    ("DELETE", DEFAULT_MODEL_RULE_PATH),
     ("GET", GROUPS_PATH),
-    ("GET", GROUP_MODEL_RULE_PATH),
-    ("PUT", GROUP_MODEL_RULE_PATH),
-    ("DELETE", GROUP_MODEL_RULE_PATH),
-    ("GET", MODEL_VIOLATIONS_PATH),
-    ("POST", MODEL_EVALUATE_PATH),
 )
 
 VALID_SERVICES = frozenset(("antigravity", "gemini_platform", "gemini_enterprise"))
 VALID_CAP_ACTIONS = frozenset(("hard_cap", "notify"))
 CURRENCY_RE = re.compile(r"^[A-Z]{3}\Z")
-GROUP_ID_RE = re.compile(r"^[a-z][a-z0-9-]{1,62}\Z")
-MODEL_REF_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._@\-/*?:]{0,199}\Z")
-POLICY_VALUE_RE = re.compile(r"^publishers/[^/]+/models/([^/:]+)(?::[a-z]+)?\Z", re.IGNORECASE)
 MAX_CAP_AMOUNT = 1e9
-MAX_RULE_MODELS = 200
 WARNING_THRESHOLD_PCT = 80.0
 
 
@@ -83,20 +58,20 @@ WARNING_THRESHOLD_PCT = 80.0
 # Helpers
 # ---------------------------------------------------------------------------------------------------------------
 
-def _fw_call(fw, method, template, *, project_id=None, group_id=None, body=None, ok_statuses=()):
-    """Forwards a Caps write through caps_governance.Forwarder with project_id or group_id path substitution."""
+def _fw_call(fw, method, template, *, project_id=None, body=None, ok_statuses=(), invalidate=True):
+    """Forwards a Caps write through caps_governance.Forwarder with project_id path substitution."""
     path = template
     target = None
     body = fw.confirmed(body)
     if project_id is not None:
         path = path.replace("{project_id}", CapsClient.quote(project_id))
         target = project_id
-    if group_id is not None:
-        path = path.replace("{group_id}", CapsClient.quote(group_id))
-        target = group_id
     rec = {"method": method, "path": template, "target": target}
     try:
-        data, request_id = fw.client.write_ex(method, path, body)
+        if invalidate:
+            data, request_id = fw.client.write_ex(method, path, body)
+        else:
+            data, request_id = fw.client.write_ex(method, path, body, invalidate=False)
     except CapsApiError as err:
         rec.update(status=err.status, code=err.code, requestId=err.request_id)
         fw.calls.append(rec)
@@ -117,15 +92,6 @@ def _clean_project_id(raw, field="projectId"):
     if not config.valid_project(pid):
         raise ApiError("bad_request", "Field '%s' must be a valid GCP project ID." % field)
     return pid
-
-
-def _clean_group_id(raw, field="groupId"):
-    if not isinstance(raw, str) or not raw.strip():
-        raise ApiError("bad_request", "Field '%s' is required." % field)
-    gid = raw.strip().lower()
-    if not GROUP_ID_RE.match(gid):
-        raise ApiError("bad_request", "Field '%s' must match ^[a-z][a-z0-9-]{1,62}$." % field)
-    return gid
 
 
 def _clean_positive_amount(raw, field="amount"):
@@ -166,114 +132,6 @@ def _clean_services(raw):
     return out
 
 
-def _clean_model_list(raw, field):
-    if raw is None:
-        return []
-    if not isinstance(raw, list):
-        raise ApiError("bad_request", "Field '%s' must be a list of model IDs or patterns." % field)
-    if len(raw) > MAX_RULE_MODELS:
-        raise ApiError("bad_request", "Field '%s' may contain at most %d models." % (field, MAX_RULE_MODELS))
-    out = []
-    for item in raw:
-        if not isinstance(item, str) or not item.strip():
-            raise ApiError("bad_request", "Every entry in '%s' must be a non-empty model identifier." % field)
-        val = item.strip().lower()
-        if not MODEL_REF_RE.match(val):
-            raise ApiError("bad_request", "Invalid model identifier '%s' in '%s'." % (val[:80], field))
-        if val not in out:
-            out.append(val)
-    return out
-
-
-def _clean_rule_action(raw):
-    if raw is None or raw == "":
-        return "block_service"
-    if not isinstance(raw, str):
-        raise ApiError("bad_request", "Field 'action' must be 'block' or 'notify'.")
-    val = raw.strip().lower()
-    if val in ("block", "block_service"):
-        return "block_service"
-    if val == "notify":
-        return "notify"
-    raise ApiError("bad_request", "Field 'action' must be 'block' or 'notify'.")
-
-
-def _build_model_rule_payload(body, *, is_default=False):
-    """Validates BFF model-rule write body and converts it to the Caps API PUT payload."""
-    allowed = _clean_model_list(body.get("allowedModels"), "allowedModels")
-    denied = _clean_model_list(body.get("deniedModels"), "deniedModels")
-    if allowed and denied:
-        raise ApiError("bad_request", "Specify either 'allowedModels' or 'deniedModels', not both.")
-    raw_mode = str(body.get("mode") or "").strip().lower()
-    if allowed:
-        mode, models = "allow_list", allowed
-    elif denied:
-        mode, models = "deny_list", denied
-    elif raw_mode in ("allowlist", "allow_list"):
-        raise ApiError("bad_request", "An allowlist rule requires at least one entry in 'allowedModels'.")
-    elif raw_mode in ("denylist", "deny_list"):
-        raise ApiError("bad_request", "A denylist rule requires at least one entry in 'deniedModels'.")
-    elif raw_mode in ("", "none", "unrestricted"):
-        mode, models = "unrestricted", []
-    elif raw_mode == "inherit" and not is_default:
-        mode, models = "inherit", []
-    else:
-        raise ApiError("bad_request", "Invalid rule mode '%s'." % raw_mode[:40])
-
-    on_violation = _clean_rule_action(body.get("action"))
-    payload = {
-        "mode": mode,
-        "models": models,
-        "on_violation": on_violation,
-    }
-    if isinstance(body.get("note"), str) and body["note"].strip():
-        payload["note"] = config.CONTROL_RE.sub("", body["note"]).strip()[:300]
-    if "surfaces" in body and body.get("surfaces") is not None:
-        payload["surfaces"] = _clean_services(body.get("surfaces"))
-    return payload
-
-
-def _normalize_rule(raw):
-    """Normalizes a Caps API model rule object to the BFF contract shape (or None)."""
-    if not isinstance(raw, dict):
-        return None
-    raw_mode = str(raw.get("mode") or "").strip().lower()
-    raw_models = [str(m).strip() for m in (raw.get("models") or ()) if isinstance(m, str) and m.strip()]
-    if raw_mode == "allow_list":
-        mode = "allowlist"
-        allowed, denied = raw_models, []
-    elif raw_mode == "deny_list":
-        mode = "denylist"
-        allowed, denied = [], raw_models
-    else:
-        mode = "none"
-        allowed, denied = [], []
-    on_viol = str(raw.get("on_violation") or "block_service").strip().lower()
-    action = "notify" if on_viol == "notify" else "block"
-    return {
-        "mode": mode,
-        "allowedModels": allowed,
-        "deniedModels": denied,
-        "action": action,
-        "updatedAt": raw.get("updated_at") or None,
-        "note": raw.get("note") or "",
-        "surfaces": list(raw.get("surfaces") or []),
-    }
-
-
-def _extract_policy_models(values):
-    """Extracts clean model IDs from Organization Policy values like publishers/google/models/gemini-2.5-pro:predict."""
-    out = []
-    for v in values or ():
-        if not isinstance(v, str) or not v.strip():
-            continue
-        m = POLICY_VALUE_RE.match(v.strip())
-        name = m.group(1) if m else v.strip()
-        if name not in out:
-            out.append(name)
-    return out
-
-
 def _float_or_none(val):
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         return None
@@ -288,6 +146,7 @@ def _sorted_model_list(models_map):
             "tokens": to_int(m.get("tokens")),
             "requests": to_int(m.get("requests")),
             "cost": round(float(m.get("cost") or 0.0), 4),
+            **{k: v for k, v in caps_usage.sum_metering(m.get("meters")).items() if v is not None},
         }
         for m in (models_map or {}).values()
     ]
@@ -329,6 +188,7 @@ def _build_project_drilldown(pid, drill_entry, all_groups, user_groups_map):
             "groups": g_names,
             "groupIds": g_ids,
             "models": u_models,
+            **caps_usage.sum_metering(urec.get("meters")),
         }
         proj_users.append(row)
         user_view_by_email[email] = {
@@ -340,6 +200,7 @@ def _build_project_drilldown(pid, drill_entry, all_groups, user_groups_map):
             "tokens": u_tokens,
             "requests": u_reqs,
             "models": u_models,
+            **caps_usage.sum_metering(urec.get("meters")),
         }
     proj_users.sort(key=lambda r: (-r["cost"], -r["tokens"], -r["requests"], r["email"]))
 
@@ -352,7 +213,7 @@ def _build_project_drilldown(pid, drill_entry, all_groups, user_groups_map):
         eff_members = g.get("effectiveMembers") or ()
         iam_projects = {str(p).strip().lower() for p in (g.get("iamProjects") or ()) if isinstance(p, str)}
         iam_bound = pid in iam_projects
-        active_members = [m for m in eff_members if m in user_view_by_email]
+        active_members = [m for m in eff_members if m in user_view_by_email]   # failed calls alone: listed, not active
         if not active_members and not iam_bound:
             continue
         g_users = [user_view_by_email[m] for m in active_members]
@@ -367,7 +228,9 @@ def _build_project_drilldown(pid, drill_entry, all_groups, user_groups_map):
             g_tokens += to_int(urec.get("tokens"))
             g_reqs += to_int(urec.get("requests"))
             for mname, mrec in (urec.get("models") or {}).items():
-                agg = g_models_map.setdefault(mname, {"model": mname, "tokens": 0, "requests": 0, "cost": 0.0})
+                agg = g_models_map.setdefault(mname, {"model": mname, "tokens": 0, "requests": 0, "cost": 0.0,
+                                                        "meters": []})
+                agg["meters"] += mrec.get("meters") or []
                 agg["tokens"] += to_int(mrec.get("tokens"))
                 agg["requests"] += to_int(mrec.get("requests"))
                 agg["cost"] += float(mrec.get("cost") or 0.0)
@@ -378,12 +241,13 @@ def _build_project_drilldown(pid, drill_entry, all_groups, user_groups_map):
             "inherited": bool(g.get("inherited")),
             "googleGroup": g.get("googleGroup") or None,
             "iamBound": iam_bound,
-            "memberCount": len(g_users),
+            "memberCount": sum(1 for u in g_users if u["requests"] or u["tokens"] or u["spent"]),
             "totalMembers": total_members,
             "spent": round(g_spent, 4),
             "tokens": g_tokens,
             "requests": g_reqs,
             "models": _sorted_model_list(g_models_map),
+            **caps_usage.sum_metering(m for u in active_members for m in raw_users[u].get("meters") or ()),
             "users": g_users,
         })
     proj_groups.sort(key=lambda r: (-r["spent"], -r["tokens"], -r["requests"], -r["memberCount"], r["groupName"].lower()))
@@ -393,6 +257,7 @@ def _build_project_drilldown(pid, drill_entry, all_groups, user_groups_map):
         "requests": to_int(entry.get("requests")),
         "cost": round(float(entry.get("cost") or 0.0), 4),
         "topModels": top_models,
+        **caps_usage.sum_metering(entry.get("meters")),
         "users": proj_users,
         "groups": proj_groups,
         "noIdentity": _no_identity(entry.get("noIdentity")),
@@ -456,14 +321,19 @@ def _project_spend_currency(raw_row, row, facts_currency, is_custom_range):
     return facts_currency, None
 
 
-def _summarize_project_currencies(ctx, projects, by_pid, projects_data, policy_data, is_custom_range):
+def _summarize_project_currencies(ctx, projects, by_pid, projects_data, policy_data, is_custom_range,
+                                  facts_currency=None):
     """Resolves response summary currency and computes FX-normalized or currency-separated totals (DEF-01).
 
     Never raw-sums mixed currencies (e.g. USD + KRW) under an arbitrary currency symbol.
+    Also sets `spentCurrency` / `spentInCapCurrency` and converts per-project utilizationPct when `spent` and `amount`
+    are in different currencies (on custom ranges, or on the default range whenever `iam_deny_cap.utilization_pct` is
+    absent, setting utilizationPct to None if FX is unavailable).
     """
     billing_ccy = str(projects_data.get("billing_currency") or "").strip().upper() or None
     policy_ccy = str(policy_data.get("currency") or "").strip().upper() or None
-    facts_ccy = billing_ccy or policy_ccy or "USD"
+    raw_facts_ccy = str(facts_currency or "").strip().upper() or None
+    facts_ccy = raw_facts_ccy or billing_ccy or policy_ccy or "USD"
 
     row_meta = []
     cap_ccys = set()
@@ -480,7 +350,7 @@ def _summarize_project_currencies(ctx, projects, by_pid, projects_data, policy_d
             cap_ccys.add(cap_ccy)
         if p["spent"] is not None and p["spent"] > 0:
             spend_ccys.add(spent_ccy)
-        if is_custom_range and p_cur and spent_ccy != p_cur:
+        if p_cur and spent_ccy and spent_ccy != p_cur:
             p["spentCurrency"] = spent_ccy
         row_meta.append((p, cap_ccy, spent_ccy, spent_usd))
 
@@ -517,6 +387,9 @@ def _summarize_project_currencies(ctx, projects, by_pid, projects_data, policy_d
         total_budget = round(sum(p["amount"] for p in projects if p["hasCap"] and p["amount"] is not None), 2)
         total_spent = round(sum(p["spent"] for p in projects if p["spent"] is not None), 2)
         capped_spent = round(sum(p["spent"] for p in projects if p["hasCap"] and p["spent"] is not None), 2)
+        for p, cap_ccy, spent_ccy, _ in row_meta:
+            if p["hasCap"] and p["spent"] == 0 and spent_ccy != cap_ccy:
+                p["spentInCapCurrency"] = 0.0
     else:
         needed = active_ccys | {currency}
         rate_map = {c: _fx_rate_from_usd(ctx, c) for c in sorted(needed)}
@@ -562,6 +435,28 @@ def _summarize_project_currencies(ctx, projects, by_pid, projects_data, policy_d
                 "Project caps span multiple currencies (%s) without exchange rates for %s; totals are separated by currency."
                 % (", ".join(sorted(active_ccys)), ", ".join(missing)),
             )
+
+        for p, cap_ccy, spent_ccy, _ in row_meta:
+            if not (p["hasCap"] and p["amount"] is not None and p["amount"] > 0 and p["spent"] is not None
+                    and spent_ccy != cap_ccy):
+                continue
+            raw = by_pid.get(p["projectId"])
+            iam = raw.get("iam_deny_cap") if isinstance(raw, dict) and isinstance(raw.get("iam_deny_cap"), dict) else None
+            need_fx_util = is_custom_range or _float_or_none((iam or {}).get("utilization_pct")) is None
+            if p["spent"] == 0:
+                p["spentInCapCurrency"] = 0.0
+                if need_fx_util:
+                    p["utilizationPct"] = 0.0
+            else:
+                conv_spent = _convert_currency(p["spent"], spent_ccy, cap_ccy, rate_map)
+                if conv_spent is not None:
+                    p["spentInCapCurrency"] = round(conv_spent, 2)
+                if need_fx_util:
+                    p["utilizationPct"] = round((conv_spent / p["amount"]) * 100.0, 1) \
+                        if conv_spent is not None else None
+            if need_fx_util and p["state"] in ("active", "warning"):
+                p["state"] = "warning" if (p["utilizationPct"] is not None and
+                                           p["utilizationPct"] >= WARNING_THRESHOLD_PCT) else "active"
 
     summary_extra = {
         "totalBudget": total_budget,
@@ -657,6 +552,9 @@ def _project_cap_row(pid, raw_row, hub_project, drilldown=None, is_custom_range=
         "spent": spent,
         "tokens": to_int(drill.get("tokens")),
         "requests": to_int(drill.get("requests")),
+        # None: the Caps API reports neither (older version, or only the project total is known).
+        "failedRequests": drill.get("failedRequests"),
+        "providerMetering": drill.get("providerMetering"),
         "utilizationPct": util,
         "state": state,
         "paused": paused,
@@ -851,33 +749,6 @@ def project_caps_viewer_view(data):
     return out
 
 
-def model_control_viewer_view(data):
-    """GET .../model-control for viewers and guests: redacts project/folder/org scope IDs from orgPolicies,
-    project IDs from violations, and raw upstream error paths from warnings."""
-    if not isinstance(data, dict):
-        return data
-    out = dict(data)
-    org_policies = []
-    for p in data.get("orgPolicies") or ():
-        if not isinstance(p, dict):
-            continue
-        row = dict(p)
-        row["scopeId"] = None
-        org_policies.append(row)
-    out["orgPolicies"] = org_policies
-    violations = []
-    for v in data.get("violations") or ():
-        if not isinstance(v, dict):
-            continue
-        row = dict(v)
-        row["project"] = ""
-        violations.append(row)
-    out["violations"] = violations
-    out["warnings"] = []
-    out["adminOnly"] = True
-    return out
-
-
 # ---------------------------------------------------------------------------------------------------------------
 # Project Caps handlers
 # ---------------------------------------------------------------------------------------------------------------
@@ -984,8 +855,12 @@ def project_caps(ctx):
     # Best-effort usage facts for exact per-project (model, user) drill-down, with fallback to /v1/usage/users.
     facts_rows = []
     facts_has_data_key = False
+    facts_resp_ccy = None
     ok_f, f_res = outcomes.get("facts", (False, None))
     if ok_f and isinstance(getattr(f_res, "data", None), dict):
+        raw_fc = f_res.data.get("currency")
+        if isinstance(raw_fc, str) and raw_fc.strip():
+            facts_resp_ccy = raw_fc.strip().upper()
         if "data" in f_res.data:
             facts_has_data_key = True
             caps_governance._note(ctx, caps_usage.FACTS_PATH, f_res)  # pylint: disable=protected-access
@@ -1030,6 +905,8 @@ def project_caps(ctx):
         if ok_uu and isinstance(getattr(uu_res, "data", None), dict) and "data" in uu_res.data:
             caps_governance._note(ctx, caps_usage.USERS_PATH, uu_res)  # pylint: disable=protected-access
             usage_rows = uu_res.data.get("data") or []
+            if not facts_resp_ccy and isinstance(uu_res.data.get("currency"), str) and uu_res.data["currency"].strip():
+                facts_resp_ccy = uu_res.data["currency"].strip().upper()
         ok_cu, cu_res = fb_out.get("caps_users", (False, None))
         if ok_cu and isinstance(getattr(cu_res, "data", None), dict) and "data" in cu_res.data:
             caps_governance._note(ctx, caps_governance.USERS_PATH, cu_res)  # pylint: disable=protected-access
@@ -1073,7 +950,7 @@ def project_caps(ctx):
                     row.update(protected=True, protectedReason=spared[row["email"]])
 
     currency, currency_summary = _summarize_project_currencies(
-        ctx, projects, by_pid, projects_data, policy_data, has_custom,
+        ctx, projects, by_pid, projects_data, policy_data, has_custom, facts_currency=facts_resp_ccy,
     )
     trends = _build_governance_trends(facts_rows, start_date, end_date, zone, project_rows=projects)
 
@@ -1163,7 +1040,7 @@ def save_project_cap(ctx):
 
     fw = caps_governance.Forwarder(ctx)
     try:
-        data = _fw_call(fw, "PUT", PROJECT_PATH, project_id=pid, body=put_body)
+        data = _fw_call(fw, "PUT", PROJECT_PATH, project_id=pid, body=put_body, invalidate=not dry_run)
     except CapsApiError as err:
         if dry_run:
             raise caps_client.api_error_for(err)
@@ -1245,306 +1122,5 @@ def lift_project_cap(ctx):
         "state": data.get("state"),
         "message": data.get("message") or "",
         "reason": reason or None,
-        "raw": data,
-    }
-
-
-# ---------------------------------------------------------------------------------------------------------------
-# Model Control handlers
-# ---------------------------------------------------------------------------------------------------------------
-
-def model_control(ctx):
-    """GET /api/v1/governance/antigravity/model-control"""
-    client = caps_governance._require_client(ctx)  # pylint: disable=protected-access
-    fresh = caps_governance._fresh(client)  # pylint: disable=protected-access
-
-    def _iam_disc_safe():
-        try:
-            return caps_groups._discover_iam_groups_core(ctx, existing_groups=(), fresh=fresh)  # pylint: disable=protected-access
-        except Exception:  # pylint: disable=broad-except
-            return None
-
-    outcomes = client.run_parallel({
-        "models": lambda: client.get_all(MODELS_PATH, {"limit": 500}, max_pages=5, fresh=fresh),
-        "model_access": lambda: client.get_all(MODEL_ACCESS_PATH, {"limit": 200}, max_pages=5, fresh=fresh),
-        "default_rule": lambda: client.get(DEFAULT_MODEL_RULE_PATH, fresh=fresh),
-        "groups": lambda: client.get_all(GROUPS_PATH, {"limit": 500}, max_pages=5, fresh=fresh),
-        "violations": lambda: client.get_all(MODEL_VIOLATIONS_PATH, {"limit": 200}, max_pages=2, fresh=fresh),
-        "iam_disc": _iam_disc_safe,
-    })
-
-    warnings = []
-
-    def _consume(key, path):
-        ok, res = outcomes.get(key, (False, None))
-        if ok:
-            caps_governance._note(ctx, path, res)  # pylint: disable=protected-access
-            return res.data if isinstance(res.data, dict) else {}
-        if res is not None:
-            caps_governance._warn(ctx, path, res)  # pylint: disable=protected-access
-            if isinstance(res, CapsApiError):
-                warnings.append("%s: %s (HTTP %d)" % (path, res.message, res.status))
-            else:
-                warnings.append("%s: %s" % (path, type(res).__name__))
-        return {}
-
-    models_data = _consume("models", MODELS_PATH)
-    access_data = _consume("model_access", MODEL_ACCESS_PATH)
-    default_data = _consume("default_rule", DEFAULT_MODEL_RULE_PATH)
-    groups_data = _consume("groups", GROUPS_PATH)
-    violations_data = _consume("violations", MODEL_VIOLATIONS_PATH)
-
-    models = []
-    for m in models_data.get("data") or ():
-        if not isinstance(m, dict) or not m.get("id"):
-            continue
-        lifecycle = m.get("lifecycle") if isinstance(m.get("lifecycle"), dict) else {}
-        models.append({
-            "id": str(m["id"]),
-            "displayName": str(m.get("display_name") or m["id"]),
-            "publisher": str(m.get("publisher") or m.get("owned_by") or "unknown"),
-            "status": str(lifecycle.get("stage") or m.get("source") or "active"),
-        })
-
-    org_policies = []
-    for p in access_data.get("data") or ():
-        if not isinstance(p, dict):
-            continue
-        intent = p.get("intent") if isinstance(p.get("intent"), dict) else {}
-        org_policies.append({
-            "scopeType": str(p.get("scope_type") or ""),
-            "scopeId": str(p.get("scope_id") or ""),
-            "mode": str(p.get("mode") or "inherit"),
-            "allowedModels": _extract_policy_models(p.get("allowed_values")),
-            "restrictedModels": _extract_policy_models(p.get("denied_values")),
-            "updatedAt": p.get("update_time") or intent.get("updated_at") or None,
-        })
-
-    default_rule = _normalize_rule(default_data.get("rule"))
-
-    raw_groups = [g for g in (groups_data.get("data") or ()) if isinstance(g, dict) and g.get("id")]
-    # Fetch per-group model rule only for groups that do not already embed `model_rule` from GET /v1/groups.
-    missing_rule_gids = [str(g["id"]) for g in raw_groups if "model_rule" not in g]
-    fetched_rules = {}
-    if missing_rule_gids:
-        rule_tasks = {
-            gid: (lambda gid=gid: client.get(
-                GROUP_MODEL_RULE_PATH.replace("{group_id}", CapsClient.quote(gid)),
-                fresh=fresh,
-            ))
-            for gid in missing_rule_gids
-        }
-        for gid, (ok, res) in client.run_parallel(rule_tasks).items():
-            if ok and isinstance(res.data, dict):
-                fetched_rules[gid] = res.data.get("rule")
-            elif isinstance(res, CapsApiError) and res.status not in (403, 404):
-                caps_governance._warn(ctx, GROUP_MODEL_RULE_PATH, res)  # pylint: disable=protected-access
-                warnings.append("%s (%s): %s" % (GROUP_MODEL_RULE_PATH, gid, res.message))
-
-    group_rules = []
-    seen_gids = set()
-    for g in raw_groups:
-        gid = str(g["id"])
-        seen_gids.add(gid)
-        raw_rule = g.get("model_rule") if "model_rule" in g else fetched_rules.get(gid)
-        mcount = g.get("member_count")
-        if mcount is None:
-            mcount = len(g.get("effective_members") or g.get("members") or ())
-        group_rules.append({
-            "groupId": gid,
-            "groupName": str(g.get("name") or gid),
-            "memberCount": to_int(mcount),
-            "source": "google_group" if g.get("google_group") else "manual",
-            "rule": _normalize_rule(raw_rule),
-        })
-
-    # Include inherited GCP IAM / Cloud Identity groups (not yet materialized in /v1/groups)
-    # without re-fetching /v1/caps/policy, /v1/caps/users, or /v1/usage/users.
-    ok_iam, iam_val = outcomes.get("iam_disc", (False, None))
-    disc_in = iam_val if (ok_iam and isinstance(iam_val, dict)) else {"groups": []}
-    managed_stub = [
-        {"id": str(g["id"]), "name": str(g.get("name") or g["id"]), "googleGroup": g.get("google_group") or None}
-        for g in raw_groups
-    ]
-    try:
-        merged_groups, _, _ = caps_groups._merge_inherited_groups(  # pylint: disable=protected-access
-            ctx, managed_stub, policy=None, disc=disc_in,
-        )
-    except Exception:  # pylint: disable=broad-except
-        merged_groups = ()
-    for mg in merged_groups:
-        if not isinstance(mg, dict):
-            continue
-        gid = str(mg.get("id") or "").strip()
-        if not gid or gid in seen_gids:
-            continue
-        seen_gids.add(gid)
-        group_rules.append({
-            "groupId": gid,
-            "groupName": str(mg.get("name") or gid),
-            "memberCount": to_int(mg.get("memberCount") or len(mg.get("members") or ())),
-            "source": "google_group" if (mg.get("googleGroup") or mg.get("inherited") or mg.get("source") == "iam_group") else "manual",
-            "rule": None,
-        })
-
-    violations = []
-    for v in violations_data.get("data") or ():
-        if not isinstance(v, dict):
-            continue
-        projects_list = v.get("projects")
-        proj = (
-            str(projects_list[0])
-            if isinstance(projects_list, list) and projects_list
-            else str(v.get("project") or "")
-        )
-        raw_action = str(v.get("action") or "notify").strip().lower()
-        violations.append({
-            "time": v.get("detected_at") or v.get("timestamp") or None,
-            "user": str(v.get("email") or v.get("user") or ""),
-            "model": str(v.get("model") or ""),
-            "project": proj,
-            "action": "block" if raw_action == "block_service" else raw_action,
-            "ruleSource": str(v.get("rule_source") or "default"),
-        })
-
-    return {
-        "models": models,
-        "orgPolicies": org_policies,
-        "defaultRule": default_rule,
-        "groupRules": group_rules,
-        "violations": violations,
-        "warnings": warnings,
-    }
-
-
-def save_group_model_rule(ctx):
-    """POST /api/v1/governance/antigravity/model-rules/group"""
-    body = ctx.body if isinstance(getattr(ctx, "body", None), dict) else {}
-    gid = _clean_group_id(body.get("groupId"))
-    delete = body.get("delete", False)
-    if not isinstance(delete, bool):
-        raise ApiError("bad_request", "Field 'delete' must be a boolean.")
-
-    fw = caps_governance.Forwarder(ctx)
-    if delete:
-        try:
-            data = _fw_call(fw, "DELETE", GROUP_MODEL_RULE_PATH, group_id=gid, ok_statuses=(404,))
-        except CapsApiError as err:
-            raise fw.fail("group_model_rule_delete", gid, err)
-        fw.audit("group_model_rule_delete", {"result": "success", "target": gid, "existed": data is not None})
-        caps_governance.after_write(ctx)
-        return {"groupId": gid, "deleted": True, "existed": data is not None, "rule": None}
-
-    payload = _build_model_rule_payload(body, is_default=False)
-    try:
-        data = _fw_call(fw, "PUT", GROUP_MODEL_RULE_PATH, group_id=gid, body=payload)
-    except CapsApiError as err:
-        if err.status == 404:
-            # Materialize an inherited GCP IAM / Cloud Identity group in Caps API before saving its model rule.
-            try:
-                inherited_match = next(
-                    (
-                        mg for mg in (caps_groups.inherited_groups_overlay(ctx, []) or ())
-                        if isinstance(mg, dict) and str(mg.get("id") or "").strip() == gid
-                    ),
-                    None,
-                )
-            except Exception:  # pylint: disable=broad-except
-                inherited_match = None
-            if inherited_match:
-                create_body = {"id": gid, "name": str(inherited_match.get("name") or gid)}
-                if inherited_match.get("googleGroup"):
-                    create_body["google_group"] = str(inherited_match["googleGroup"])
-                try:
-                    _fw_call(fw, "POST", GROUPS_PATH, body=create_body, ok_statuses=(409,))
-                    data = _fw_call(fw, "PUT", GROUP_MODEL_RULE_PATH, group_id=gid, body=payload)
-                except CapsApiError as retry_err:
-                    raise fw.fail("group_model_rule_save", gid, retry_err, {"mode": payload["mode"]})
-            else:
-                raise fw.fail("group_model_rule_save", gid, err, {"mode": payload["mode"]})
-        else:
-            raise fw.fail("group_model_rule_save", gid, err, {"mode": payload["mode"]})
-
-    fw.audit("group_model_rule_save", {
-        "result": "success",
-        "target": gid,
-        "mode": payload["mode"],
-        "models": len(payload["models"]),
-        "onViolation": payload["on_violation"],
-    })
-    caps_governance.after_write(ctx)
-    return {
-        "groupId": gid,
-        "rule": _normalize_rule(data.get("rule") or payload),
-        "raw": data,
-    }
-
-
-def save_default_model_rule(ctx):
-    """POST /api/v1/governance/antigravity/model-rules/default"""
-    body = ctx.body if isinstance(getattr(ctx, "body", None), dict) else {}
-    delete = body.get("delete", False)
-    if not isinstance(delete, bool):
-        raise ApiError("bad_request", "Field 'delete' must be a boolean.")
-
-    fw = caps_governance.Forwarder(ctx)
-    if delete:
-        try:
-            data = _fw_call(fw, "DELETE", DEFAULT_MODEL_RULE_PATH, ok_statuses=(404,))
-        except CapsApiError as err:
-            raise fw.fail("default_model_rule_delete", "default", err)
-        fw.audit("default_model_rule_delete", {"result": "success", "target": "default", "existed": data is not None})
-        caps_governance.after_write(ctx)
-        return {"deleted": True, "existed": data is not None, "rule": None}
-
-    payload = _build_model_rule_payload(body, is_default=True)
-    try:
-        data = _fw_call(fw, "PUT", DEFAULT_MODEL_RULE_PATH, body=payload)
-    except CapsApiError as err:
-        raise fw.fail("default_model_rule_save", "default", err, {"mode": payload["mode"]})
-
-    fw.audit("default_model_rule_save", {
-        "result": "success",
-        "target": "default",
-        "mode": payload["mode"],
-        "models": len(payload["models"]),
-        "onViolation": payload["on_violation"],
-    })
-    caps_governance.after_write(ctx)
-    return {
-        "rule": _normalize_rule(data.get("rule") or payload),
-        "raw": data,
-    }
-
-
-def evaluate_model_rules(ctx):
-    """POST /api/v1/governance/antigravity/model-rules/evaluate"""
-    body = ctx.body if isinstance(getattr(ctx, "body", None), dict) else {}
-    dry_run = body.get("dryRun", body.get("dry_run", False))
-    if not isinstance(dry_run, bool):
-        raise ApiError("bad_request", "Field 'dryRun' must be a boolean.")
-
-    fw = caps_governance.Forwarder(ctx)
-    try:
-        data = _fw_call(fw, "POST", MODEL_EVALUATE_PATH, body={"dryRun": dry_run})
-    except CapsApiError as err:
-        raise fw.fail("model_rules_evaluate", "all", err, {"dryRun": dry_run})
-
-    fw.audit("model_rules_evaluate", {
-        "result": "success",
-        "target": "all",
-        "dryRun": dry_run,
-        "evaluated": to_int(data.get("evaluated")),
-        "violations": len(data.get("violations") or ()),
-        "blocked": len(data.get("blocked") or ()),
-    })
-    caps_governance.after_write(ctx)
-    return {
-        "evaluated": to_int(data.get("evaluated")),
-        "violations": list(data.get("violations") or ()),
-        "blocked": list(data.get("blocked") or ()),
-        "deferred": list(data.get("deferred") or ()),
-        "dryRun": bool(data.get("dry_run", dry_run)),
-        "skipped": data.get("skipped"),
         "raw": data,
     }

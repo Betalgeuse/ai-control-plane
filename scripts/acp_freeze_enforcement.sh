@@ -43,15 +43,16 @@ DENY_POLICY_ID_DEFAULT="ai-control-plane-caps"
 
 usage() { awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"; }
 die() { echo "error: $*" >&2; exit 2; }
+need_val() { [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || die "$1 needs a value"; }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --project) PROJECT="${2:-}"; shift 2 ;;
-    --region) REGION="${2:-}"; shift 2 ;;
-    --job-region) JOB_REGION="${2:-}"; shift 2 ;;
-    --service) SERVICE="${2:-}"; shift 2 ;;
-    --settings) SETTINGS="${2:-}"; shift 2 ;;
-    --sink-projects) SINK_PROJECTS="${2:-}"; shift 2 ;;
+    --project) need_val "$@"; PROJECT="$2"; shift 2 ;;
+    --region) need_val "$@"; REGION="$2"; shift 2 ;;
+    --job-region) need_val "$@"; JOB_REGION="$2"; shift 2 ;;
+    --service) need_val "$@"; SERVICE="$2"; shift 2 ;;
+    --settings) need_val "$@"; SETTINGS="$2"; shift 2 ;;
+    --sink-projects) need_val "$@"; SINK_PROJECTS="$2"; shift 2 ;;
     --apply) APPLY=1; shift ;;
     --delete) DELETE=1; shift ;;
     --dry-run) APPLY=0; shift ;;
@@ -194,7 +195,7 @@ run_soft "$GCLOUD" pubsub subscriptions delete "$SUBSCRIPTION" --project="$PROJE
 SINK_TARGETS=("$PROJECT")
 if [[ -n "$SINK_PROJECTS" ]]; then
   IFS=',' read -r -a EXTRA <<< "$SINK_PROJECTS"
-  for p in "${EXTRA[@]}"; do
+  for p in ${EXTRA[@]+"${EXTRA[@]}"}; do
     [[ "$p" =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]$ ]] || die "invalid sink project: $p"
     [[ "$p" == "$PROJECT" ]] || SINK_TARGETS+=("$p")
   done
@@ -211,7 +212,7 @@ if [[ ${#ATTACHMENTS[@]} -eq 0 ]]; then
 fi
 # Every recorded point must end without the policy (deleted now, or NOT_FOUND) before its record is removed (step 6).
 DENY_GONE=1
-for ap in "${ATTACHMENTS[@]+"${ATTACHMENTS[@]}"}"; do
+for ap in ${ATTACHMENTS[@]+"${ATTACHMENTS[@]}"}; do
   show "$GCLOUD" iam policies delete "$DENY_ID" --attachment-point="${ap//\//%2F}" --kind=denypolicies --quiet
   [[ "$APPLY" == "1" ]] || continue
   if OUT="$("$GCLOUD" iam policies delete "$DENY_ID" --attachment-point="${ap//\//%2F}" --kind=denypolicies --quiet 2>&1)"; then

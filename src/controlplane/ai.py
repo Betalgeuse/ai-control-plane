@@ -16,6 +16,7 @@ from .httpkit import ApiError
 LOG = logging.getLogger("controlplane.ai")
 
 DISCOVERY_TTL = 3600
+UNAVAILABLE_TTL = 600
 # A truncated JSON answer is retried only when the first call took at most this many seconds, so the user waits
 # at most one slow call plus one quick one (each request may take up to 60 s).
 JSON_RETRY_WINDOW = 25.0
@@ -50,8 +51,20 @@ class AiEngine:
         self.gcp = gcp
         self._lock = threading.Lock()
         self._clients = {}
-        self._unavailable = set()
+        self._unavailable = {}  # (project, location, model) -> monotonic expiry timestamp
         self._cache = TTLCache(32)
+
+    def _mark_unavailable(self, key):
+        with self._lock:
+            self._unavailable[key] = time.monotonic() + UNAVAILABLE_TTL
+
+    def _dead_keys(self):
+        now = time.monotonic()
+        with self._lock:
+            expired = [k for k, exp in self._unavailable.items() if exp <= now]
+            for k in expired:
+                del self._unavailable[k]
+            return set(self._unavailable)
 
     def client(self, project, location, quota_project):
         """The cached google-genai client for one project, location and quota project."""
@@ -153,8 +166,7 @@ class AiEngine:
         ordered = base + list(settings["ai_engine"].get("fallback_models") or []) + \
             list(settings["ai_engine"].get("models") or [])
         candidates = tuple(dict.fromkeys(m for m in ordered if m))
-        with self._lock:
-            dead = set(self._unavailable)
+        dead = self._dead_keys()
         if settings["ai_engine"].get("discover_models"):
             discovered, status = self.discover(settings)
             if status == "ok" and discovered:
@@ -172,8 +184,7 @@ class AiEngine:
     def effective_model(self, settings, preferred):
         project = settings["workspace"]["project_id"]
         location = settings["ai_engine"].get("location") or "global"
-        with self._lock:
-            is_dead = (project, location, preferred) in self._unavailable
+        is_dead = (project, location, preferred) in self._dead_keys()
         if is_dead:
             return self.fallback_model(settings, preferred) or preferred
         return preferred
@@ -209,8 +220,7 @@ class AiEngine:
                              or active_model.startswith("gemini-4-")
                              or active_model.startswith("gemini-3.8-"))):
                     if status == 404:
-                        with self._lock:
-                            self._unavailable.add((project, location, active_model))
+                        self._mark_unavailable((project, location, active_model))
                     fb = self.fallback_model(settings, active_model)
                     if fb:
                         LOG.info("model %s returned %s; falling back to %s", active_model, status, fb)
@@ -222,8 +232,7 @@ class AiEngine:
                         except Exception as fb_err:  # pylint: disable=broad-except
                             fb_st = getattr(fb_err, "code", None) or getattr(fb_err, "status_code", None)
                             if fb_st == 404:
-                                with self._lock:
-                                    self._unavailable.add((project, location, active_model))
+                                self._mark_unavailable((project, location, active_model))
                                 fb2 = self.fallback_model(settings, active_model)
                                 if fb2 and fb2 != active_model:
                                     active_model = fb2
@@ -234,8 +243,7 @@ class AiEngine:
                                     except Exception as fb2_err:  # pylint: disable=broad-except
                                         fb2_st = getattr(fb2_err, "code", None) or getattr(fb2_err, "status_code", None)
                                         if fb2_st == 404:
-                                            with self._lock:
-                                                self._unavailable.add((project, location, active_model))
+                                            self._mark_unavailable((project, location, active_model))
                                         LOG.warning("generate_content fallback failed model=%s error=%s status=%s",
                                                     active_model, type(fb2_err).__name__, fb2_st)
                                         kind = "denied" if fb2_st in (401, 403) else (

@@ -15,7 +15,7 @@ import { errorText } from '../core/messages.js';
 import { lineChart, barChart, donutChart, proportionBar, fromTimeline, colorAt, TONES } from '../core/charts.js';
 import {
   pageFlow, fetchRange, rangeText, chartCard, mountCharts, openUserDrawer, surfaceMatrix, surfaceLegend,
-  extractQuota, quotaBadge, quotaCostCell, costBasisBadge, quotaMiniBar, quotaDetailTip,
+  extractQuota, quotaBadge, quotaCostCell, costBasisBadge, quotaMiniBar, quotaDetailTip, meteringColumns, meteringLine, withMetering,
 } from './_shared.js';
 
 const SOURCE_LABELS = { billing: 'Billing', monitoring: 'Monitoring', antigravity: 'Antigravity', logs: 'Usage logs (Caps API)' };
@@ -87,7 +87,8 @@ function modelCostDisplay(m, ccy, maxCost) {
       h('span', { class: (q && q.isWaivedOnly) || !isNum(m.cost) ? 'fw-600 text-muted quota-cost-amt' : 'fw-600 quota-cost-amt' }, amountText),
       basisEl),
     q && q.hasSplit ? quotaMiniBar(q, ccy, { tip }) : null,
-    sub ? h('span', { class: 'quota-cost-sub' }, sub) : null);
+    sub ? h('span', { class: 'quota-cost-sub' }, sub) : null,
+    meteringLine(m));
 }
 
 function renderPage(ctx, body, d) {
@@ -236,6 +237,7 @@ function renderPage(ctx, body, d) {
         { key: 'invocations', label: t('Invocations'), align: 'num', format: fmt.compact },
         { key: 'errorRate', label: t('Errors'), align: 'num', render: (m) => (isNum(m.errorRate) ? h('span', { class: m.errorRate > 0.02 ? 'text-danger fw-600' : '' }, fmt.pct(m.errorRate, 2)) : '\u2014') },
         { key: 'cost', label: t('Cost'), align: 'num', render: (m) => modelCostDisplay(m, ccy, maxCost), value: (m) => m.cost || 0, csv: (m) => m.cost },
+        ...meteringColumns(models, { exportOnly: true }),
       ],
       rows: d.models === null ? null : models, pageSize: 15, exportName: 'model-usage', initialSort: { key: 'total', dir: 'desc' },
       onRowClick: (m) => openModelDrawer(m, { range: pageRange }),
@@ -351,6 +353,7 @@ function openModelDrawer(initialModel, { range } = {}) {
       stat(t('Output tokens'), fmt.compact(tk.output)),
       stat(t('Cached tokens'), fmt.compact(tk.cached)),
       stat(t('Total tokens'), fmt.compact(tk.total), isNum(pace.dailyAvgTokens) ? t('Avg {v}/day', { v: fmt.compact(pace.dailyAvgTokens) }) : null),
+      ...meteringColumns([m]).map((c) => stat(c.label, c.render(m))),
       stat(t('Invocations'), fmt.compact(m.invocations), isNum(m.errorRate) ? t('{p} errors', { p: fmt.pct(m.errorRate, 2) }) : null),
       stat(t('Cost'), fmt.currency(m.cost, ccy), costSub),
       stat(t('Active days'), isNum(pace.activeDays) && isNum(pace.periodDays) ? `${fmt.int(pace.activeDays)} / ${fmt.int(pace.periodDays)}` : DASH, avgSub)));
@@ -496,14 +499,15 @@ function openModelDrawer(initialModel, { range } = {}) {
                 key: 'cost', label: t('Estimated cost'), align: 'num',
                 render: (u) => {
                   const uq = extractQuota(u);
-                  if (uq && uq.hasSplit) return quotaCostCell(u, u.currency || ccy, { showSub: true, costField: 'cost' });
+                  if (uq && uq.hasSplit) return withMetering(quotaCostCell(u, u.currency || ccy, { showSub: true, costField: 'cost' }), u);
                   const b = costBasisBadge(u.costBasis, uq);
-                  return isNum(u.cost)
+                  return withMetering(isNum(u.cost)
                     ? h('div', { class: 'quota-cost-top' }, h('span', { class: 'fw-600 tabular' }, fmt.currency(u.cost, u.currency || ccy, { precise: true })), b)
-                    : (b || DASH);
+                    : (b || h('span', null, DASH)), u);
                 },
                 value: (u) => u.cost || 0,
               },
+              ...meteringColumns(d.topUsers, { exportOnly: true }),
             ],
             rows: d.topUsers, pageSize: 8, searchable: d.topUsers.length > 8, exportName: `users-${m.key}`, initialSort: { key: 'tokens', dir: 'desc' },
             onRowClick: (u) => u.uid && openUserDrawer(u.uid, { email: u.email, range: { ...rng, key: activeRange.preset }, scope: 'users' }),
@@ -515,7 +519,7 @@ function openModelDrawer(initialModel, { range } = {}) {
         title: t('Billing SKUs'), subtitle: t('Raw SKUs grouped into this model'), flush: true,
         body: dataTable({
           columns: [
-            { key: 'sku', label: t('SKU'), render: (r) => h('div', { class: 'cell-stack' }, h('span', { class: 'cell-main' }, r.sku), h('span', { class: 'cell-sub' }, r.service || '')) },
+            { key: 'sku', label: t('SKU'), render: (r) => h('div', { class: 'cell-stack' }, h('span', { class: 'cell-main' }, r.priceSource === 'server_reported' ? `${m.name} \u2014 ${t('Google-logged cost')}` : r.sku), h('span', { class: 'cell-sub' }, r.service || '')) },
             { key: 'measure', label: t('Measure'), render: (r) => badge(t(MEASURE_LABELS[r.measure] || r.measure), 'neutral', { size: 'sm' }) },
             { key: 'amount', label: t('Usage'), align: 'num', render: (r) => `${fmt.compact(r.amount)} ${r.unit || ''}`, value: (r) => r.amount },
             { key: 'cost', label: t('Cost'), align: 'num', render: (r) => fmt.currency(r.cost, ccy, { precise: true }), value: (r) => r.cost },
@@ -552,36 +556,65 @@ function openModelDrawer(initialModel, { range } = {}) {
 }
 
 async function openCatalog(ctx) {
+  if (document.querySelector('dialog.model-catalog-modal')) return;
   const admin = isAdmin();
+  const ac = new AbortController();
   const m = openModal({
     title: t('Model catalog'),
     subtitle: t('Choose which models are tracked. Models from new Gemini series and partner models are discovered automatically.'),
     wide: true,
     body: (el) => mount(el, h('div', { class: 'loading-row' }, h('span', { class: 'spinner' }), t('Loading catalog'))),
+    onClose: () => ac.abort(),
   });
+  m.dialog.classList.add('model-catalog-modal');
   let catalog;
   let warnings = [];
-  let existingDisabled = [];
+  let existingDisabled = null;
+  let settingsFailed = false;
+  let settingsErr = null;
   try {
-    const [cRes, sRes] = await Promise.all([
-      api.get('/api/v1/models/catalog'),
-      api.get('/api/v1/settings').catch(() => null),
+    const [cRes, sOut] = await Promise.all([
+      api.get('/api/v1/models/catalog', null, { signal: ac.signal }),
+      admin
+        ? api.get('/api/v1/settings', null, { signal: ac.signal })
+          .then((res) => ({ ok: true, res }))
+          .catch((err) => ({ ok: false, err }))
+        : Promise.resolve({ ok: true, res: null }),
     ]);
+    if (ac.signal.aborted || !m.dialog.isConnected) return;
     catalog = cRes.data || {};
     warnings = (cRes.meta && cRes.meta.warnings) || [];
-    const eff = sRes && sRes.data && sRes.data.effective;
-    existingDisabled = (eff && eff.model_catalog && Array.isArray(eff.model_catalog.disabled_models)) ? eff.model_catalog.disabled_models : [];
+    if (admin) {
+      if (!sOut.ok || !sOut.res || !sOut.res.data) {
+        if (sOut.err && isAbort(sOut.err)) return;
+        settingsFailed = true;
+        settingsErr = sOut.err || null;
+      } else {
+        const eff = sOut.res.data.effective;
+        existingDisabled = (eff && eff.model_catalog && Array.isArray(eff.model_catalog.disabled_models)) ? eff.model_catalog.disabled_models : [];
+      }
+    }
   } catch (err) {
+    if (isAbort(err) || ac.signal.aborted || !m.dialog.isConnected) return;
     mount(m.body, banner({ tone: 'danger', title: t('Catalog unavailable'), text: errorText(err) }));
+    m.dialog.append(h('div', { class: 'modal-footer' }, button({ label: t('Close'), variant: 'primary', onClick: () => m.close() })));
     return;
   }
+  const canEdit = admin && !settingsFailed;
   const models = Array.isArray(catalog.models) ? catalog.models : null;
   const state = new Map((models || []).map((x) => [x.key, Boolean(x.enabled)]));
   let autoEnable = Boolean(catalog.autoEnableNewModels);
-  const autoSwitch = switchInput({ checked: autoEnable, disabled: !admin, label: t('Automatically enable new models'), onChange: (v) => { autoEnable = v; } });
+  const autoSwitch = switchInput({ checked: autoEnable, disabled: !canEdit, label: t('Automatically enable new models'), onChange: (v) => { autoEnable = v; } });
   const stopRowClick = (el) => { el.addEventListener('click', (e) => e.stopPropagation()); return el; };
   mount(m.body,
     warningsNotice(warnings),
+    settingsFailed ? banner({
+      tone: 'danger',
+      title: t('Settings unavailable'),
+      text: settingsErr
+        ? `${t('Existing disabled models could not be loaded, so saving is disabled to avoid re-enabling hidden models.')} (${errorText(settingsErr)})`
+        : t('Existing disabled models could not be loaded, so saving is disabled to avoid re-enabling hidden models.'),
+    }) : null,
     h('div', { class: 'card' },
       h('div', { class: 'setting-row' },
         h('div', { class: 'setting-info' }, h('div', { class: 'setting-title' }, t('Automatically enable new models')), h('div', { class: 'setting-desc' }, t('When a new model series appears in billing or telemetry it starts being tracked immediately.'))),
@@ -597,18 +630,19 @@ async function openCatalog(ctx) {
         { key: 'sources', label: t('Sources'), title: tagLegend(sourceItems()), sortable: false, render: (x) => tagMatrix(sourceItems(), x.sources, { on: t('Reported'), off: t('Not reported') }) },
         {
           key: 'enabled', label: t('Tracked'), align: 'center', value: (x) => (state.get(x.key) ? 1 : 0),
-          render: (x) => stopRowClick(switchInput({ checked: state.get(x.key), disabled: !admin, label: x.name, onChange: (v) => state.set(x.key, v) })),
+          render: (x) => stopRowClick(switchInput({ checked: state.get(x.key), disabled: !canEdit, label: x.name, onChange: (v) => state.set(x.key, v) })),
         },
       ],
       rows: models, pageSize: 12, initialSort: { key: 'name', dir: 'asc' },
       emptyText: t('No models were discovered in the last 90 days.'),
       onRowClick: (x) => { m.close(); openModelDrawer(x, { range: { start: store.range.start, end: store.range.end, key: store.range.preset } }); },
     }) : banner({ tone: 'warning', title: t('Model list unavailable'), text: t('The model sources could not be read, so per-model tracking cannot be changed right now. Existing choices are preserved.') }));
-  const save = button({ label: t('Save catalog'), variant: 'primary', disabled: !admin });
+  const save = button({ label: t('Save catalog'), variant: 'primary', disabled: !canEdit });
   const cancel = button({ label: admin ? t('Cancel') : t('Close'), onClick: () => m.close() });
   const footer = h('div', { class: 'modal-footer' }, admin ? null : h('span', { class: 'muted spacer' }, t('Only administrators can change the catalog.')), cancel, admin ? save : null);
   m.dialog.append(footer);
   save.addEventListener('click', async () => {
+    if (settingsFailed || !Array.isArray(existingDisabled)) return;
     setBusy(save, true, t('Saving'));
     try {
       const values = { auto_enable_new_models: autoEnable };
@@ -622,7 +656,7 @@ async function openCatalog(ctx) {
       await api.post('/api/v1/settings', { section: 'model_catalog', values });
       toast({ title: t('Model catalog saved'), tone: 'success' });
       m.close();
-      ctx.rerender();
+      if (!ctx.signal.aborted) ctx.rerender();
     } catch (err) {
       setBusy(save, false);
       toast({ title: t('Save failed'), text: errorText(err), tone: 'danger' });

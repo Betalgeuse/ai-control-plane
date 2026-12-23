@@ -24,7 +24,8 @@ export default async function render(ctx) {
   });
 }
 
-function renderPage(body, d, ctx) {
+function renderPage(body, raw, ctx) {
+  const d = raw || {};
   const k = d.kpis || {};
   const deployments = d.deployments || [];
   const ccy = (deployments.find((x) => x.currency) || {}).currency || 'USD';
@@ -46,7 +47,7 @@ function renderPage(body, d, ctx) {
         { key: 'identity', label: t('Identity'), render: (r) => principalCell(r.identity) },
         { key: 'invocations', label: t('Invocations'), align: 'num', format: fmt.int },
         { key: 'callers', label: t('Callers'), align: 'num', format: fmt.int },
-        { key: 'errors', label: t('Errors'), align: 'num', render: (r) => (r.errors ? h('span', { class: 'text-danger fw-600' }, fmt.int(r.errors)) : fmt.int(r.errors || 0)), value: (r) => r.errors },
+        { key: 'errors', label: t('Errors'), align: 'num', render: (r) => (r.errors ? h('span', { class: 'text-danger fw-600' }, fmt.int(r.errors)) : fmt.int(r.errors ?? null)), value: (r) => r.errors },
         { key: 'runtimeCost', label: t('Runtime cost'), align: 'num', render: (r) => fmt.currency(r.runtimeCost, r.currency || ccy), value: (r) => r.runtimeCost },
         { key: 'updateTime', label: t('Updated'), render: (r) => (r.updateTime ? fmt.relative(r.updateTime) : DASH), value: (r) => r.updateTime },
       ],

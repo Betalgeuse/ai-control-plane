@@ -188,7 +188,10 @@ def security_headers(https, nonce=None):
     return headers
 
 
-def request_is_https(headers):
+def request_is_https(headers, environ=None):
+    environ = os.environ if environ is None else environ
+    if not environ.get("K_SERVICE"):
+        return False
     proto = (headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
     return proto == "https"
 
@@ -416,9 +419,10 @@ class Router:
         hit = self.routes.get((method, path))
         if hit is not None:
             return hit
-        if any(p == path for (_, p) in self.routes):
+        allowed = sorted({m for (m, p) in self.routes if p == path})
+        if allowed:
             raise ApiError("bad_request", "Method not allowed.", status=405,
-                           headers=[("Allow", "GET, POST")])
+                           headers=[("Allow", ", ".join(allowed))])
         raise ApiError("not_found", "Endpoint not found.")
 
     def paths(self):
@@ -482,7 +486,7 @@ class BaseHandler(BaseHTTPRequestHandler):
 
     @property
     def is_https(self):
-        return request_is_https(self.headers)
+        return request_is_https(self.headers, getattr(getattr(self, "app", None), "environ", None))
 
     def client_ip(self):
         try:

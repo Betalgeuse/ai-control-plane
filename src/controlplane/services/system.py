@@ -545,7 +545,8 @@ def health(ctx):
         ctx.app.cache.delete(key)
         ctx.app.cache.delete(("caps_api_health",))
         gcp = getattr(ctx, "gcp", None)
-        if gcp is not None and hasattr(gcp, "clear_negative_cache"):
+        if gcp is not None and hasattr(gcp, "clear_negative_cache") and \
+                getattr(getattr(ctx, "identity", None), "is_admin", False):
             gcp.clear_negative_cache()
     value, cached = ctx.app.cache.get_or_compute(key, HEALTH_TTL, lambda: run_health(ctx, fresh_caps=refresh))
     if not getattr(getattr(ctx, "identity", None), "is_admin", False):
@@ -624,7 +625,8 @@ def policy_preview(ctx):
     else:
         raise ApiError("bad_request", "Field 'values' must be an object of settings.")
     ag, tz_name, keys = target
-    return caps_policy.preview(ctx, caps_governance.policy_update(ag, keys, tz_name))
+    return caps_policy.preview(ctx, caps_governance.supported_body(
+        ctx, caps_governance.policy_update(ag, keys, tz_name)))
 
 
 def _policy_target(ctx, values=None, reset_keys=None):

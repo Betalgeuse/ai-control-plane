@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import contextvars
 import datetime as dt
 import logging
 import re
@@ -563,7 +564,7 @@ class Gcp:
                 except Exception as err:  # pylint: disable=broad-except
                     results[name] = (False, err)
             return results
-        futures = {pool.submit(fn): name for name, fn in tasks.items()}
+        futures = {pool.submit(contextvars.copy_context().run, fn): name for name, fn in tasks.items()}
         for fut in concurrent.futures.as_completed(futures):
             name = futures[fut]
             try:

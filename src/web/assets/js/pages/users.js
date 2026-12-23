@@ -12,7 +12,7 @@ import {
 import { proportionBar } from '../core/charts.js';
 import {
   pageFlow, fetchRange, rangeText, surfaceMatrix, surfaceLegend, iamBadge, openUserDrawer, IAM_STATE_COLORS, IAM_STATE_LABELS,
-  modelCostCell, costShareCell, filteredCostSummary, quotaCostCell, extractQuota, quotaMiniBar, policySourceBadges,
+  modelCostCell, costShareCell, filteredCostSummary, quotaCostCell, extractQuota, quotaMiniBar, policySourceBadges, meteringColumns, withMetering,
 } from './_shared.js';
 import { accessMembers } from './settings.js';
 import { identityCell, isAgentIdentity } from './_accounts.js';
@@ -224,11 +224,13 @@ function renderPage(ctx, body, d) {
   const tableHost = h('div');
   const renderChips = () => mount(chips, SURFACES.map(([v, l]) => chip(t(l), { pressed: filters.surface === v, onClick: () => { filters.surface = v; renderChips(); renderView(); } })));
 
+  const normEmail = (e) => String(e || '').trim().toLowerCase();
   const groupMap = new Map();
   const projectSet = new Set();
   const userByEmail = new Map();
   everyone.forEach((u) => {
-    if (u.email) userByEmail.set(u.email, u);
+    const key = normEmail(u.email);
+    if (key) userByEmail.set(key, u);
     userGroupsOf(u).forEach((g) => { if (!groupMap.has(g.id)) groupMap.set(g.id, g.label); });
     userProjectsOf(u).forEach((p) => projectSet.add(p));
   });
@@ -254,14 +256,16 @@ function renderPage(ctx, body, d) {
   const renderView = () => {
     chipsBar.hidden = filters.view !== 'users';
     if (filters.view === 'models') {
-      const shownEmails = new Set(listed().map((u) => u.email));
+      const shownEmails = new Set(listed().map((u) => normEmail(u.email)).filter(Boolean));
+      const filterUserKey = filters.modelUser !== 'all' ? normEmail(filters.modelUser) : 'all';
       const mRows = userModels.filter((r) => {
-        if (filters.type !== 'all' && !shownEmails.has(r.email)) return false;
-        if (filters.modelUser !== 'all' && r.email !== filters.modelUser) return false;
+        const rk = normEmail(r.email);
+        if (filters.type !== 'all' && !shownEmails.has(rk)) return false;
+        if (filterUserKey !== 'all' && rk !== filterUserKey) return false;
         if (filters.modelName !== 'all' && r.model !== filters.modelName) return false;
         if (filters.modelSurface !== 'all' && r.surface !== filters.modelSurface) return false;
         if (filters.group !== 'all' || filters.project !== 'all') {
-          const u = r.email ? userByEmail.get(r.email) : null;
+          const u = rk ? userByEmail.get(rk) : null;
           if (!u || !matchesGroupProject(u)) return false;
         }
         return true;
@@ -294,7 +298,13 @@ function renderPage(ctx, body, d) {
         filteredCostSummary(mRows, ccy),
         dataTable({
           columns: [
-            { key: 'email', label: t('User'), render: (r) => identityCell(userByEmail.get(r.email) || r) },
+            {
+              key: 'email', label: t('User'),
+              render: (r) => {
+                const u = userByEmail.get(normEmail(r.email));
+                return identityCell(u ? { ...u, ...accountFlags(u) } : r);
+              },
+            },
             { key: 'surface', label: t('Surface'), render: (r) => badge(t(MODEL_SURFACE_LABELS[r.surface] || r.surface || ''), r.surface === 'antigravity' ? 'accent' : 'info', { size: 'sm' }), value: (r) => r.surface || '' },
             { key: 'model', label: t('Model'), render: (r) => h('span', { class: 'cell-mono' }, r.model || DASH), value: (r) => r.model || '' },
             { key: 'requests', label: t('Requests'), align: 'num', format: fmt.int },
@@ -304,6 +314,7 @@ function renderPage(ctx, body, d) {
             { key: 'tokens', label: t('Total tokens'), align: 'num', render: (r) => (isNum(r.tokens) ? h('span', { class: 'fw-600' }, fmt.compact(r.tokens)) : h('span', { class: 'text-muted' }, DASH)), value: (r) => r.tokens, csv: (r) => (isNum(r.tokens) ? r.tokens : '') },
             { key: 'cost', label: t('Estimated cost'), align: 'num', render: (r) => userCostCell(r, ccy, 'cost'), value: (r) => r.cost, csv: (r) => (isNum(r.cost) ? r.cost : '') },
             { key: 'costShare', label: t('Cost share'), align: 'num', render: (r) => costShareCell(r.costShare), value: (r) => r.costShare, csv: (r) => (isNum(r.costShare) ? r.costShare : '') },
+            ...meteringColumns(mRows),
           ],
           rows: mRows, pageSize: 15, exportName: 'users-by-model', initialSort: { key: 'cost', dir: 'desc' },
           toolbar: h('div', { class: 'row wrap' }, ...toolbarItems.filter(Boolean)),
@@ -348,10 +359,11 @@ function renderPage(ctx, body, d) {
         },
         {
           key: 'estimatedCost', label: t('Estimated cost'), align: 'num',
-          render: (u) => userCostCell(u, ccy, 'estimatedCost'),
+          render: (u) => withMetering(userCostCell(u, ccy, 'estimatedCost'), u),
           value: (u) => u.estimatedCost,
           csv: (u) => (isNum(u.estimatedCost) ? u.estimatedCost : ''),
         },
+        ...meteringColumns(rows, { exportOnly: true }),
         { key: 'gePrompts', label: t('GE prompts'), align: 'num', format: fmt.int },
         { key: 'agentCalls', label: t('Agent calls'), align: 'num', format: fmt.int },
         { key: 'antigravityTokens', label: t('AG tokens'), align: 'num', format: fmt.compact },
@@ -371,7 +383,7 @@ function renderPage(ctx, body, d) {
       rows: d.users === null ? null : rows, pageSize: 15, exportName: 'users-access', initialSort: { key: 'estimatedCost', dir: 'desc' },
       toolbar: userToolbarItems.length > 1 ? h('div', { class: 'row wrap' }, ...userToolbarItems) : userToolbarItems[0],
       emptyText: t('No users match the selected filters.'),
-      onRowClick: (u) => !isAgentIdentity(u.email) && openUserDrawer(u.uid, { email: u.email, range: activeRangeOpt(), onChanged: () => ctx.rerender() }),
+      onRowClick: (u) => u && u.uid && !isAgentIdentity(u.email) && openUserDrawer(u.uid, { email: u.email, range: activeRangeOpt(), onChanged: () => ctx.rerender() }),
     }));
   };
   const viewToggle = segmented(

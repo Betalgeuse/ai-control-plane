@@ -162,14 +162,25 @@ def make_fetcher(hosts):
     class _SafeRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, req, fp, code, msg, headers, newurl):
             parsed = urllib.parse.urlparse(newurl)
-            if parsed.scheme != "https" or (parsed.hostname or "").lower() not in hosts:
-                raise urllib.error.URLError("redirect to an unlisted host blocked")
+            host = (parsed.hostname or "").lower()
+            try:
+                port = parsed.port
+            except ValueError as err:
+                raise urllib.error.URLError("redirect to an invalid port blocked") from err
+            if (parsed.scheme != "https" or parsed.username or parsed.password
+                    or port not in (None, 443) or host not in hosts or not _public_address(host)):
+                raise urllib.error.URLError("redirect to an unlisted or non-public host blocked")
             return super().redirect_request(req, fp, code, msg, headers, newurl)
 
     def fetch(url, timeout=HTTP_TIMEOUT_SECONDS):
         parsed = urllib.parse.urlparse(url)
         host = (parsed.hostname or "").lower()
-        if parsed.scheme != "https" or host not in hosts:
+        try:
+            port = parsed.port
+        except ValueError as err:
+            raise ValueError("URL port is invalid") from err
+        if (parsed.scheme != "https" or parsed.username or parsed.password
+                or port not in (None, 443) or host not in hosts):
             raise ValueError("URL host is not one of the configured price or exchange-rate sources")
         if not _public_address(host):
             raise ValueError("URL host does not resolve to a public address")
@@ -1148,10 +1159,7 @@ def trigger_sync(ctx, scheduled=False):
     if not is_sched:
         require_identity_admin(ctx)
     actor = ctx.identity.email if is_sched else (ctx.identity.email or "admin")
-    res = sync_pricing(ctx.app, actor=actor, trigger="scheduled" if is_sched else "manual")
-    if hasattr(ctx.app, "on_settings_changed"):
-        ctx.app.on_settings_changed()
-    return res
+    return sync_pricing(ctx.app, actor=actor, trigger="scheduled" if is_sched else "manual")
 
 
 def acknowledge_alerts(ctx):

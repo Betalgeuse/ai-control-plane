@@ -161,9 +161,11 @@ class HeadersTest(unittest.TestCase):
         self.assertNotIn("nonce-", https_headers["Content-Security-Policy"])
 
     def test_https_detection(self):
-        self.assertTrue(httpkit.request_is_https({"X-Forwarded-Proto": "https"}))
-        self.assertTrue(httpkit.request_is_https({"X-Forwarded-Proto": "https, http"}))
-        self.assertFalse(httpkit.request_is_https({}))
+        # X-Forwarded-Proto is trusted only behind Cloud Run (K_SERVICE set).
+        self.assertFalse(httpkit.request_is_https({"X-Forwarded-Proto": "https"}, {}))
+        self.assertTrue(httpkit.request_is_https({"X-Forwarded-Proto": "https"}, {"K_SERVICE": "svc"}))
+        self.assertTrue(httpkit.request_is_https({"X-Forwarded-Proto": "https, http"}, {"K_SERVICE": "svc"}))
+        self.assertFalse(httpkit.request_is_https({}, {"K_SERVICE": "svc"}))
 
 
 class RateLimitTest(unittest.TestCase):

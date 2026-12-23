@@ -9,7 +9,7 @@ import { fmt, isNum, DASH, getTimezone } from '../core/format.js';
 import { api, isAbort } from '../core/api.js';
 import { isAdmin } from '../core/state.js';
 import {
-  pageHeader, kpi, card, dataTable, badge, banner, kv, progress, button, textInput, emptyState, errorState, skeleton,
+  pageHeader, kpi, card, dataTable, badge, banner, kv, progress, button, setBusy, textInput, emptyState, errorState, skeleton,
 } from '../core/components.js';
 import { pageFlow } from './_shared.js';
 
@@ -21,6 +21,15 @@ const FACTOR_LABELS = {
 const CLOCK_LABELS = {
   live: 'Live', refilled: 'Refilled (idle)', last_known: 'Last known', extrapolated: 'Extrapolated', none: 'No window yet',
 };
+
+const KPI_TONE = { danger: 'rose', warning: 'amber', neutral: null, success: null };
+
+const EXTRAPOLATED_TIP = 'The last quota window ended and Google has not reported a new one yet. The reset time continues the 7-day cycle of that window and is corrected as soon as a new window starts.';
+
+/** "Dec 24, 09:00 (Asia/Seoul)": the moment in the display time zone, which is named. */
+export function zonedTime(iso) {
+  return iso ? `${fmt.dateTime(iso)} (${getTimezone() || 'UTC'})` : DASH;
+}
 
 function utilTone(pct) {
   if (!isNum(pct)) return 'neutral';
@@ -50,12 +59,16 @@ export function untilText(iso, refIso = null) {
  * page are shown in (it used to be read in the browser's zone: 9 hours off for a UTC browser and a Seoul workspace;
  * QA WS4-12). Offsets come from Intl, so daylight saving time is handled. */
 function zoneOffsetMs(ms, zone) {
-  const parts = {};
-  new Intl.DateTimeFormat('en-US', {
-    timeZone: zone, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit',
-  }).formatToParts(new Date(ms)).forEach((p) => { parts[p.type] = p.value; });
-  const asUtc = Date.UTC(+parts.year, +parts.month - 1, +parts.day, +parts.hour % 24, +parts.minute, +parts.second);
-  return asUtc - Math.floor(ms / 1000) * 1000;
+  try {
+    const parts = {};
+    new Intl.DateTimeFormat('en-US', {
+      timeZone: zone, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit',
+    }).formatToParts(new Date(ms)).forEach((p) => { parts[p.type] = p.value; });
+    const asUtc = Date.UTC(+parts.year, +parts.month - 1, +parts.day, +parts.hour % 24, +parts.minute, +parts.second);
+    return Number.isFinite(asUtc) ? asUtc - Math.floor(ms / 1000) * 1000 : 0;
+  } catch (e) {
+    return 0;
+  }
 }
 
 export function wallTimeToIso(local, zone) {
@@ -105,7 +118,15 @@ export default async function render(ctx) {
   return pageFlow(ctx, {
     header,
     kpiCount: 4,
-    fetcher: () => api.get('/api/v1/governance/antigravity/wtu', asOf ? { as_of: asOf } : {}, { signal: ctx.signal }),
+    fetcher: () => {
+      const params = {};
+      if (asOf) params.as_of = asOf;
+      if (ctx.refresh) {
+        params.refresh = '1';
+        params.fresh = '1';
+      }
+      return api.get('/api/v1/governance/antigravity/wtu', params, { signal: ctx.signal });
+    },
     render: (body, d) => renderPage(ctx, body, d || {}, asOf),
   });
 }
@@ -125,12 +146,12 @@ function renderPage(ctx, body, d, asOf) {
   }
 
   body.append(h('div', { class: 'kpi-grid' },
-    kpi({ label: t('Highest pool usage'), value: pools.length ? `${fmt.num(maxUtil, 2)}%` : DASH, tip: t('Highest utilization among all pools (usage of the active windows / weekly limit).'), icon: 'gauge', tone: utilTone(maxUtil) === 'success' ? null : utilTone(maxUtil) }),
+    kpi({ label: t('Highest pool usage'), value: pools.length ? `${fmt.num(maxUtil, 2)}%` : DASH, tip: t('Highest utilization among all pools (usage of the active windows / weekly limit).'), icon: 'gauge', tone: KPI_TONE[utilTone(maxUtil)] || null }),
     kpi({ label: t('Active pools'), value: fmt.int(active.length), meta: t('{n} pools in {p} projects', { n: pools.length, p: projects.length }), icon: 'layers' }),
-    kpi({ label: t('Next refill'), value: nextRefill ? untilText(nextRefill, refTime) : DASH, meta: nextRefill ? fmt.dateTime(nextRefill) : t('No active window'), icon: 'clock' }),
-    kpi({ label: t('Pools at risk'), value: fmt.int(s.at_risk_pools || 0), tip: t('Pools that will run out before their next refill at the current burn rate.'), icon: 'alert-triangle', tone: (s.at_risk_pools || 0) > 0 ? 'danger' : null })));
+    kpi({ label: t('Next refill'), value: nextRefill ? untilText(nextRefill, refTime) : DASH, meta: nextRefill ? zonedTime(nextRefill) : t('No active window'), icon: 'clock' }),
+    kpi({ label: t('Pools at risk'), value: fmt.int(s.at_risk_pools || 0), tip: t('Pools that will run out before their next refill at the current burn rate.'), icon: 'alert-triangle', tone: (s.at_risk_pools || 0) > 0 ? 'rose' : null })));
 
-  body.append(policyCard(d.policy));
+  body.append(policyCard(d.policy, refTime));
 
   if (!pools.length) {
     body.append(card({ body: emptyState({ icon: 'gauge', title: t('No WTU pool found'), body: t('No managed project publishes Gemini Enterprise WTU quota metrics yet. They appear after developers use Antigravity with a Gemini Enterprise license.') }) }));
@@ -163,13 +184,13 @@ function periodBadgeText(period) {
   return t(PERIOD_LABELS[key] || period);
 }
 
-function policyCard(pol) {
+function policyCard(pol, refTime = null) {
   if (!pol) return h('div');
   const aligned = pol.period === 'wtu_cycle';
   const rows = kv([
     [t('Cap period'), aligned ? badge(t('Follows the WTU pool (wtu_cycle)'), 'success', { dot: true }) : badge(periodBadgeText(pol.period), 'neutral')],
     [t('Current window'), pol.windowStart ? `${fmt.dateTime(pol.windowStart)} \u2192 ${fmt.dateTime(pol.nextReset)}` : DASH],
-    [t('Next cap reset'), pol.nextReset ? `${fmt.dateTime(pol.nextReset)} (${untilText(pol.nextReset)})` : DASH],
+    [t('Next cap reset'), pol.nextReset ? `${zonedTime(pol.nextReset)} \u00b7 ${untilText(pol.nextReset, refTime)}` : DASH],
     aligned ? [t('Anchor pool'), `${pol.anchorProject || DASH} \u00b7 ${pol.anchorEdition || DASH} \u00b7 ${t(CLOCK_LABELS[String(pol.windowSource || '').replace('wtu_', '')] || pol.windowSource || '')}`] : null,
     [t('Default cap'), isNum(pol.costCap) && pol.costCap > 0 ? fmt.currency(pol.costCap, pol.currency || 'USD') : t('None')],
   ]);
@@ -182,14 +203,15 @@ function policyCard(pol) {
   });
 }
 
-function poolCard(p, refTime = null) {
+export function poolCard(p, refTime = null) {
+  const guessed = p.clock_source === 'extrapolated';
   const pct = p.utilization_pct;
   const tone = utilTone(pct);
   const title = h('div', { class: 'row wrap' },
     h('span', { class: 'cell-mono' }, p.project),
     badge(p.license_tier === 'ENTERPRISE_STANDARD' ? 'Enterprise Standard' : 'Enterprise Plus', 'neutral', { size: 'sm' }),
     badge(p.location, 'neutral', { size: 'sm' }),
-    badge(t(CLOCK_LABELS[p.clock_source] || p.clock_source || DASH), p.active ? 'success' : 'neutral', { size: 'sm', dot: true }),
+    badge(t(CLOCK_LABELS[p.clock_source] || p.clock_source || DASH), guessed ? 'warning' : (p.active ? 'success' : 'neutral'), { size: 'sm', dot: true, title: guessed ? t(EXTRAPOLATED_TIP) : null }),
     p.at_risk ? badge(t('Runs out before refill'), 'danger', { size: 'sm', dot: true }) : null);
   const bar = h('div', { class: 'stack-sm' },
     h('div', { class: 'row between' },
@@ -197,7 +219,7 @@ function poolCard(p, refTime = null) {
       h('span', { class: 'muted' }, `${fmt.compact(p.usage_wtu)} / ${fmt.compact(p.limit_wtu)} WTU`)),
     progress(isNum(pct) ? pct / 100 : 0, tone === 'success' ? 'success' : tone));
   const details = kv([
-    [t('Next refill'), p.next_reset ? `${fmt.dateTime(p.next_reset)} (${untilText(p.next_reset, refTime)})` : (p.last_window_ended_at ? t('Fully refilled since {time}', { time: fmt.dateTime(p.last_window_ended_at) }) : DASH)],
+    [t('Shared reset for everyone'), p.next_reset ? h('div', { class: 'cell-stack' }, h('span', { class: 'fw-600', 'data-testid': 'wtu-reset' }, zonedTime(p.next_reset)), h('span', { class: 'cell-sub' }, guessed ? `${untilText(p.next_reset, refTime)} \u00b7 ${t('estimated from the 7-day cycle')}` : untilText(p.next_reset, refTime))) : (p.last_window_ended_at ? t('Fully refilled since {time}', { time: fmt.dateTime(p.last_window_ended_at) }) : DASH)],
     [t('Fully refilled at'), p.full_refill_at ? fmt.dateTime(p.full_refill_at) : DASH],
     [t('Burn rate'), isNum(p.burn_rate_wtu_per_hour) ? t('{n} WTU / hour', { n: fmt.compact(p.burn_rate_wtu_per_hour) }) : DASH],
     [t('Runs out at'), p.projected_exhaustion_at ? fmt.dateTime(p.projected_exhaustion_at) : t('Not within 2 weeks')],
@@ -217,7 +239,7 @@ function refillCard(pools, refTime = null) {
     body: dataTable({
       columns: [
         { key: 'at', label: t('Refill at'), render: (r) => fmt.dateTime(r.at), value: (r) => r.at },
-        { key: 'in', label: t('In'), render: (r) => untilText(r.at, refTime), value: (r) => r.at },
+        { key: 'in', label: t('In'), render: (r) => untilText(r.at, refTime), value: (r) => r.at, csv: (r) => untilText(r.at, refTime) },
         { key: 'wtu', label: t('WTU returned'), align: 'num', format: fmt.int },
         { key: 'project', label: t('Project'), render: (r) => h('span', { class: 'cell-mono' }, r.project) },
         { key: 'location', label: t('Location') },
@@ -236,21 +258,34 @@ function quotaLookupCard(ctx) {
     return card({ title: t('Personal quota status'), body: host });
   }
   const input = textInput({ type: 'email', placeholder: 'name@example.com', attrs: { 'aria-label': t('Email') } });
-  const result = h('div');
+  const result = h('div', { 'aria-live': 'polite' });
+  let lookupSeq = 0;
+  let lookupAc = null;
+  if (ctx.signal) ctx.signal.addEventListener('abort', () => { if (lookupAc) lookupAc.abort(); }, { once: true });
+  const lookupBtn = button({ label: t('Look up'), icon: 'search', variant: 'primary' });
   const run = async () => {
     const email = String(input.value || '').trim();
     if (!email) return;
+    const seq = ++lookupSeq;
+    if (lookupAc) lookupAc.abort();
+    const ac = new AbortController();
+    lookupAc = ac;
+    setBusy(lookupBtn, true, t('Loading'));
     mount(result, skeleton('block'));
     try {
-      const res = await api.get('/api/v1/governance/antigravity/quota-status', { email }, { signal: ctx.signal });
+      const res = await api.get('/api/v1/governance/antigravity/quota-status', { email }, { signal: ac.signal });
+      if (seq !== lookupSeq || ac.signal.aborted || ctx.signal.aborted) return;
       mount(result, quotaView(res.data || {}));
     } catch (err) {
-      if (isAbort(err)) return;
+      if (isAbort(err) || seq !== lookupSeq || ac.signal.aborted || ctx.signal.aborted) return;
       mount(result, errorState(err, { compact: true, onRetry: run }));
+    } finally {
+      if (seq === lookupSeq && lookupBtn.isConnected) setBusy(lookupBtn, false);
     }
   };
+  lookupBtn.addEventListener('click', run);
   input.addEventListener('keydown', (e) => { if (e.key === 'Enter') run(); });
-  mount(host, h('div', { class: 'row wrap' }, input, button({ label: t('Look up'), icon: 'search', variant: 'primary', onClick: run })), result);
+  mount(host, h('div', { class: 'row wrap' }, input, lookupBtn), result);
   return card({
     title: t('Personal quota status'),
     subtitle: t('What a developer sees before a request fails: how much is used, when it resets, which limit stops them first, and whom to contact.'),

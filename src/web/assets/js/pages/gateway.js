@@ -157,7 +157,8 @@ export default async function render(ctx) {
       header, kpiCount: 5,
       fetcher: () => {
         const raw = ctx.query.get('gateway') || '';
-        const gateway = raw && (!store.selectedProject || raw.startsWith(`${store.selectedProject}/`)) ? raw : undefined;
+        const activeProj = store.project && store.project !== 'all' ? store.project : null;
+        const gateway = raw && (!activeProj || raw.startsWith(`${activeProj}/`)) ? raw : undefined;
         return fetchRange(ctx, `${BASE}/traffic`, { gateway });
       },
       render: (body, d) => renderTraffic(ctx, body, d),
@@ -347,9 +348,10 @@ function section(title, ...children) {
 
 function openGateway(ctx, d, g) {
   const egress = g.accessPath === 'AGENT_TO_ANYWHERE';
+  const delBtn = button({ label: t('Delete'), icon: 'trash', size: 'sm', variant: 'danger', onClick: () => deleteGateway(ctx, g, drawer, delBtn) });
   const actions = [
     button({ label: t('Edit'), icon: 'edit', size: 'sm', onClick: () => openEdit(ctx, g, drawer) }),
-    button({ label: t('Delete'), icon: 'trash', size: 'sm', variant: 'danger', onClick: () => deleteGateway(ctx, g, drawer) }),
+    delBtn,
   ];
   const drawer = openDrawer({
     title: g.name, subtitle: `${pathLabel(g.accessPath)} \u00b7 ${g.project} \u00b7 ${g.location}`, width: 860,
@@ -470,9 +472,18 @@ function accessSection(ctx, d, g, drawer) {
     access.extension ? [t('Authorization extension'), mono(access.extension)] : null,
   ];
   const buttons = [];
-  if (access.state === 'audit') buttons.push(button({ label: t('Enforce policies'), icon: 'shield-check', size: 'sm', variant: 'primary', onClick: () => changeAccess(ctx, g, 'enforce', drawer) }));
-  if (access.state === 'enforced') buttons.push(button({ label: t('Switch to audit-only'), icon: 'eye', size: 'sm', onClick: () => changeAccess(ctx, g, 'audit', drawer) }));
-  if (access.state === 'none') buttons.push(button({ label: t('Set up access authorization'), icon: 'shield', size: 'sm', variant: 'primary', onClick: () => setUpAccess(ctx, g, drawer) }));
+  if (access.state === 'audit') {
+    const enforceBtn = button({ label: t('Enforce policies'), icon: 'shield-check', size: 'sm', variant: 'primary', onClick: () => changeAccess(ctx, g, 'enforce', drawer, enforceBtn) });
+    buttons.push(enforceBtn);
+  }
+  if (access.state === 'enforced') {
+    const auditBtn = button({ label: t('Switch to audit-only'), icon: 'eye', size: 'sm', onClick: () => changeAccess(ctx, g, 'audit', drawer, auditBtn) });
+    buttons.push(auditBtn);
+  }
+  if (access.state === 'none') {
+    const setupBtn = button({ label: t('Set up access authorization'), icon: 'shield', size: 'sm', variant: 'primary', onClick: () => setUpAccess(ctx, g, drawer, setupBtn) });
+    buttons.push(setupBtn);
+  }
   let note = t('Identity-Aware Proxy checks every outbound request of an agent against the IAM access policies of the destination. Without a policy that allows it, a request is denied.');
   if (access.state === 'audit') note = t('Audit-only: requests are evaluated and logged, but none is blocked. The Traffic view lists the requests that enforcement would block.');
   if (access.state === 'none') note = (g.policies && g.policies.length)
@@ -484,6 +495,7 @@ function accessSection(ctx, d, g, drawer) {
 /* ------------------------------------------------------------------ management (administrators) */
 
 function sleep(ms, signal) {
+  if (signal && signal.aborted) return Promise.reject(new DOMException('Aborted', 'AbortError'));
   return new Promise((resolve, reject) => {
     const timer = setTimeout(resolve, ms);
     if (signal) signal.addEventListener('abort', () => { clearTimeout(timer); reject(new DOMException('Aborted', 'AbortError')); }, { once: true });
@@ -546,7 +558,8 @@ function openCreate(ctx, inventory) {
   const fallbackProjects = (Array.isArray(ws.projects) && ws.projects.length ? ws.projects : [ws.projectId]).filter(Boolean);
   const projects = manage.projects && manage.projects.length ? manage.projects : fallbackProjects;
   const regions = manage.regions || [];
-  const defaultProject = (store.selectedProject && projects.includes(store.selectedProject)) ? store.selectedProject : (projects[0] || '');
+  const activeProj = store.project && store.project !== 'all' ? store.project : null;
+  const defaultProject = (activeProj && projects.includes(activeProj)) ? activeProj : (projects[0] || '');
   const st = { project: defaultProject, location: regions[0] || 'us-central1', path: 'AGENT_TO_ANYWHERE', registry: true, access: 'audit' };
   const controller = new AbortController();
   const errEl = h('div', { class: 'field-error', role: 'alert', id: 'gateway-create-error' });
@@ -621,8 +634,8 @@ function openCreate(ctx, inventory) {
     try {
       mount(progress, step(t('Creating the gateway. This can take a few minutes.'), false));
       const res = await api.post(BASE, body, { signal: controller.signal });
-      created = true;
       if (res.data.status === 'pending') await waitOperation(res.data.operation, controller.signal);
+      created = true;
       mount(progress, step(t('Gateway created'), true));
       if (withAccess) {
         const waiting = step(t('Setting up access authorization'), false);
@@ -637,16 +650,16 @@ function openCreate(ctx, inventory) {
           ? `${body.name} (${body.project} \u00b7 ${body.location})`
           : t('{name} blocks all outbound traffic until access authorization is set up.', { name: body.name }),
       });
-      ctx.rerender();
+      if (!ctx.signal.aborted) ctx.rerender();
     } catch (err) {
-      if (isAbort(err)) { if (created) ctx.rerender(); return; }
+      if (isAbort(err)) { if (created && !ctx.signal.aborted) ctx.rerender(); return; }
       setBusy(submit, false);
       cancel.disabled = false;
       if (created) {
         // The gateway exists: only the follow-up step failed. Creating again would be refused.
         mount(progress, step(t('Gateway created'), true));
         errEl.textContent = t('Access authorization was not set up: {error} Open the gateway to finish.', { error: errorText(err) });
-        submit.replaceWith(button({ label: t('Close'), variant: 'primary', onClick: () => { modal.close(); ctx.rerender(); } }));
+        submit.replaceWith(button({ label: t('Close'), variant: 'primary', onClick: () => { modal.close(); if (!ctx.signal.aborted) ctx.rerender(); } }));
         cancel.remove();
       } else {
         mount(progress);
@@ -657,16 +670,28 @@ function openCreate(ctx, inventory) {
   setTimeout(() => nameInput.focus(), 30);
 }
 
+function linkedController(parentSignal) {
+  const controller = new AbortController();
+  const onAbort = () => controller.abort();
+  if (parentSignal) {
+    if (parentSignal.aborted) controller.abort();
+    else parentSignal.addEventListener('abort', onAbort, { once: true });
+  }
+  return { controller, release: () => { if (parentSignal) parentSignal.removeEventListener('abort', onAbort); } };
+}
+
 function openEdit(ctx, g, drawer) {
   if (!requireAdmin(t('Edit an Agent Gateway'), 'networkservices.agentGateways.update')) return;
   const egress = g.accessPath === 'AGENT_TO_ANYWHERE';
   const hadRegistry = Boolean(g.registries && g.registries.length);
   const st = { registry: hadRegistry };
+  const { controller, release } = linkedController(ctx.signal);
   const errEl = h('div', { class: 'field-error', role: 'alert' });
   const description = h('textarea', { class: 'textarea', rows: 3, maxlength: 1024, name: 'description' });
   description.value = g.description || '';
   const labels = textInput({ mono: true, value: labelsText(g.labels), placeholder: 'env=prod, team=platform', attrs: { name: 'labels', autocomplete: 'off', spellcheck: 'false' } });
   const save = button({ label: t('Save changes'), icon: 'check', variant: 'primary', type: 'submit' });
+  const cancel = button({ label: t('Cancel'), onClick: () => modal.close() });
   const form = h('form', { class: 'stack' },
     field({ label: t('Description (optional)'), control: description }),
     field({ label: t('Labels (optional)'), help: t('key=value pairs separated by commas.'), control: labels }),
@@ -675,8 +700,11 @@ function openEdit(ctx, g, drawer) {
       h('span', null, t('Associate the regional Agent Registry of the project and region (recommended)'))) : null,
     h('p', { class: 'muted' }, t('Name, region, governed access path and network attachment cannot be changed. To change them, create a new gateway and move the workloads to it.')),
     errEl,
-    h('div', { class: 'row', style: { justifyContent: 'flex-end' } }, button({ label: t('Cancel'), onClick: () => modal.close() }), save));
-  const modal = openModal({ title: t('Edit {name}', { name: g.name }), subtitle: `${g.project} \u00b7 ${g.location}`, body: form });
+    h('div', { class: 'row', style: { justifyContent: 'flex-end' } }, cancel, save));
+  const modal = openModal({
+    title: t('Edit {name}', { name: g.name }), subtitle: `${g.project} \u00b7 ${g.location}`, body: form,
+    onClose: () => { controller.abort(); release(); },
+  });
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
     errEl.textContent = '';
@@ -687,33 +715,44 @@ function openEdit(ctx, g, drawer) {
     if (egress && st.registry !== hadRegistry) body.registry = st.registry;
     if (!('description' in body) && !('labels' in body) && !('registry' in body)) { modal.close(); return; }
     setBusy(save, true, t('Saving'));
+    cancel.disabled = true;
     try {
-      const res = await api.post(`${BASE}/update`, body);
-      if (res.data.status === 'pending') await waitOperation(res.data.operation);
+      const res = await api.post(`${BASE}/update`, body, { signal: controller.signal });
+      if (res.data.status === 'pending') await waitOperation(res.data.operation, controller.signal);
+      if (controller.signal.aborted) return;
       modal.close();
-      if (drawer) drawer.close();
+      if (drawer && drawer.dialog.isConnected) drawer.close();
       toast({ title: t('Gateway updated'), text: g.name, tone: 'success' });
-      ctx.rerender();
+      if (!ctx.signal.aborted) ctx.rerender();
     } catch (err) {
+      if (isAbort(err) || controller.signal.aborted) return;
       setBusy(save, false);
+      cancel.disabled = false;
       errEl.textContent = errorText(err);
     }
   });
 }
 
-async function applyAccess(ctx, g, mode, drawer, title) {
+async function applyAccess(ctx, g, mode, drawer, title, btn = null) {
+  const { controller, release } = linkedController(ctx.signal);
+  if (btn) setBusy(btn, true, t('Applying'));
   toast({ title: t('Applying the change in Google Cloud'), text: g.name, tone: 'info' });
   try {
-    await runSteps('/access', { project: g.project, location: g.location, name: g.name, mode });
+    await runSteps('/access', { project: g.project, location: g.location, name: g.name, mode }, controller.signal);
+    if (controller.signal.aborted) return;
     toast({ title, text: t('{name}: a policy change can take a few minutes to reach every request.', { name: g.name }), tone: 'success', timeout: 9000 });
   } catch (err) {
+    if (isAbort(err) || controller.signal.aborted) return;
     toast({ title: t('Action refused'), text: errorText(err), tone: 'danger', timeout: 12000 });
+  } finally {
+    release();
+    if (btn && btn.isConnected) setBusy(btn, false);
   }
-  if (drawer) drawer.close();
-  ctx.rerender();
+  if (drawer && drawer.dialog.isConnected) drawer.close();
+  if (!ctx.signal.aborted) ctx.rerender();
 }
 
-async function changeAccess(ctx, g, mode, drawer) {
+async function changeAccess(ctx, g, mode, drawer, btn = null) {
   if (!requireAdmin(mode === 'enforce' ? t('Enforce access policies') : t('Switch access authorization to audit-only'), 'networkservices.authzExtensions.update')) return;
   const bound = (g.workloads || []).filter((w) => w.path === 'egress').length;
   const ok = await confirmDialog(mode === 'enforce' ? {
@@ -726,10 +765,10 @@ async function changeAccess(ctx, g, mode, drawer) {
     confirmLabel: t('Switch to audit-only'), tone: 'danger', requireText: g.name,
   });
   if (!ok) return;
-  await applyAccess(ctx, g, mode, drawer, mode === 'enforce' ? t('Access policies enforced') : t('Access authorization is now audit-only'));
+  await applyAccess(ctx, g, mode, drawer, mode === 'enforce' ? t('Access policies enforced') : t('Access authorization is now audit-only'), btn);
 }
 
-function setUpAccess(ctx, g, drawer) {
+function setUpAccess(ctx, g, drawer, btn = null) {
   if (!requireAdmin(t('Set up access authorization'), 'networksecurity.authzPolicies.create')) return;
   const st = { mode: 'audit' };
   const apply = button({ label: t('Set up access authorization'), icon: 'shield', variant: 'primary' });
@@ -750,11 +789,11 @@ function setUpAccess(ctx, g, drawer) {
   });
   apply.addEventListener('click', async () => {
     modal.close();
-    await applyAccess(ctx, g, st.mode, drawer, t('Access authorization set up'));
+    await applyAccess(ctx, g, st.mode, drawer, t('Access authorization set up'), btn);
   });
 }
 
-async function deleteGateway(ctx, g, drawer) {
+async function deleteGateway(ctx, g, drawer, btn = null) {
   if (!requireAdmin(t('Delete an Agent Gateway'), 'networkservices.agentGateways.delete')) return;
   const workloads = g.workloads || [];
   if (workloads.length) {
@@ -764,6 +803,7 @@ async function deleteGateway(ctx, g, drawer) {
         banner({ tone: 'warning', title: t('Disassociate the workloads first'), text: t('Google Cloud refuses to delete a gateway that agents or Gemini Enterprise apps still route traffic through.') }),
         h('ul', null, workloads.map((w) => h('li', null, `${w.displayName} (${workloadTypeLabel(w.type)}, ${w.project} \u00b7 ${w.location})`))),
         external(`${DOCS}/manage-agent-gateways`, t('How to disassociate workloads'))),
+      footer: (el, dialog) => append(el, [button({ label: t('Close'), variant: 'primary', onClick: () => dialog.close() })]),
     });
     return;
   }
@@ -778,15 +818,22 @@ async function deleteGateway(ctx, g, drawer) {
     confirmLabel: t('Delete gateway'), tone: 'danger', requireText: g.name,
   });
   if (!ok) return;
+  const { controller, release } = linkedController(ctx.signal);
+  if (btn) setBusy(btn, true, t('Deleting'));
   toast({ title: t('Deleting the gateway'), text: g.name, tone: 'info' });
   try {
-    await runSteps('/delete', { project: g.project, location: g.location, name: g.name, removePolicies: policies.length > 0 });
+    await runSteps('/delete', { project: g.project, location: g.location, name: g.name, removePolicies: policies.length > 0 }, controller.signal);
+    if (controller.signal.aborted) return;
     toast({ title: t('Gateway deleted'), text: g.name, tone: 'success' });
   } catch (err) {
+    if (isAbort(err) || controller.signal.aborted) return;
     toast({ title: t('Action refused'), text: errorText(err), tone: 'danger', timeout: 12000 });
+  } finally {
+    release();
+    if (btn && btn.isConnected) setBusy(btn, false);
   }
-  if (drawer) drawer.close();
-  ctx.rerender();
+  if (drawer && drawer.dialog.isConnected) drawer.close();
+  if (!ctx.signal.aborted) ctx.rerender();
 }
 
 /* ------------------------------------------------------------------ traffic */

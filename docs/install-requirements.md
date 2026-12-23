@@ -6,7 +6,7 @@
 실환경에서 아직 확인하지 못한 동작은 [12. 실환경 검증이 남은 항목](#12-실환경-검증이-남은-항목)에 따로 적었습니다.
 
 - 설치 명령과 리포트 형식: [README 3장](../README.md#3-빠른-시작-명령-한-번으로-배포)
-- Caps API(먼저 설치)의 요구사항: Caps API 저장소의 `docs/install-requirements.md`
+- Caps API(먼저 설치)의 요구사항: Caps API 저장소의 `docs/install-environment-guide.md`
 
 ---
 

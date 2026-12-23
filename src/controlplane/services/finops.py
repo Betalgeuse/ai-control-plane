@@ -40,20 +40,73 @@ def daily_totals(ctx, src, rng, project, ai_only=False):
     if ai_only:
         where += " AND " + ai_clause(f)
     sql = ("WITH %s\nSELECT DATE(%s, @tz) AS day, SUM(IFNULL(%s, 0)) AS gross, SUM(%s) AS credits, "
-           "SUM(IF(%s, IFNULL(%s, 0), 0)) AS ai_gross, ANY_VALUE(%s) AS currency\nFROM bil b WHERE %s GROUP BY day"
+           "SUM(IF(%s, IFNULL(%s, 0), 0)) AS ai_gross, %s AS currency\nFROM bil b WHERE %s GROUP BY day, currency"
            % (src.cte("bil", start="prev_start_ts"), f["ts"], f["cost"], credit, ai_clause(f), f["cost"],
               f["currency"] or "CAST(NULL AS STRING)", where))
     rows = ctx.query(sql, _params(ctx, rng, project), "finops")
-    out = {}
-    currency = None
+    by_ccy = {}
+    ccy_gross = {}
     for row in rows:
         day = row.get("day")
         if isinstance(day, dt.datetime):
             day = day.date()
-        out[day] = {"gross": to_float(row.get("gross")) or 0.0, "credits": to_float(row.get("credits")) or 0.0,
-                    "ai": to_float(row.get("ai_gross")) or 0.0}
-        currency = currency or row.get("currency")
-    return out, currency, f["has_credits"]
+        raw_cur = row.get("currency")
+        cur = str(raw_cur).strip().upper() if isinstance(raw_cur, str) and raw_cur.strip() else None
+        gross = to_float(row.get("gross")) or 0.0
+        credits_v = to_float(row.get("credits")) or 0.0
+        ai_gross = to_float(row.get("ai_gross")) or 0.0
+        bucket = by_ccy.setdefault(cur, {}).setdefault(day, {"gross": 0.0, "credits": 0.0, "ai": 0.0})
+        bucket["gross"] += gross
+        bucket["credits"] += credits_v
+        bucket["ai"] += ai_gross
+        if cur:
+            ccy_gross[cur] = ccy_gross.get(cur, 0.0) + abs(gross)
+    real_ccys = sorted(ccy_gross.keys())
+    out = {}
+    if len(real_ccys) <= 1:
+        currency = real_ccys[0] if real_ccys else None
+        for day_map in by_ccy.values():
+            for day, vals in day_map.items():
+                dst = out.setdefault(day, {"gross": 0.0, "credits": 0.0, "ai": 0.0})
+                dst["gross"] += vals["gross"]
+                dst["credits"] += vals["credits"]
+                dst["ai"] += vals["ai"]
+        return out, currency, f["has_credits"]
+    from . import pricing_sync
+    primary = max(real_ccys, key=lambda c: (ccy_gross[c], 1 if c == "USD" else 0, c))
+    rates = {}
+    missing = []
+    for c in real_ccys:
+        if c == "USD":
+            rates[c] = 1.0
+        else:
+            info = pricing_sync.fx_rate(ctx, c)
+            rate = to_float((info or {}).get("rate"))
+            if rate and rate > 0:
+                rates[c] = float(rate)
+            else:
+                missing.append(c)
+    if not missing and primary in rates:
+        p_rate = rates[primary]
+        for cur, day_map in by_ccy.items():
+            scale = 1.0 if (cur is None or cur == primary) else (p_rate / rates[cur])
+            for day, vals in day_map.items():
+                dst = out.setdefault(day, {"gross": 0.0, "credits": 0.0, "ai": 0.0})
+                dst["gross"] += vals["gross"] * scale
+                dst["credits"] += vals["credits"] * scale
+                dst["ai"] += vals["ai"] * scale
+    else:
+        ctx.warn(src.label, "currency_mismatch",
+                 "Billing export contains multiple currencies (%s) without exchange rates for %s; "
+                 "showing %s rows only to avoid mixing currencies."
+                 % (", ".join(real_ccys), ", ".join(missing), primary))
+        for cur in (primary, None):
+            for day, vals in (by_ccy.get(cur) or {}).items():
+                dst = out.setdefault(day, {"gross": 0.0, "credits": 0.0, "ai": 0.0})
+                dst["gross"] += vals["gross"]
+                dst["credits"] += vals["credits"]
+                dst["ai"] += vals["ai"]
+    return out, primary, f["has_credits"]
 
 
 def spend_summary(daily, rng):
@@ -102,7 +155,9 @@ def rising_skus(ctx, src, days, project, tz_name):
            % (src.cte("bil", start="start_ts"), f["ts"], f["sku"], f["service"] or "CAST(NULL AS STRING)",
               f["cost"], f["ts"], _where(f, project)))
     params = {"start_ts": start_ts, "end_ts": end_ts, "tz": tz_name, "days": ("DATE", sorted(wanted)),
-              "excluded": ctx.excluded_patterns}
+              "excluded": ctx.excluded_patterns,
+              "sfx_start": (lo - dt.timedelta(days=1)).strftime("%Y%m%d"),
+              "sfx_end": (hi + dt.timedelta(days=1)).strftime("%Y%m%d")}
     if project != "all" and f.get("project"):
         params["project"] = project
     rows = ctx.query(sql, params, "finops")
@@ -164,7 +219,9 @@ def _rising_from_cost_map(costs, days):
 
 
 def _agy_daily_model_tokens(ctx, start_ts, end_ts, tz_name):
-    """Returns ({(day, raw_model): {"tokens": int, "prompt": int, "cand": int}}, source_label_or_None)."""
+    """Returns ({(day, raw_model): {"tokens", "prompt", "cand", "reported"}}, source_label_or_None). Failed calls are
+    left out. `reported` holds the part of the tokens whose cost Google wrote in the log rows ({"tokens", "prompt",
+    "cand", "costUsd"}); it is included in the other three."""
     if not ctx.settings["modules"].get("antigravity", True):
         return {}, None
     from .base import AGY_SINK, iso, parse_rfc3339, to_int
@@ -178,11 +235,16 @@ def _agy_daily_model_tokens(ctx, start_ts, end_ts, tz_name):
             return {}, None
         lo = (start_ts - dt.timedelta(days=1)).strftime("%Y%m%d")
         hi = (end_ts + dt.timedelta(days=1)).strftime("%Y%m%d")
-        sql = ("WITH %s\nSELECT DATE(%s, @tz) AS day, LOWER(%s) AS model, SUM(IFNULL(%s, 0)) AS tokens, "
-               "SUM(IFNULL(%s, 0)) AS prompt, SUM(IFNULL(%s, 0)) AS cand\n"
-               "FROM s t WHERE %s IS NOT NULL GROUP BY day, model"
+        cost, failed = governance.agy_outcome_sql(f)
+        sql = ("WITH %s,\na AS (SELECT DATE(%s, @tz) AS day, LOWER(%s) AS model, IFNULL(%s, 0) AS tokens, "
+               "IFNULL(%s, 0) AS prompt, IFNULL(%s, 0) AS cand, %s AS cost FROM s t "
+               "WHERE %s IS NOT NULL AND NOT %s)\n"
+               "SELECT day, model, SUM(tokens) AS tokens, SUM(prompt) AS prompt, SUM(cand) AS cand, "
+               "SUM(cost) AS r_cost, SUM(IF(cost > 0, tokens, 0)) AS r_tokens, "
+               "SUM(IF(cost > 0, prompt, 0)) AS r_prompt, SUM(IF(cost > 0, cand, 0)) AS r_cand\n"
+               "FROM a GROUP BY day, model"
                % (src.cte("s", start="w_start", end="w_end"), f["ts"], f["model"], f["total"],
-                  f["prompt"] or "0", f["candidates"] or "0", f["model"]))
+                  f["prompt"] or "0", f["candidates"] or "0", cost, f["model"], failed))
         rows = ctx.query(sql, {"w_start": start_ts, "w_end": end_ts, "tz": tz_name, "sfx_start": lo, "sfx_end": hi},
                          "finops")
         out = {}
@@ -192,7 +254,11 @@ def _agy_daily_model_tokens(ctx, start_ts, end_ts, tz_name):
                 day = day.date()
             if day and r.get("model"):
                 out[(day, r["model"])] = {"tokens": to_int(r.get("tokens")), "prompt": to_int(r.get("prompt")),
-                                          "cand": to_int(r.get("cand"))}
+                                          "cand": to_int(r.get("cand")),
+                                          "reported": {"tokens": to_int(r.get("r_tokens")),
+                                                       "prompt": to_int(r.get("r_prompt")),
+                                                       "cand": to_int(r.get("r_cand")),
+                                                       "costUsd": governance.reported_cost_usd(r.get("r_cost"))}}
         return out, src.label
     if mode == "bigquery":
         return {}, None
@@ -236,10 +302,16 @@ def _agy_daily_model_tokens(ctx, start_ts, end_ts, tz_name):
                 continue
             day = ts.astimezone(tz).date()
             meta = ((entry.get("jsonPayload") or {}).get("metadata") or {})
-            rec = agg.setdefault((day, model), {"tokens": 0, "prompt": 0, "cand": 0})
-            rec["tokens"] += to_int(meta.get("totalTokenCount"))
-            rec["prompt"] += to_int(meta.get("promptTokenCount"))
-            rec["cand"] += to_int(meta.get("candidatesTokenCount"))
+            cost, failed = governance.agy_outcome(meta)
+            if failed:
+                continue
+            rec = agg.setdefault((day, model), {"tokens": 0, "prompt": 0, "cand": 0, "reported": {
+                "tokens": 0, "prompt": 0, "cand": 0, "costUsd": 0.0}})
+            for part in (rec, rec["reported"]) if cost else (rec,):
+                part["tokens"] += to_int(meta.get("totalTokenCount"))
+                part["prompt"] += to_int(meta.get("promptTokenCount"))
+                part["cand"] += to_int(meta.get("candidatesTokenCount"))
+            rec["reported"]["costUsd"] = round(rec["reported"]["costUsd"] + cost, 9)
         return agg
 
     if cache is not None:
@@ -328,6 +400,36 @@ def token_estimated_spend(ctx, rng, project, currency=None):
             s_rec["tokens"] += int(tok_count)
             s_rec["cost"] += cost
 
+    def add_reported(day, raw_id, part):
+        """The Antigravity calls whose cost Google wrote in the log: that amount, not tokens x list price. Returns
+        False when a contract price is set for the model (it wins, as in the Caps API) or no cost was logged."""
+        usd = part.get("costUsd") or 0.0
+        norm_key, rate_info = pricing_sync.lookup_model_rate(rates, raw_id, aliases)
+        if usd <= 0 or day is None or (rate_info or {}).get("source") == "override":
+            return False
+        if is_excluded(norm_key.replace("-", " "), patterns) or is_excluded("Antigravity", patterns):
+            return True
+        cost = usd * float((fx or {}).get("rate") or 1.0)
+        label = (rate_info or {}).get("label") or models_service.display_name_for_id(raw_id) or norm_key
+        sku_name = "%s \u2014 Cost reported by Google (Estimated)" % label
+        d_rec = daily.setdefault(day, {"gross": 0.0, "credits": 0.0, "ai": 0.0})
+        d_rec["gross"] += cost
+        d_rec["ai"] += cost
+        key = (day, sku_name, "Antigravity")
+        sku_costs[key] = sku_costs.get(key, 0.0) + cost
+        if rng.contains(day):
+            total = max(part["tokens"], part["prompt"] + part["cand"])
+            cur_tokens["input"] += part["prompt"]
+            cur_tokens["output"] += total - part["prompt"]
+            cur_tokens["total"] += total
+            cur_services["Antigravity"] = cur_services.get("Antigravity", 0.0) + cost
+            s_rec = cur_skus.setdefault((sku_name, "Antigravity"), {
+                "sku": sku_name, "service": "Antigravity", "model": norm_key, "kind": "reported", "tokens": 0,
+                "unitPricePerMillion": None, "priceSource": "server_reported", "cost": 0.0})
+            s_rec["tokens"] += total
+            s_rec["cost"] += cost
+        return True
+
     if mon_ok:
         counts, _split = mon_val
         if counts:
@@ -343,9 +445,12 @@ def token_estimated_spend(ctx, rng, project, currency=None):
         if agy_label:
             ctx.add_source(agy_label)
         for (day, raw_id), rec in (agy_map or {}).items():
-            prompt = rec.get("prompt", 0)
-            cand = rec.get("cand", 0)
-            rem = max(0, rec.get("tokens", 0) - prompt - cand)
+            part = rec.get("reported") or {}
+            if not add_reported(day, raw_id, part):
+                part = {}
+            prompt = max(0, rec.get("prompt", 0) - part.get("prompt", 0))
+            cand = max(0, rec.get("cand", 0) - part.get("cand", 0))
+            rem = max(0, rec.get("tokens", 0) - part.get("tokens", 0) - prompt - cand)
             add_line(day, raw_id, "Antigravity", "input", prompt)
             add_line(day, raw_id, "Antigravity", "output", cand + rem)
 

@@ -264,6 +264,10 @@ function isPending(model, app, key, section = model.section) {
 }
 
 function stage(model, app, key, state, section = model.section) {
+  if (section === 'models' && state === 'off') {
+    const row = (model.modelRows || []).find((r) => r.key === key);
+    if (row && row.lockedOn) return;
+  }
   const map = activeMap(model, section);
   let p = map.get(app.key);
   if (state === original(app, key, section)) {
@@ -710,7 +714,7 @@ function matrixRow(model, row, apps, admin, repaint) {
   const rowMenu = admin ? h('button', {
     type: 'button', class: 'icon-btn fm-row-menu', title: t('Set for all shown apps'), 'aria-label': `${t('Set for all shown apps')}: ${row.label}`, 'aria-haspopup': 'menu',
     onclick: (e) => openPopover(e.currentTarget, (close) => h('div', { role: 'menu' },
-      STATES.map((s) => menuItem({
+      STATES.filter((s) => !(isModels && row.lockedOn && s === 'off')).map((s) => menuItem({
         label: t(rowActions[s]),
         iconName: STATE_ICONS[s],
         onClick: () => { close(); apps.forEach((a) => stage(model, a, row.key, s)); repaint(); },
@@ -789,7 +793,7 @@ function cell(model, row, app, admin, repaint) {
       h('div', { class: 'fm-pop-head' },
         h('div', { class: 'fm-pop-title' }, row.label),
         h('div', { class: 'fm-pop-sub' }, `${app.displayName} \u00b7 ${app.location}`)),
-      STATES.map((s) => menuItem({
+      STATES.filter((s) => !(isModels && row.lockedOn && s === 'off')).map((s) => menuItem({
         label: s === 'default' ? stateLabel(model, row, s) : t(labels[s]),
         desc: s === from ? t('Current value') : null,
         iconName: STATE_ICONS[s],
@@ -835,7 +839,7 @@ function paintActionBar(ctx, model, view, repaint) {
     h('span', { class: 'fm-actionbar-text' }, t('{n} changes in {apps} apps', { n: fmt.int(n), apps: fmt.int(appCount) }) + detail),
     tooMany ? badge(t('At most {n} apps per apply', { n: MAX_APPS_PER_APPLY }), 'danger', { size: 'sm' }) : null,
     button({ label: t('Discard'), variant: 'ghost', size: 'sm', onClick: () => { model.pending.clear(); model.pendingModels.clear(); repaint(); } }),
-    button({ label: t('Review and apply'), variant: 'primary', size: 'sm', disabled: tooMany, onClick: () => openReview(ctx, model) }));
+    button({ label: t('Review and apply'), variant: 'primary', size: 'sm', disabled: tooMany, onClick: () => openReview(ctx, model, repaint) }));
 }
 
 function buildChanges(model) {
@@ -896,7 +900,7 @@ const ERROR_HINTS = {
   not_found: 'The app no longer exists.',
 };
 
-function openReview(ctx, model) {
+function openReview(ctx, model, repaint) {
   const items = buildChanges(model);
   if (!items.length) return;
   const total = items.reduce(
@@ -908,12 +912,16 @@ function openReview(ctx, model) {
     const r = model.modelRows.find((row) => row.key === k);
     return v === 'on' && ((r && r.partner) || k.startsWith('claude-'));
   }));
-  let applied = false;
+  let shouldRerender = false;
+  let closed = false;
   const m = openModal({
     title: t('Review changes'),
     subtitle: t('{n} changes in {apps} apps', { n: fmt.int(total), apps: fmt.int(items.length) }),
     wide: true,
-    onClose: () => { if (applied) ctx.rerender(); },
+    onClose: () => {
+      closed = true;
+      if (shouldRerender && !ctx.signal.aborted) ctx.rerender();
+    },
     body: (el) => append(el, [
       banner({
         tone: 'info',
@@ -944,11 +952,24 @@ function openReview(ctx, model) {
           cancel.disabled = true;
           try {
             const res = await api.post(`${BASE}/apply`, { changes: items.map((it) => it.change) });
-            applied = true;
-            showResults(model, m, res.data || {}, items);
+            const data = res.data || {};
+            const hasRemaining = reconcilePending(model, data, items);
+            shouldRerender = !hasRemaining;
+            toast({ title: data.failed ? t('Some apps were not updated') : t('Changes applied'), tone: data.failed ? 'warning' : 'success' });
+            if (closed || !m.dialog.isConnected) {
+              if (!ctx.signal.aborted) {
+                if (shouldRerender) ctx.rerender();
+                else if (repaint) repaint();
+              }
+              return;
+            }
+            if (hasRemaining && repaint && !ctx.signal.aborted) repaint();
+            showResults(m, data, items);
           } catch (err) {
-            setBusy(go, false);
-            cancel.disabled = false;
+            if (!closed && m.dialog.isConnected) {
+              setBusy(go, false);
+              cancel.disabled = false;
+            }
             toast({ title: t('Changes were not applied'), text: errorText(err), tone: 'danger' });
           }
         },
@@ -958,7 +979,43 @@ function openReview(ctx, model) {
   });
 }
 
-function showResults(model, m, d, items) {
+/** Clears only succeeded entries from pending maps so failed apps remain staged for retry. */
+function reconcilePending(model, d, items) {
+  const results = Array.isArray(d.results) ? d.results : [];
+  const byKey = new Map(items.map((it) => [it.app.key, it]));
+  const succeeded = new Set();
+  if (results.length) {
+    results.forEach((r) => {
+      if (r && r.key && (r.status === 'updated' || r.status === 'unchanged')) succeeded.add(r.key);
+    });
+  } else if (!d.failed) {
+    items.forEach((it) => succeeded.add(it.app.key));
+  }
+  succeeded.forEach((key) => {
+    const it = byKey.get(key);
+    if (it) {
+      if (it.change.set) {
+        if (!it.app.features) it.app.features = {};
+        Object.entries(it.change.set).forEach(([k, v]) => {
+          if (v === 'default') delete it.app.features[k];
+          else it.app.features[k] = v;
+        });
+      }
+      if (it.change.setModels) {
+        if (!it.app.models) it.app.models = {};
+        Object.entries(it.change.setModels).forEach(([k, v]) => {
+          if (v === 'default') delete it.app.models[k];
+          else it.app.models[k] = v;
+        });
+      }
+    }
+    model.pending.delete(key);
+    model.pendingModels.delete(key);
+  });
+  return Boolean(d.failed) || totalPendingCount(model) > 0;
+}
+
+function showResults(m, d, items) {
   const byKey = new Map(items.map((it) => [it.app.key, it.app]));
   const results = d.results || [];
   const tone = d.failed ? (d.updated ? 'warning' : 'danger') : 'success';
@@ -978,9 +1035,6 @@ function showResults(model, m, d, items) {
         r.status === 'failed' ? h('p', { class: 'fm-result-error' }, icon('alert-circle', { size: 14 }), t(ERROR_HINTS[r.error] || 'Google Cloud did not accept the change. Try again in a moment.')) : null);
     })));
   mount(m.footer, button({ label: t('Close'), variant: 'primary', onClick: () => m.close() }));
-  model.pending.clear();
-  model.pendingModels.clear();
-  toast({ title: d.failed ? t('Some apps were not updated') : t('Changes applied'), tone: d.failed ? 'warning' : 'success' });
 }
 
 /* ------------------------------------------------------------------ export */

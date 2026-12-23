@@ -7,7 +7,7 @@ The control plane is a backend-for-frontend here: the browser never talks to the
 - The API key comes only from the environment (CAPS_API_KEY, mounted from Secret Manager on Cloud Run). It is never
   logged, never put in an error message and never stored in the settings.
 - Reads: 15 s timeout (never retried after a timeout), at most 2 retries for idempotent GETs on 429 / 502 / 503 / 504
-  and connection errors, with backoff that honours Retry-After. Writes: 60 s timeout, never retried, and they fail closed (CapsApiError, which
+  and connection errors, with backoff that honours Retry-After. Writes: 180 s timeout, never retried, and they fail closed (CapsApiError, which
   callers turn into HTTP 503). After a successful write the read cache is invalidated.
 - One in-process cache per client (shared by every request of the process): identical GETs within 60 s are served from
   memory, and concurrent identical GETs are coalesced into one upstream call. When the Caps API is unreachable, the
@@ -359,12 +359,13 @@ class CapsClient:
         out["truncated"] = truncated
         return CapsReply(out, stale, age)
 
-    def write(self, method, path, body=None, headers=None):
+    def write(self, method, path, body=None, headers=None, *, invalidate=True):
         """PUT / POST / DELETE: one attempt (never retried), 180 s timeout, raises CapsApiError on any failure
-        (fail closed). On success the read cache is invalidated."""
-        return self.write_ex(method, path, body=body, headers=headers)[0]
+        (fail closed). Unless invalidate=False (read-only POSTs such as policy preview or dryRun PUTs), the read cache
+        is invalidated."""
+        return self.write_ex(method, path, body=body, headers=headers, invalidate=invalidate)[0]
 
-    def write_ex(self, method, path, body=None, headers=None):
+    def write_ex(self, method, path, body=None, headers=None, *, invalidate=True):
         """write() that also returns the Caps request id: (data, request_id). request_id is the X-Request-Id answer
         header (the id the Caps API logs the call under), or None without one. A failed call raises CapsApiError whose
         request_id is set the same way."""
@@ -377,9 +378,10 @@ class CapsClient:
             data = self._call(method, path, body=body, headers=headers, meta=meta)
             return data, meta.get("request_id")
         finally:
-            # Even a failed write may have changed state upstream (for example a timeout after the commit).
-            self.last_write_at = self._clock()
-            self.invalidate()
+            if invalidate:
+                # Even a failed write may have changed state upstream (for example a timeout after the commit).
+                self.last_write_at = self._clock()
+                self.invalidate()
 
     def written_within(self, seconds):
         """True when this client made a write in the last `seconds` seconds."""

@@ -55,12 +55,26 @@ guide__emit() {
 guide__scan_flags() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --report-format) [[ $# -ge 2 ]] && INSTALL_GUIDE_FORMAT="$2"; shift ;;
-      --report-format=*) INSTALL_GUIDE_FORMAT="${1#*=}" ;;
-      --lang) [[ $# -ge 2 ]] && INSTALL_GUIDE_LANG="$2"; shift ;;
-      --lang=*) INSTALL_GUIDE_LANG="${1#*=}" ;;
+      --report-format)
+        if [[ $# -ge 2 ]]; then
+          INSTALL_GUIDE_FORMAT="$2"
+          shift 2
+        else
+          shift
+        fi
+        ;;
+      --report-format=*) INSTALL_GUIDE_FORMAT="${1#*=}"; shift ;;
+      --lang)
+        if [[ $# -ge 2 ]]; then
+          INSTALL_GUIDE_LANG="$2"
+          shift 2
+        else
+          shift
+        fi
+        ;;
+      --lang=*) INSTALL_GUIDE_LANG="${1#*=}"; shift ;;
+      *) shift ;;
     esac
-    shift
   done
   case "${INSTALL_GUIDE_FORMAT:-md}" in md|json) ;; *) INSTALL_GUIDE_FORMAT="md" ;; esac
   case "${INSTALL_GUIDE_LANG:-ko}" in ko|en) ;; *) INSTALL_GUIDE_LANG="ko" ;; esac
@@ -98,6 +112,8 @@ guide_init() {
   if [[ "$GUIDE_OWNER" == "1" && "${INSTALL_GUIDE_TEE:-1}" != "0" && -z "${INSTALL_GUIDE_TEE_ACTIVE:-}" ]] \
       && command -v tee >/dev/null 2>&1; then
     export INSTALL_GUIDE_TEE_ACTIVE=1
+    exec 7>&1 8>&2
+    export INSTALL_GUIDE_ORIG_FDS=1
     exec > >(tee -a "${INSTALL_GUIDE_STATE}/run.log") 2> >(tee -a "${INSTALL_GUIDE_STATE}/run.log" >&2)
   fi
   return 0
@@ -155,12 +171,39 @@ guide__err() {
   guide__emit cmd "$rc" "$line" "${cmd:0:400}"
 }
 
+guide__flush_tee() {
+  [[ -n "${INSTALL_GUIDE_TEE_ACTIVE:-}" ]] || return 0
+  if [[ -n "${INSTALL_GUIDE_ORIG_FDS:-}" ]]; then
+    # Restore original stdout/stderr so the tee process-substitution pipes receive EOF and flush run.log immediately.
+    if { true >&7; } 2>/dev/null; then exec 1>&7; exec 7>&-; fi
+    if { true >&8; } 2>/dev/null; then exec 2>&8; exec 8>&-; fi
+    INSTALL_GUIDE_ORIG_FDS=""
+    # On non-zero exits wait briefly until tee drains run.log (Bash 3.2 does not track >(tee) PIDs).
+    if [[ "${1:-0}" != "0" ]]; then
+      local _i=0 _prev="-1" _cur=""
+      while [[ $_i -lt 10 ]]; do
+        if [[ -f "${INSTALL_GUIDE_STATE}/run.log" ]]; then
+          _cur="$(wc -c <"${INSTALL_GUIDE_STATE}/run.log" 2>/dev/null | tr -d '[:space:]' || echo "")"
+          if [[ -n "$_cur" && "$_cur" == "$_prev" ]]; then
+            break
+          fi
+          _prev="$_cur"
+        fi
+        sleep 0.05 2>/dev/null || sleep 1
+        _i=$((_i + 1))
+      done
+    fi
+  elif [[ "${1:-0}" != "0" ]]; then
+    sleep 0.3 2>/dev/null || true
+  fi
+  INSTALL_GUIDE_TEE_ACTIVE=""
+}
+
 guide_report() {
   local rc="${1:-0}"
   guide__on || return 0
   [[ -n "$GUIDE_PY" ]] || return 0
-  # Give the log capture a moment to drain so the last lines of an error are in run.log.
-  [[ "$rc" == "0" || -z "${INSTALL_GUIDE_TEE_ACTIVE:-}" ]] || sleep 0.3 2>/dev/null || true
+  guide__flush_tee "$rc"
   python3 "$GUIDE_PY" report --state "$INSTALL_GUIDE_STATE" --exit-code "$rc" \
     --format "${INSTALL_GUIDE_FORMAT:-md}" --lang "${INSTALL_GUIDE_LANG:-ko}" \
     --out-dir "${INSTALL_GUIDE_REPORT_DIR:-}" || true

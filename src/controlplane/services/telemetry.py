@@ -29,7 +29,7 @@ from ..httpkit import ApiError, now_iso
 from ..schema import SEGMENT_RE, build_expr, expr, quote_ident
 from ..security import uid_for
 from ..settings_store import aux_docs
-from . import agents, base as _base, monitoring
+from . import agents, base as _base, monitoring, route_snapshots
 from .base import (BUILTIN_PAGES, CORE_TABLES, TRANSIENT_CODES, bucket_or_sentinel, bucket_values, iso, parse_rfc3339,
                    period_sql, range_params, require_identity_admin, split_rollup, to_int)
 from . import telemetry_profile as profile
@@ -946,7 +946,11 @@ def save_override(ctx):
             sources[key] = clean
         return True
     aux_docs(getattr(ctx, "app", None)).mutate(OVERRIDES_DOC, apply)
-    ctx.app.cache.clear()
+    app = getattr(ctx, "app", None)
+    if app is not None:
+        if getattr(app, "cache", None) is not None:
+            app.cache.clear()
+        route_snapshots.purge(app)
     return {"key": key, "override": None if body.get("reset") else clean}
 
 
@@ -974,6 +978,7 @@ def refresh_profiles(ctx):
         except Exception:  # pylint: disable=broad-except
             pass
         app.cache.clear()
+        route_snapshots.purge(app)
         if _live(ctx):
             try:
                 refresh_discovery_snapshot(app, actor=getattr(ctx.identity, "email", None) or "admin",
@@ -1588,6 +1593,14 @@ def validate_connector(ctx, body):
         bare = table[:-2] if table.endswith("_*") else table
         if not (config.valid_project(project) and config.valid_dataset(dataset) and config.valid_table(bare)):
             raise ApiError("bad_request", "Field 'bigquery' must contain a valid project, dataset and table.")
+        allowed_projects = {p.strip().lower() for p in (getattr(ctx, "all_projects", None) or [])
+                            if isinstance(p, str) and p.strip()}
+        for extra in (getattr(ctx, "project", None), getattr(ctx, "central_audit_project", None),
+                      ((getattr(ctx, "ws", None) or {}).get("billing") or {}).get("project_id")):
+            if isinstance(extra, str) and extra.strip():
+                allowed_projects.add(extra.strip().lower())
+        if project not in allowed_projects:
+            raise ApiError("bad_request", "Field 'bigquery.project' must be a project of this workspace.")
         out["bigquery"] = {"project": project, "dataset": dataset, "table": table}
         try:
             src, _ = _bq_source(ctx, out)
@@ -1645,6 +1658,7 @@ def _store_connector(ctx, clean, conn_id=None):
 
 
 def save_connector(ctx):
+    require_identity_admin(ctx)
     clean = validate_connector(ctx, ctx.body)
     conn_id = ctx.body.get("id")
     if conn_id is not None and (not isinstance(conn_id, str) or not CONNECTOR_ID_RE.match(conn_id)):
@@ -1672,6 +1686,7 @@ def ensure_connector(ctx, quick_add, bigquery_sink=None):
 
 
 def delete_connector(ctx):
+    require_identity_admin(ctx)
     conn_id = ctx.body.get("id")
     if not isinstance(conn_id, str) or not CONNECTOR_ID_RE.match(conn_id):
         raise ApiError("bad_request", "Field 'id' is invalid.")
@@ -1873,10 +1888,15 @@ def _bq_data(ctx, conn, rng, out):
                "COUNT(DISTINCT user) AS users, MAX(ts) AS last FROM (SELECT d.*, %s AS period, %s AS bucket FROM d)\n"
                "GROUP BY ROLLUP(period, bucket)" % (src.cte("src", start="prev_start_ts", time_col=time_col), proj,
                                                    period_sql("ts"), bucket_or_sentinel("ts")))
-    tops_sql = ("WITH %s,\n%s\nSELECT 'operation' AS kind, operation AS k, COUNT(*) AS events, SUM(tokens) AS tokens "
-                "FROM d GROUP BY k\nUNION ALL SELECT 'user', user, COUNT(*), SUM(tokens) FROM d GROUP BY user\n"
-                "UNION ALL SELECT 'model', model, COUNT(*), SUM(tokens) FROM d GROUP BY model\n"
-                "UNION ALL SELECT 'status', status, COUNT(*), SUM(tokens) FROM d GROUP BY status"
+    tops_sql = ("WITH %s,\n%s\n"
+                "SELECT * FROM (SELECT 'operation' AS kind, operation AS k, COUNT(*) AS events, SUM(tokens) AS tokens "
+                "FROM d WHERE operation IS NOT NULL GROUP BY k ORDER BY events DESC LIMIT 50)\n"
+                "UNION ALL SELECT * FROM (SELECT 'user' AS kind, user AS k, COUNT(*) AS events, SUM(tokens) AS tokens "
+                "FROM d WHERE user IS NOT NULL GROUP BY k ORDER BY events DESC LIMIT 50)\n"
+                "UNION ALL SELECT * FROM (SELECT 'model' AS kind, model AS k, COUNT(*) AS events, SUM(tokens) AS tokens "
+                "FROM d WHERE model IS NOT NULL GROUP BY k ORDER BY events DESC LIMIT 50)\n"
+                "UNION ALL SELECT * FROM (SELECT 'status' AS kind, status AS k, COUNT(*) AS events, SUM(tokens) AS tokens "
+                "FROM d WHERE status IS NOT NULL GROUP BY k ORDER BY events DESC LIMIT 50)"
                 % (src.cte("src", start="start_ts", time_col=time_col), proj))
     recent_sql = ("WITH %s\nSELECT %s AS ts, %s AS user, %s AS operation, %s AS model, %s AS tokens, %s AS status, "
                   "%s AS message, SUBSTR(TO_JSON_STRING(t), 1, 2048) AS payload FROM src t ORDER BY ts DESC LIMIT 20"
@@ -2127,8 +2147,29 @@ def connector_data(ctx):
     rng = ctx.range
     conn_id = ctx.params.get("id") or ""
     if type(getattr(ctx, "gcp", None)).__name__ == "Gcp" and getattr(ctx, "app", None):
-        key = ("telemetry_connector_data", conn_id, str(rng.start), str(rng.end), rng.granularity, ctx.project,
-               getattr(ctx, "version", 0))
-        val, _ = ctx.app.cache.get_or_compute(key, HEALTH_TTL, lambda: _compute_connector_data(ctx, conn_id, rng))
+        key = ("telemetry_connector_data", conn_id, str(rng.start), str(rng.end), rng.granularity,
+               getattr(rng, "bucket_days", None), ctx.project, getattr(ctx, "selected_project", "all"),
+               getattr(ctx, "tz_name", "UTC"), getattr(ctx, "version", 0))
+
+        def compute():
+            warn_before = len(ctx.warnings)
+            src_before = set(ctx.sources)
+            val = _compute_connector_data(ctx, conn_id, rng)
+            return val, list(ctx.warnings[warn_before:]), sorted(ctx.sources - src_before)
+
+        def is_cacheable(entry):
+            val, warns, _srcs = entry
+            if isinstance(val, dict) and (val.get("connector") or {}).get("health") == "error":
+                return False
+            return not any(isinstance(w, dict) and (w.get("code") in TRANSIENT_CODES or
+                                                    w.get("code") == "internal_error") for w in warns)
+
+        (val, warns, srcs), cached = ctx.app.cache.get_or_compute(key, HEALTH_TTL, compute, cacheable=is_cacheable)
+        if cached:
+            for w in warns:
+                if w not in ctx.warnings:
+                    ctx.warnings.append(dict(w))
+            for s in srcs:
+                ctx.add_source(s)
         return copy.deepcopy(val)
     return _compute_connector_data(ctx, conn_id, rng)

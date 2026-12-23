@@ -335,7 +335,7 @@ class GoogleSignIn:
         host = (headers.get("Host") or "").strip()
         if not _HOST_RE.match(host):
             raise ApiError("bad_request", "The request host is invalid.")
-        scheme = "https" if request_is_https(headers) else "http"
+        scheme = "https" if request_is_https(headers, self.environ) else "http"
         return "%s://%s%s" % (scheme, host, CALLBACK_PATH)
 
     def redirect_uri(self, headers):
@@ -354,9 +354,8 @@ class GoogleSignIn:
     def _clear(self, base, https):
         return self._cookie(base, "", https, 0)
 
-    @staticmethod
-    def _read(headers, base):
-        name = ("__Host-" + base) if request_is_https(headers) else base
+    def _read(self, headers, base):
+        name = ("__Host-" + base) if request_is_https(headers, self.environ) else base
         return read_cookie(headers, name)
 
     def session_hours(self, settings):
@@ -474,7 +473,7 @@ class GoogleSignIn:
         if username != "admin" and self.settings is not None and self.settings.is_blocked(username):
             LOG.info("password sign-in rejected uid=%s reason=blocked", uid_for(username))
             raise ApiError("forbidden", "Access to this workspace has been blocked by an administrator.")
-        https = request_is_https(headers)
+        https = request_is_https(headers, self.environ)
         hours = self.session_hours(settings)
         claims = {"email": username, "name": name, "picture": "", "sub": "local:" + username,
                   "pw": True, "role": role, "ims": int(time.time() * 1000)}
@@ -513,16 +512,9 @@ class GoogleSignIn:
         if not verified:
             LOG.info("password change rejected uid=%s reason=wrong_current", uid_for(username))
             raise ApiError("bad_request", CURRENT_PASSWORD_INCORRECT)
-        if not isinstance(new_password, str) or len(new_password) < MIN_CHANGED_PASSWORD_LENGTH or \
-                len(new_password) > 256:
-            raise ApiError("bad_request", "New password must be between 8 and 256 characters.")
-        if not new_password.strip():
-            raise ApiError("bad_request", "New password must not be blank.")
+        check_password_policy(new_password, username)
         if hmac.compare_digest(new_password.encode("utf-8"), current_password.encode("utf-8")):
             raise ApiError("bad_request", "New password must be different from the current password.")
-        norm_new = new_password.strip().lower()
-        if norm_new == username or (username == "admin" and norm_new == DEFAULT_INITIAL_ADMIN_PASSWORD):
-            raise ApiError("bad_request", "New password cannot be the same as the account ID.")
         pw_hash = hash_password(new_password)
         when = now_iso()
         claims = self.sessions.verify(self._read(headers, SESSION_COOKIE))
@@ -551,7 +543,7 @@ class GoogleSignIn:
             rotated_ims["value"] = new_ims
 
         self.settings.mutate_auth(apply, username)
-        https = request_is_https(headers)
+        https = request_is_https(headers, self.environ)
         hours = self.session_hours(settings)
         new_claims = {"email": username, "name": display_name, "picture": "", "sub": "local:" + username,
                       "pw": True, "role": role, "ims": rotated_ims["value"]}
@@ -566,7 +558,7 @@ class GoogleSignIn:
         username = str(getattr(identity, "email", "") or "").strip().lower()
         role = "admin" if (username == "admin" or getattr(identity, "role", "") == "admin") else "viewer"
         display_name = "Administrator" if username == "admin" else (getattr(identity, "name", "") or username)
-        https = request_is_https(headers)
+        https = request_is_https(headers, self.environ)
         hours = self.session_hours(settings)
         claims = {"email": username, "name": display_name, "picture": "", "sub": "local:" + username,
                   "pw": True, "role": role, "ims": int(issued_ms)}
@@ -621,7 +613,7 @@ class GoogleSignIn:
             return "/login?error=unavailable", []
         params = urllib.parse.parse_qs(query or "", max_num_fields=8)
         next_path = safe_next((params.get("next") or ["/"])[0])
-        https = request_is_https(headers)
+        https = request_is_https(headers, self.environ)
         state = secrets.token_urlsafe(32)
         if not client_id:
             txn = self.transactions.sign({"s": state, "next": next_path, "m": "bridge"}, TRANSACTION_TTL)
@@ -645,7 +637,7 @@ class GoogleSignIn:
 
     def callback(self, headers, query, settings):
         """Completes the sign-in. Returns (location, cookies). Never raises for user-caused errors."""
-        https = request_is_https(headers)
+        https = request_is_https(headers, self.environ)
         cookies = [self._clear(TRANSACTION_COOKIE, https)]
         client_id, client_secret, _source = self.oauth_client()
         if not (client_id or self.bridge_url):
@@ -703,7 +695,7 @@ class GoogleSignIn:
 
     def logout(self, identity, headers):
         """Revokes every session of the account and clears the cookie. Returns the cookies to set."""
-        https = request_is_https(headers)
+        https = request_is_https(headers, self.environ)
         if self.settings is not None and identity.email and identity.email != "anonymous":
             epoch = int(time.time() * 1000)
 

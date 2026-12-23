@@ -49,7 +49,8 @@ export default async function render(ctx) {
   });
 }
 
-function renderPage(ctx, body, d) {
+function renderPage(ctx, body, raw) {
+  const d = raw || {};
   const k = d.kpis || {};
   const origin = k.blockedByOrigin || {};
   const trendSeries = (key) => ((d.trend && d.trend.series) || []).find((s) => s.key === key);
@@ -70,7 +71,7 @@ function renderPage(ctx, body, d) {
   const trend = chartCard({
     title: t('Verdicts over time'), subtitle: rangeText(), source: 'modelarmor_googleapis_com_sanitize_operations',
     build: (host) => barChart(host, {
-      buckets: (d.trend && d.trend.buckets) || [], granularity: d.trend && d.trend.granularity, stacked: true, integer: true, height: 250,
+      buckets: (d.trend && d.trend.buckets) || [], granularity: d.trend && d.trend.granularity, stacked: true, integer: true, height: 250, unavailable: !d.trend,
       series: [
         { key: 'allowed', name: t('Allowed'), values: (trendSeries('allowed') || {}).values || [], color: TONES.neutral },
         { key: 'blocked', name: t('Blocked'), values: (trendSeries('blocked') || {}).values || [], color: TONES.danger },
@@ -133,13 +134,21 @@ function renderPage(ctx, body, d) {
       onRowClick: (r) => openEvent(r),
     }));
   };
-  const fetchEvents = () => load(eventsHost, () => api.get('/api/v1/model-armor/events', rangeParams({ verdict: state.verdict, filter: state.filter || undefined, limit: 200 }), { signal: ctx.signal }), (res) => {
-    lastItems = res.data.items;
-    renderEvents();
-  }, { skeletonKind: 'table', signal: ctx.signal });
+  let eventsAc = null;
+  if (ctx.signal) ctx.signal.addEventListener('abort', () => { if (eventsAc) eventsAc.abort(); }, { once: true });
+  const fetchEvents = () => {
+    if (eventsAc) eventsAc.abort();
+    const ac = new AbortController();
+    eventsAc = ac;
+    return load(eventsHost, () => api.get('/api/v1/model-armor/events', rangeParams({ verdict: state.verdict, filter: state.filter || undefined, limit: 200 }), { signal: ac.signal }), (res) => {
+      if (ac !== eventsAc || ac.signal.aborted) return;
+      lastItems = (res && res.data && res.data.items !== undefined) ? res.data.items : null;
+      renderEvents();
+    }, { skeletonKind: 'table', signal: ac.signal });
+  };
   renderChips();
   const originToggle = segmented([{ value: 'all', label: t('All') }, { value: 'user', label: t('People') }, { value: 'automatic', label: t('Automatic runs') }], state.origin, (v) => { state.origin = v; renderEvents(); }, { label: t('Caused by') });
-  const verdictToggle = segmented([{ value: 'blocked', label: t('Blocked') }, { value: 'all', label: t('All verdicts') }], state.verdict, (v) => { state.verdict = v; fetchEvents(); });
+  const verdictToggle = segmented([{ value: 'blocked', label: t('Blocked') }, { value: 'all', label: t('All verdicts') }], state.verdict, (v) => { state.verdict = v; fetchEvents(); }, { label: t('Verdict') });
   body.append(card({
     title: t('Screening events'), subtitle: t('Latest sanitize operations with verdict details'), flush: true, actions: h('div', { class: 'row' }, originToggle, verdictToggle),
     body: h('div', null, h('div', { class: 'table-toolbar' }, h('div', { class: 'left' }, filterChips)), eventsHost),

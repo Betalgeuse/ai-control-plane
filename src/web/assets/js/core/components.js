@@ -149,9 +149,10 @@ export function chip(text, { pressed, onClick, title } = {}) {
 }
 
 export function progress(ratio, tone) {
+  const pct = Math.max(0, Math.min(1, isNum(ratio) ? ratio : 0)) * 100;
   const fill = h('div', { class: ['progress-fill', tone || ''] });
-  fill.style.setProperty('width', `${Math.max(0, Math.min(1, isNum(ratio) ? ratio : 0)) * 100}%`);
-  return h('div', { class: 'progress', role: 'progressbar', 'aria-valuemin': 0, 'aria-valuemax': 100, 'aria-valuenow': Math.round((ratio || 0) * 100) }, fill);
+  fill.style.setProperty('width', `${pct}%`);
+  return h('div', { class: 'progress', role: 'progressbar', 'aria-valuemin': 0, 'aria-valuemax': 100, 'aria-valuenow': Math.round(pct) }, fill);
 }
 
 function hueOf(text) {
@@ -296,8 +297,9 @@ export function deltaBadge(ratio, goodWhen = 'up') {
 export function kpi({ label, value, unit, delta, goodWhen = 'up', meta, spark, sparkColor, tip, onClick, disabled, icon: iconName, tone }) {
   if (!iconName) [iconName, tone] = [kpiIconFor(label)[0], tone || kpiIconFor(label)[1]];
   const valueEl = h('span', { class: 'kpi-num' }, disabled ? t('Module disabled') : value);
+  const clickable = Boolean(onClick && !disabled);
   // The label row keeps the full width (no wrapping next to a sparkline); the sparkline sits beside the figure.
-  const el = h('div', { class: ['kpi', disabled ? 'disabled' : '', onClick ? 'clickable' : '', tone ? `tone-${tone}` : ''], tabindex: onClick ? 0 : null, role: onClick ? 'link' : null },
+  const el = h('div', { class: ['kpi', disabled ? 'disabled' : '', clickable ? 'clickable' : '', tone ? `tone-${tone}` : ''], tabindex: clickable ? 0 : null, role: clickable ? 'link' : null },
     h('div', { class: 'kpi-head' },
       h('div', { class: 'kpi-label' },
         iconName ? h('span', { class: 'kpi-ico', 'aria-hidden': 'true' }, icon(iconName, { size: 14 })) : null,
@@ -308,7 +310,7 @@ export function kpi({ label, value, unit, delta, goodWhen = 'up', meta, spark, s
       spark && !disabled ? sparkline(spark, sparkColor) : null),
     h('div', { class: 'kpi-meta' }, disabled ? null : deltaBadge(delta, goodWhen), disabled ? null : meta));
   if (!disabled && typeof value === 'string') countUpText(valueEl, value);
-  if (onClick) {
+  if (clickable) {
     el.addEventListener('click', onClick);
     el.addEventListener('keydown', (e) => { if (e.key === 'Enter') onClick(); });
   }
@@ -385,6 +387,13 @@ export function tabs(items, active, onChange) {
       render(id);
       onChange(id);
     }
+  };
+  /** Changes the number (and tone) of one tab in place, for a count that arrives after the page was drawn. */
+  el.setCount = (id, count, tone = '') => {
+    const item = items.find((it) => it.id === id);
+    if (!item || (item.count === count && (item.tone || '') === tone)) return;
+    Object.assign(item, { count, tone });
+    render(current);
   };
   render(active);
   return el;
@@ -700,15 +709,18 @@ export function banner({ tone = 'info', title, text, actions, iconName }) {
 
 export function dataTable(opts) {
   const {
-    columns, pageSize = 10, searchable = true, searchKeys = null, exportName = null,
+    pageSize = 10, searchable = true, searchKeys = null, exportName = null,
     toolbar = null, onRowClick = null, initialSort = null, maxHeight = null, title = null,
   } = opts;
+  // Columns with exportOnly are in the CSV file but not on the page.
+  const columns = opts.columns.filter((c) => !c.exportOnly);
   // rows === null means the backing source could not be read (distinct from an empty result).
-  const unavailable = opts.rows === null;
+  let unavailable = opts.rows === null;
   const rows = Array.isArray(opts.rows) ? opts.rows : [];
-  const emptyText = unavailable
+  const resolveEmptyText = () => (unavailable
     ? (opts.unavailableText || t('Data source unavailable. See the data source notices above.'))
-    : (opts.emptyText || null);
+    : (opts.emptyText || null));
+  let emptyText = resolveEmptyText();
   const state = { q: '', sortKey: initialSort ? initialSort.key : null, sortDir: initialSort ? initialSort.dir : 'desc', page: 0 };
   const root = h('div', { class: 'data-table' });
   const tbody = h('tbody');
@@ -843,7 +855,7 @@ export function dataTable(opts) {
   if (exportName) {
     append(toolbarRight, [button({
       label: t('Export CSV'), icon: 'download', size: 'sm',
-      onClick: () => downloadText(`${exportName}.csv`, toCsv(columns.filter((c) => !c.actions && c.csv !== false), filtered())),
+      onClick: () => downloadText(`${exportName}.csv`, toCsv(opts.columns.filter((c) => !c.actions && c.csv !== false), filtered())),
     })]);
   }
   if (searchable || toolbar || exportName || title) {
@@ -852,7 +864,16 @@ export function dataTable(opts) {
   append(root, [wrap, pager]);
   renderHead();
   renderBody();
-  root.setRows = (newRows) => { opts.rows = newRows; rows.length = 0; rows.push(...newRows); renderBody(); };
+  root.setRows = (newRows) => {
+    opts.rows = newRows;
+    unavailable = newRows === null;
+    emptyText = resolveEmptyText();
+    rows.length = 0;
+    if (Array.isArray(newRows)) rows.push(...newRows);
+    state.page = 0;
+    renderBody();
+    syncEdges();
+  };
   return root;
 }
 

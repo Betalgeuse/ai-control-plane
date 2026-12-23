@@ -33,6 +33,9 @@ PROJECT_ACCOUNTS = "project_cap_service_accounts"   # a project cap can leave se
 POLICY_PREVIEW = "policy_preview"
 PROTECTED_ACCOUNTS = "protected_service_accounts"
 RULE_ACTIONS = "rule_actions"   # rules hold on_limit and the other fields of caps_rules.py
+GROUP_RESOLUTION = "group_resolution"   # policy: which cap applies to a person in several groups
+WARNING_THRESHOLDS = "user_warning_thresholds"   # policy: warning levels of a person's quota status
+CAP_REQUESTS = "cap_requests"   # people ask for a higher cap (/v1/cap-requests)
 
 PROTECTED_PATH = "/v1/caps/protected-service-accounts"
 PROTECTED_ENTRY_PATH = "/v1/caps/protected-service-accounts/{email}"
@@ -43,6 +46,7 @@ CONFIRMED_TTL = 300
 RETRY_TTL = 30
 SELF_NOTE = "AI Control Plane runtime service account (registered by the control plane)."
 
+NEWER_MESSAGE = "The connected Caps API does not have this feature yet. Upgrade the Caps API, then try again."
 UPGRADE_MESSAGE = "This needs Caps API 1.9.0 or newer. Upgrade the Caps API, then try again."
 PROTECTED_MESSAGE = "%s is a protected service account, so it cannot be capped or blocked."
 SUBJECTS_OFF_MESSAGE = ("The Caps API does not apply caps to service accounts. Set SERVICE_ACCOUNT_SUBJECTS=true on the "
@@ -85,7 +89,11 @@ def features(ctx, fresh=False):
 
 def public_features(feats):
     have = feats["capabilities"]
-    return {"serviceAccountCaps": SERVICE_ACCOUNT_CAPS in have, "policyPreview": POLICY_PREVIEW in have,
+    # Named only when the Caps API has them, so the answer for an older one keeps its shape (missing = not available).
+    newer = {name: True for name, cap in (("groupResolution", GROUP_RESOLUTION),
+                                          ("warningThresholds", WARNING_THRESHOLDS),
+                                          ("capRequests", CAP_REQUESTS)) if cap in have}
+    return {**newer, "serviceAccountCaps": SERVICE_ACCOUNT_CAPS in have, "policyPreview": POLICY_PREVIEW in have,
             "protectedServiceAccounts": PROTECTED_ACCOUNTS in have, "ruleActions": RULE_ACTIONS in have,
             "batchPredictionBlock": BATCH_BLOCK in have,
             "serviceAccountSubjects": feats["subjects"]}
@@ -153,7 +161,7 @@ def protection_of(ctx, email, row=None):
     key = _account_key(email)
     if key is None:
         return {"protected": False, "reason": None}
-    if key == own_service_account():
+    if key == own_service_account(getattr(getattr(ctx, "app", None), "environ", None)):
         return {"protected": True, "reason": "console_runtime"}
     if isinstance(row, dict) and row.get("protected") is True:
         reason = row.get("protected_reason")
@@ -180,7 +188,7 @@ def protected_accounts(ctx):
             key = _account_key((entry or {}).get("email") or "") if isinstance(entry, dict) else None
             if key:
                 out[key] = entry.get("reason") if entry.get("reason") in REASONS else "registered"
-    own = own_service_account()
+    own = own_service_account(getattr(getattr(ctx, "app", None), "environ", None))
     if own:
         out[own] = "console_runtime"
     return out
@@ -230,7 +238,7 @@ def ensure_self_protected(app, fresh=False):
         if time.monotonic() - held["at"] < ttl:
             return held["result"]
     client = getattr(app, "caps_client", None)
-    email = own_service_account()
+    email = own_service_account(getattr(app, "environ", None))
     if client is None or not client.configured:
         status = "not_configured"
     elif email is None:

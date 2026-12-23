@@ -223,7 +223,7 @@ def _merge_caps_users(ctx, rng, users, available, caps_rows=None):
             continue
         agy = caps_usage.surface_counts(row, "antigravity") if with_agy else {"requests": 0, "tokens": 0}
         gp = caps_usage.surface_counts(row, "gemini_platform")
-        if not (agy["requests"] or agy["tokens"] or gp["requests"]):
+        if not (agy["requests"] or agy["tokens"] or gp["requests"] or _failed_calls(row, with_agy)):
             continue
         m = users.setdefault(email, {k: 0 for k in METRICS + ACTIVITY_METRICS})
         m.setdefault("lastActive", None)
@@ -233,6 +233,16 @@ def _merge_caps_users(ctx, rng, users, available, caps_rows=None):
         last = caps_usage.last_active(row)
         if last is not None and (m.get("lastActive") is None or last > m["lastActive"]):
             m["lastActive"] = last
+
+
+def _failed_calls(row, with_agy=True):
+    """Failed Antigravity calls of a Caps user row. Someone with only failed calls is listed (that is what an
+    administrator has to look into), but is not an active user."""
+    if not with_agy:
+        return 0
+    models = [m for m in row.get("by_model") or () if isinstance(m, dict)]
+    rows = [m for m in models if str(m.get("surface") or "antigravity") == "antigravity"] if models else [row]
+    return caps_usage.sum_metering(caps_usage.metering(m) for m in rows)["failedRequests"] or 0
 
 
 def _metric(m, key, available):
@@ -478,7 +488,7 @@ def list_users(ctx):
     user_models.sort(key=_model_sort_key)
     rows, accounts = [], []
     total_cost = account_cost = 0.0
-    any_cost = False
+    any_cost = any_account_cost = False
     status_users_by_email = None
     status_exc_by_email = None
     if status_payload is not None and internal is not None:
@@ -491,9 +501,11 @@ def list_users(ctx):
         est_cost = round(sum(priced), 6) if priced else None
         cost_partial = any(bool(e.get("costPartial")) for e in u_models)
         is_account = caps_governance.is_service_account(email)
-        if est_cost is not None and (is_account or caps_governance.principal_type(email) == "agent_identity"):
+        ptype = caps_governance.principal_type(email)
+        if est_cost is not None and is_account:
             account_cost += est_cost
-        elif est_cost is not None:
+            any_account_cost = True
+        elif est_cost is not None and ptype != "agent_identity":
             total_cost += est_cost
             any_cost = True
         row = {"uid": uid_for(email), "email": email, "principalType": caps_governance.principal_type(email),
@@ -518,6 +530,7 @@ def list_users(ctx):
             crow = (caps_rows["rows"].get(email) if caps_rows is not None else None) or {}
             qb = caps_usage.summarize_quota(u_models, fallback_cost=est_cost, caps_qb=crow.get("quota_breakdown"))
             row["quotaBreakdown"] = qb
+            row.update(caps_usage.sum_metering(u_models))
             row["costBasis"] = qb["costBasis"] if (est_cost is not None or qb["hasIncluded"]) else None
         (accounts if is_account or row["principalType"] == "agent_identity" else rows).append(row)
     for listed in (rows, accounts):
@@ -529,9 +542,10 @@ def list_users(ctx):
     out["serviceAccounts"] = accounts
     out["noIdentity"] = caps_rows.get("noIdentity") if caps_rows is not None else None
     out["kpis"]["serviceAccounts"] = sum(1 for r in accounts if r["principalType"] == "service_account")
-    out["kpis"]["serviceAccountCost"] = round(account_cost, 6) if accounts else None
+    out["kpis"]["serviceAccountCost"] = round(account_cost, 6) if any_account_cost else None
     out["userModels"] = user_models
-    out["kpis"]["activeUsers"] = len(rows)
+    active = {e for e, m in table["users"].items() if any(m.get(k) for k in METRICS + ACTIVITY_METRICS)}
+    out["kpis"]["activeUsers"] = sum(1 for r in rows if r["email"] in active or not r.get("failedRequests"))
     out["kpis"]["estimatedCost"] = round(total_cost, 6) if any_cost else None
     if "antigravityRequests" in available:
         out["kpis"]["antigravityUsers"] = sum(1 for r in rows if (r["antigravityRequests"] or 0) > 0)
@@ -727,6 +741,7 @@ def detail(ctx):
             qb = caps_usage.summarize_quota(models_all, fallback_cost=model_totals["cost"],
                                             caps_qb=caps_row_detail.get("quota_breakdown"))
             model_totals["quotaBreakdown"] = qb
+            model_totals.update(caps_usage.sum_metering(models_all))
             model_totals["costBasis"] = qb["costBasis"] if (priced_models or qb["hasIncluded"]) else None
     # Lists stay null unless their source query succeeded.
     agents = None
@@ -780,7 +795,12 @@ def detail(ctx):
                 )
             else:
                 # Legacy Caps API v1.4.12 (404 on GET /v1/caps/users/{email}) or credit mode: fall back cleanly.
-                iam_out, status_payload, blocked_map, bindings = _detail_iam(ctx, email, (True, iam_context(ctx)))
+                try:
+                    fallback_iam = (True, iam_context(ctx))
+                except Exception as err:  # pylint: disable=broad-except
+                    LOG.warning("users detail iam_context fallback failed: %s", type(err).__name__)
+                    fallback_iam = (False, err)
+                iam_out, status_payload, blocked_map, bindings = _detail_iam(ctx, email, fallback_iam)
         else:
             iam_out, status_payload, blocked_map, bindings = _detail_iam(ctx, email, res.get("iam"))
         if caps:
@@ -827,12 +847,16 @@ def detail(ctx):
 
 def detail_viewer_view(data):
     """GET /api/v1/users/detail for viewers and guests (the route's viewer_view, applied after the cache, which does not
-    know the caller): the access actions are dropped. Only administrators can act on them, and they would tell who is
-    an administrator (blockAll is never offered for one)."""
+    know the caller): the access actions and isAdminTarget flag are dropped. Only administrators can act on them,
+    and they would tell who is an administrator (blockAll is never offered for one)."""
     iam = data.get("iam") if isinstance(data, dict) else None
-    if not isinstance(iam, dict) or "actions" not in iam:
+    if not isinstance(iam, dict) or ("actions" not in iam and "isAdminTarget" not in iam):
         return data
-    return dict(data, iam=dict(iam, actions=None))
+    cleaned = dict(iam)
+    if "actions" in cleaned:
+        cleaned["actions"] = None
+    cleaned.pop("isAdminTarget", None)
+    return dict(data, iam=cleaned)
 
 
 def _service_account_iam(ctx, iam_out, iam_state, readable):
@@ -859,15 +883,18 @@ def _build_detail_iam(ctx, email, iam_state, readable, policy, blocked_map):
     enforceable = state != "UNKNOWN" and readable and not service_account
     ai_block = iam_state.get("aiBlocked")
     is_ai_blocked = bool(ai_block and ai_block.get("active"))
-    self_or_admin = (email == ctx.identity.email or
-                     is_admin_email(email, (ctx.settings.get("security") or {}).get("admins")))
+    # GET /api/v1/users/detail is stored in the identity-blind route cache, so action flags must never depend on
+    # ctx.identity.email (otherwise a caller viewing their own drawer poisons cached flags for other callers).
+    # Self-lockout is enforced server-side on POST /api/v1/users/access-action.
+    is_admin_target = bool(is_admin_email(email, (ctx.settings.get("security") or {}).get("admins")))
     iam_out = {"state": state, "reason": iam_state.get("reason"), "bindings": bindings,
                "aiBlocked": ai_block,
+               "isAdminTarget": is_admin_target,
                "actions": {
                    "allow": enforceable and state in ("BLOCKED_BY_ADMIN", "CAPPED_BY_TOOL", "NO_ACCESS"),
                    "disallow": enforceable and state in ("ENFORCEABLE_ALLOWED", "CAPPED_BY_TOOL"),
-                   "blockAll": readable and not self_or_admin and not is_ai_blocked and not service_account,
-                   "unblockAll": readable and not self_or_admin and bool(ai_block) and not service_account,
+                   "blockAll": readable and not is_admin_target and not is_ai_blocked and not service_account,
+                   "unblockAll": readable and not is_admin_target and bool(ai_block) and not service_account,
                },
                "remediation": None}
     if service_account:
@@ -945,8 +972,11 @@ def _detail_iam_from_single(ctx, email, single, groups_info=None, models_all=Non
         for k in ("effectiveSource", "matchedGroupId", "matchedGroupName", "matchedGroupPriority", "comparedToDefault"):
             if groups_info.get(k) is not None:
                 iam_state[k] = groups_info[k]
+    agy_models = [m for m in models_all or () if m.get("surface") == "antigravity"]
+    if isinstance(single.get("capQuota"), dict):
+        # The cap row has the quota split of the cap period but not what the usage was priced at.
+        iam_state["quotaBreakdown"] = caps_usage.normalize_caps_quota_breakdown(single["capQuota"], model_rows=agy_models)
     if iam_state.get("quotaBreakdown") is None and models_all:
-        agy_models = [m for m in models_all if m.get("surface") == "antigravity"]
         if agy_models or (isinstance(caps_row_detail, dict) and caps_row_detail.get("quota_breakdown")):
             iam_state["quotaBreakdown"] = caps_usage.summarize_quota(
                 agy_models,
@@ -1003,7 +1033,9 @@ def _projects_breakdown(caps_projects, iam_out, price_map, currency):
         tok = to_int(usage.get("total_tokens"))
         est = usage.get("estimated_cost")
         est = float(est) if isinstance(est, (int, float)) and not isinstance(est, bool) else None
-        qb = caps_usage.normalize_caps_quota_breakdown(pr.get("quota_breakdown"))
+        # GET /v1/caps/users names no model per project, so only the person's own basis is known here.
+        qb = caps_usage.normalize_caps_quota_breakdown(
+            pr.get("quota_breakdown"), model_rows=[((iam_out or {}).get("quotaBreakdown") or {})])
         entries.append({
             "project": str(pr["project"]),
             "managed": True,
@@ -1066,8 +1098,12 @@ def access_action(ctx):
         raise ApiError("bad_request", "Field 'action' must be 'block_all' or 'unblock_all'.")
     if uid is not None and (not isinstance(uid, str) or len(uid) != 16 or any(c not in "0123456789abcdef" for c in uid)):
         raise ApiError("bad_request", "Field 'uid' is invalid.")
-    if uid is None and not isinstance(email, str):
+    if uid is None and (not isinstance(email, str) or not email.strip()):
         raise ApiError("bad_request", "Field 'uid' or 'email' is required.")
+    if email is not None and not isinstance(email, str):
+        raise ApiError("bad_request", "Field 'email' must be a string.")
+    if isinstance(email, str):
+        email = email.strip() or None
     from . import caps_governance
     if caps_client.client_for(ctx) is None:
         raise caps_governance.not_configured_error()

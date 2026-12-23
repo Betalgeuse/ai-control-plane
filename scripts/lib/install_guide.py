@@ -517,6 +517,30 @@ CATALOG = {
         ],
         "verify": ["gcloud org-policies describe {constraint_short} --project {project} --effective"],
     },
+    "iap_service_not_allowed": {
+        "title": ("Cloud Run IAP Google 로그인 차단 (ServiceNotAllowed)",
+                  "Cloud Run IAP Google sign-in blocked (ServiceNotAllowed)"),
+        "cause": ("Cloud Run의 Google 관리형 IAP OAuth 클라이언트(application=995920231026, source=scrip)에서 "
+                  "ServiceNotAllowed가 반환되었습니다. Google Workspace에서 '개별 제어가 없는 추가 Google 서비스'가 꺼져 있거나 "
+                  "프로젝트 조직과 다른 도메인/외부 계정으로 로그인할 때 발생합니다.",
+                  "Cloud Run's Google-managed IAP OAuth client (application=995920231026, source=scrip) returned "
+                  "ServiceNotAllowed. This happens when Google Workspace blocks 'Additional Google services without "
+                  "individual control', or when signing in with an account outside the project's organization."),
+        "impact": ("Google 관리형 IAP 로그인 화면이 차단되어 해당 계정으로 대시보드에 들어갈 수 없습니다 "
+                   "(내장 admin ID/비밀번호 로그인 또는 직접 Google OAuth 클라이언트는 정상 동작).",
+                   "Google sign-in through the managed IAP screen is blocked for that account (built-in admin "
+                   "ID/password sign-in or a direct Google OAuth client still works)."),
+        "owner": "installer",
+        "actions": [
+            "# 방법 A (권장, Workspace 설정 변경 불필요): 웹 애플리케이션 OAuth 클라이언트를 만들어 --oauth-client-json으로 재실행",
+            "#   콘솔: https://console.cloud.google.com/auth/clients/create?project={project}",
+            "#   재실행 시 --oauth-client-json <CLIENT_JSON> 추가 (직접 Google OAuth 모드로 전환, IAP ServiceNotAllowed 우회)",
+            "# 방법 B (Workspace 관리자): Admin Console > 앱 > 추가 Google 서비스 > '개별 제어가 없는 추가 서비스 액세스' ON",
+            "# 방법 C (재배포 없음): 내장 'admin' 계정(Secret Manager 비밀번호)으로 로그인 후 설정 > 접근 제어에서 Google OAuth 클라이언트 연결",
+        ],
+        "verify": ["# 브라우저 시크릿 창에서 대시보드 URL에 접속해 Google 로그인이 정상 완료되는지 확인"],
+        "rerun_extra": ["--oauth-client-json", "<CLIENT_JSON>"],
+    },
     "auth_required": {
         "title": ("gcloud 로그인 필요", "gcloud sign-in required"),
         "cause": ("gcloud 로그인 세션이 없거나 만료되었습니다.", "There is no valid gcloud session."),
@@ -562,8 +586,13 @@ CHECK_MAP = [
     ("orgpolicy.run.allowedIngress", "ingress_internal_only"),
     ("orgpolicy.run.allowedVPCEgress", "vpc_egress_subnet"),
     ("orgpolicy.serviceuser.services", "required_api_denied"),
+    ("orgpolicy.gcp.restrictServiceUsage", "required_api_denied"),
+    ("orgpolicy.iam.disableServiceAccountCreation", "sa_creation_denied"),
+    ("orgpolicy.iam.managed.disableServiceAccountCreation", "sa_creation_denied"),
     ("orgpolicy.cloudbuild.allowedWorkerPools", "build_pool_denied"),
+    ("orgpolicy.customConstraints", "custom_org_policy_denied"),
     ("orgpolicy.", "org_policy_denied"),
+    ("config.region", "region_unavailable"),
     ("vpcsc.", "vpcsc_perimeter"),
     ("iam.deployer", "caller_missing_roles"),
     ("iam.", "permission_denied"),
@@ -593,15 +622,25 @@ _SECRET_RES = [
     (re.compile(r"GOCSPX-[0-9A-Za-z_\-]{10,}"), "GOCSPX-****"),
     (re.compile(r"AIza[0-9A-Za-z_\-]{20,}"), "AIza****"),
     (re.compile(r"ya29\.[0-9A-Za-z_\-.]+"), "ya29.****"),
+    (re.compile(r"1//0[0-9A-Za-z_\-]{20,}"), "1//0****"),
+    (re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}"), "gh_****"),
+    (re.compile(r"github_pat_[A-Za-z0-9_]{20,}"), "github_pat_****"),
     (re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._\-~+/=]{8,}"), r"\1****"),
-    (re.compile(r"(?i)((?:api[_-]?key|password|passwd|client[_-]?secret|secret[_-]?value|access[_-]?token)"
-                r"[\"']?\s*[=:]\s*[\"']?)[^\s\"',;]{4,}"), r"\1****"),
+    (re.compile(r"(?i)((?:api[_-]?key|admin[_-]?key|bootstrap[_-]?key|password|passwd|client[_-]?secret|"
+                r"secret[_-]?value|access[_-]?token|refresh[_-]?token|id[_-]?token)"
+                r"[\"']?\s*[=:]\s*[\"']?)[^\s\"',;}\]]{4,}"), r"\1****"),
     (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S), "<private key removed>"),
+    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----(?:[^\r\n\"']*)(?:\r?\n[A-Za-z0-9+/=]{16,})*"), "<private key removed>"),
     (re.compile(r"(?i)(https?://)[^/\s:@]+:[^/\s@]+@"), r"\1****:****@"),
 ]
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
-_SECRET_FLAG_RE = re.compile(r"^--?(?!.*kms)[a-z0-9-]*(password|passwd|secret|token|api-key|apikey)[a-z0-9-]*$", re.I)
+_SECRET_FLAG_RE = re.compile(
+    r"^--?[a-z0-9-]*(password|passwd|secret|token|api-key|apikey|admin-key|bootstrap-key)[a-z0-9-]*$",
+    re.I,
+)
 _SECRET_SWITCHES = {"--rotate-caps-api-key"}
+# Flags whose values are Secret Manager resource names (not secret payloads) and should remain intact in re-run commands.
+_SECRET_RESOURCE_NAME_FLAGS = {"--session-secret"}
 
 
 def mask(text) -> str:
@@ -609,6 +648,24 @@ def mask(text) -> str:
     for rx, repl in _SECRET_RES:
         out = rx.sub(repl, out)
     return out
+
+
+def mask_obj(obj):
+    """Recursively masks secret values in strings before json.dumps so JSON escaping stays valid."""
+    if isinstance(obj, str):
+        return mask(obj)
+    if isinstance(obj, (list, tuple)):
+        return [mask_obj(item) for item in obj]
+    if isinstance(obj, dict):
+        return {k: mask_obj(v) for k, v in obj.items()}
+    return obj
+
+
+def _is_secret_flag(flag: str) -> bool:
+    low = flag.lower()
+    if low in _SECRET_SWITCHES or low in _SECRET_RESOURCE_NAME_FLAGS:
+        return False
+    return bool(_SECRET_FLAG_RE.match(flag))
 
 
 def mask_args(args) -> list:
@@ -621,10 +678,10 @@ def mask_args(args) -> list:
             continue
         if a.startswith("-") and "=" in a:
             flag, _, _ = a.partition("=")
-            if _SECRET_FLAG_RE.match(flag) and flag not in _SECRET_SWITCHES:
+            if _is_secret_flag(flag):
                 out.append(flag + "=****")
                 continue
-        elif _SECRET_FLAG_RE.match(a) and a not in _SECRET_SWITCHES:
+        elif _is_secret_flag(a):
             out.append(a)
             hide_next = True
             continue
@@ -751,8 +808,24 @@ def ingest_preflight_report(st: dict, path: str):
 _CONSTRAINT_RE = re.compile(r"(?<![A-Za-z])constraints/([A-Za-z0-9_.]+)")
 _CUSTOM_CONSTRAINT_RE = re.compile(r"(?:customConstraints/)?(custom\.[A-Za-z0-9_]+)")
 _PERM_RE = re.compile(r"(?:Permission|permission)\s+['\"]?([a-z][a-zA-Z0-9]*\.[a-zA-Z0-9.]+)['\"]?")
-_API_RE = re.compile(r"([a-z0-9-]+\.googleapis\.com)")
+_API_RE = re.compile(r"\b([a-z0-9][a-z0-9-]*\.googleapis\.com)\b")
+_ERRORINFO_SERVICE_RE = re.compile(
+    r"(?:['\"]?service['\"]?\s*:\s*['\"]?)([a-z0-9][a-z0-9-]*\.googleapis\.com)(?:['\"]?)"
+)
+_ACTIVATION_URL_API_RE = re.compile(r"apis/api/([a-z0-9][a-z0-9-]*\.googleapis\.com)\b")
+_API_BRACKET_RE = re.compile(r"API\s+\[([a-z0-9][a-z0-9-]*\.googleapis\.com)\]\s+not\s+enabled", re.I)
+_NON_SERVICE_HOSTS = frozenset({
+    "type.googleapis.com",
+    "console.developers.google.com",
+    "developers.google.com",
+    "googleapis.com",
+    "www.googleapis.com",
+    "oauth2.googleapis.com",
+})
 _BUILD_URL_RE = re.compile(r"https://console\.cloud\.google\.com/cloud-build/builds[^\s'\"\])]*")
+_STEP_LINE_RE = re.compile(r"^\s*==>\s+")
+_TOOL_ERROR_START_RE = re.compile(r"^\s*(?:ERROR:|\*\s*ERROR:)")
+_DIE_ERROR_START_RE = re.compile(r"^\s*error:")
 
 RULES = [
     ("caps_api_key_rejected", re.compile(r"Caps API refused the key|invalid_api_key", re.I)),
@@ -761,8 +834,10 @@ RULES = [
     ("caps_api_url_missing", re.compile(r"CAPS_API_BASE_URL is required", re.I)),
     ("existing_deployment_conflict", re.compile(r"already runs in .* and this run would change", re.I)),
     ("caps_api_unhealthy", re.compile(r"Caps API .*(not reachable|not healthy|reports status)", re.I)),
+    ("iap_service_not_allowed", re.compile(
+        r"\bServiceNotAllowed\b|application=995920231026(?:&source=scrip)?|\bsource=scrip\b", re.I)),
     ("vpcsc_perimeter", re.compile(r"vpcServiceControls|VPC Service Controls|SECURITY_POLICY_VIOLATED|"
-                                   r"SecurityPolicyViolated|prohibited by organization", re.I)),
+                                   r"SecurityPolicyViolated", re.I)),
     ("resource_location_denied", re.compile(r"gcp\.resourceLocations|location[_ ]restriction|"
                                             r"Location .* is not (allowed|permitted)|violates constraint.*location", re.I)),
     ("cmek_required", re.compile(r"restrictNonCmekServices|requires? (a )?(CMEK|customer[- ]managed)", re.I)),
@@ -777,7 +852,7 @@ RULES = [
                                             r"\bcustom\.[A-Za-z0-9_]+\b.*(violat|denied)|(violat|denied).*\bcustom\."
                                             r"[A-Za-z0-9_]+\b", re.I)),
     ("org_policy_denied", re.compile(r"violates? (the )?(organization policy )?constraint|constraints/[a-z]+\.[A-Za-z.]+|"
-                                     r"Organization Policy|orgpolicy:", re.I)),
+                                     r"Organization Policy|orgpolicy:|prohibited by organization(?:'s)? policy", re.I)),
     ("billing_disabled", re.compile(r"Cloud Billing is not enabled|Billing must be enabled|billing (is )?(not enabled|disabled)|BILLING_DISABLED|"
                                     r"billing to be enabled|billing account .* (closed|disabled)", re.I)),
     ("quota_exceeded", re.compile(r"RESOURCE_EXHAUSTED|Quota exceeded|QUOTA_EXCEEDED|quota .*exceeded|rateLimitExceeded|"
@@ -800,13 +875,67 @@ RULES = [
 
 
 _ERRLINE_RE = re.compile(r"\bERROR\b|^\s*error:|\bFAILED\b|PERMISSION_DENIED|denied|violat|exceeded|prohibited|"
-                         r"SERVICE_DISABLED|not enabled|RESOURCE_EXHAUSTED|\b(403|409|412|429)\b", re.I)
+                         r"SERVICE_DISABLED|not enabled|RESOURCE_EXHAUSTED|vpcServiceControls|ServiceNotAllowed|"
+                         r"\b(403|409|412|429)\b", re.I)
+
+
+def _valid_api_service(name: str) -> bool:
+    s = str(name or "").strip().lower()
+    if not s or s in _NON_SERVICE_HOSTS or not s.endswith(".googleapis.com"):
+        return False
+    prefix = s[:-len(".googleapis.com")]
+    return bool(prefix and "." not in prefix and re.fullmatch(r"[a-z0-9][a-z0-9-]*", prefix))
+
+
+def _extract_api_services(text: str) -> list:
+    """Extracts GCP API service names from error text, preferring ErrorInfo.metadata.service and
+    activation URLs (apis/api/<svc>) and filtering out non-service hosts such as type.googleapis.com."""
+    text = str(text or "")
+    found = []
+    for rx in (_ERRORINFO_SERVICE_RE, _ACTIVATION_URL_API_RE, _API_BRACKET_RE):
+        for m in rx.finditer(text):
+            svc = m.group(1).lower()
+            if _valid_api_service(svc) and svc not in found:
+                found.append(svc)
+    if found:
+        return found[:6]
+    cleaned = re.sub(r"['\"]?@type['\"]?\s*:\s*['\"]?[^\s'\",}]+", " ", text)
+    for m in _API_RE.finditer(cleaned):
+        svc = m.group(1).lower()
+        if _valid_api_service(svc) and svc not in found:
+            found.append(svc)
+    return found[:6]
+
+
+def _failing_log_scope(lines: list) -> list:
+    """Narrows log_tail to the failing step and error block so unrelated earlier APIs are not scraped."""
+    if not lines:
+        return []
+    step_idx = 0
+    for idx, ln in enumerate(lines):
+        if _STEP_LINE_RE.match(ln):
+            step_idx = idx
+    scoped = lines[step_idx:]
+    tool_err_idx = None
+    die_err_idx = None
+    for idx, ln in enumerate(scoped):
+        if _TOOL_ERROR_START_RE.match(ln):
+            tool_err_idx = idx
+        elif _DIE_ERROR_START_RE.match(ln):
+            die_err_idx = idx
+    if tool_err_idx is not None:
+        return scoped[tool_err_idx:]
+    if die_err_idx is not None:
+        return scoped[die_err_idx:]
+    return scoped
 
 
 def classify_lines(lines):
     """Classifies the error lines of a log (the last one that matches a rule wins): informational lines that merely
     mention a constraint or a service (preflight [OK] lines, hints) never decide the class."""
-    err = [ln for ln in lines if _ERRLINE_RE.search(ln) and not re.match(r"^\s*(\[OK\]|\[자동\]|warning:)", ln)]
+    err = [ln for ln in lines if _ERRLINE_RE.search(ln)
+           and not re.match(r"^\s*(\[OK\]|\[자동\]|\[정상\]|\[주의\]|warning:)", ln, re.I)
+           and "발생 시:" not in ln]
     for ln in reversed(err[-15:]):
         gid, params = classify(ln)
         if gid not in ("unknown", "invalid_input"):
@@ -817,7 +946,8 @@ def classify_lines(lines):
 GENERIC_IDS = {"unknown", "cloud_build_failed", "permission_denied", "iam_propagation"}
 SPECIFIC_IDS = {"vpcsc_perimeter", "resource_location_denied", "cmek_required", "ingress_internal_only",
                 "vpc_egress_subnet", "required_api_denied", "build_pool_denied", "org_policy_denied", "billing_disabled",
-                "quota_exceeded", "api_not_enabled", "sa_creation_denied", "custom_org_policy_denied"}
+                "quota_exceeded", "api_not_enabled", "sa_creation_denied", "custom_org_policy_denied",
+                "iap_service_not_allowed"}
 
 
 def classify(text: str):
@@ -842,12 +972,27 @@ def extract_params(gid: str, text: str) -> dict:
     if m:
         p["permission"] = m.group(1)
     if gid in ("api_not_enabled", "required_api_denied"):
-        apis = []
-        for a in _API_RE.findall(text):
-            if a not in apis:
-                apis.append(a)
+        apis = _extract_api_services(text)
         if apis:
-            p["apis"] = " ".join(apis[:6])
+            p["apis"] = " ".join(apis)
+    if gid == "existing_deployment_conflict":
+        m = re.search(
+            r"(?:^|[:\s])([a-z][a-z0-9-]{1,40}[a-z0-9])\s+already runs in\s+([a-z][a-z0-9-]{4,28}[a-z0-9])\s*"
+            r"\(([^)]+)\)\s+and this run would change:\s*([^\n]+)",
+            text,
+        )
+        if m:
+            p["service"] = m.group(1)
+            p["project"] = m.group(2)
+            p["existing_region"] = m.group(3).strip()
+            changes = m.group(4).split(". ", 1)[0].strip().rstrip(".")
+            p["changes"] = changes
+            bm = re.search(r"SETTINGS_BUCKET:\s*([^\s;]+)\s*->", changes)
+            if bm:
+                p["existing_bucket"] = bm.group(1)
+            sm = re.search(r"SESSION_SECRET_NAME:\s*([^\s;]+)\s*->", changes)
+            if sm:
+                p["existing_secret"] = sm.group(1)
     m = _BUILD_URL_RE.search(text)
     if m:
         p["log_url"] = m.group(0)
@@ -989,9 +1134,10 @@ def build_model(st: dict, exit_code: int, lang: str = "ko") -> dict:
     intended = str(exit_code) == str(st["meta"].get("exit_intended", "")) or (mode == "preflight" and exit_code in (1, 2))
     if exit_code not in (0,) and not st["stopped"] and not intended:
         err_text = "\n".join(st["errors"][-3:])
-        tail_text = "\n".join(st["errors"] + st["cmds"][-2:] + st["log_tail"])
+        scoped_tail = _failing_log_scope(st["log_tail"])
+        tail_text = "\n".join(st["errors"] + st["cmds"][-2:] + scoped_tail)
         gid, params = classify(err_text)
-        gid2, params2 = classify_lines(st["log_tail"])
+        gid2, params2 = classify_lines(scoped_tail or st["log_tail"])
         # A generic stop message ("container build failed", a raw gcloud error) with a more specific cause in the
         # output (VPC-SC, organization policy, quota, billing, disabled API) is reported as that cause.
         if gid == "unknown" and gid2 != "unknown" or (gid in GENERIC_IDS and gid2 in SPECIFIC_IDS):
@@ -1507,7 +1653,11 @@ def write_report(state_dir: str, exit_code: int, fmt: str = "md", lang: str = "k
         if os.path.isdir(d) and os.access(d, os.W_OK):
             path = report_path(d, fmt)
             break
-    text = (mask(json.dumps(model, ensure_ascii=False, indent=2)) + "\n") if fmt == "json" else render_markdown(model, lang)
+    if fmt == "json":
+        model = mask_obj(model)
+        text = json.dumps(model, ensure_ascii=False, indent=2) + "\n"
+    else:
+        text = render_markdown(model, lang)
     if path:
         with open(path, "w", encoding="utf-8") as fh:
             fh.write(text)

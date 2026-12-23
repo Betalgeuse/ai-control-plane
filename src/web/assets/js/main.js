@@ -7,7 +7,7 @@ import { t, setLocale, getLocale } from './core/i18n.js';
 import { fmt, isNum, setTimezone } from './core/format.js';
 import { api, setCsrfToken, setUnauthenticatedHandler, setForbiddenHandler, isAbort } from './core/api.js';
 import {
-  store, on, initState, setRange, syncRangeToToday, setGranularity, setProject, setModel, isModuleEnabled, session, isAdmin, setAvailableMonths, savePrefs,
+  store, on, initState, setRange, syncRangeToToday, setGranularity, setProject, isModuleEnabled, session, isAdmin, setAvailableMonths, savePrefs,
 } from './core/state.js';
 import {
   button, iconButton, segmented, openPopover, closePopover, menuItem, badge, banner, toast, initTooltips, statusBadge, errorState,
@@ -42,7 +42,6 @@ const app = document.getElementById('app');
 const shell = {};
 let current = { route: null, controller: null, cleanup: null };
 let healthState = null;
-let aiModels = null;
 
 /* ------------------------------------------------------------------ theme */
 
@@ -214,8 +213,6 @@ function buildShell() {
     type: 'button', class: ['icon-btn', 'health-btn', 'hide-mobile'], onclick: (e) => openHealth(e.currentTarget),
     'aria-label': t('Data source health'), 'aria-haspopup': 'dialog', title: t('Data source health'),
   }, icon('database', { size: 16 }), h('span', { class: 'dot' }));
-  shell.modelBtn = h('button', { type: 'button', class: ['control', 'mono-value', 'hide-mobile'], onclick: (e) => openModelMenu(e.currentTarget), title: t('AI engine used for analysis') },
-    icon('spark', { size: 14 }), h('span', { class: 'control-value' }), h('span', { class: 'chev' }, icon('chevron-down', { size: 13 })));
   const menuBtn = iconButton('menu', { title: t('Open navigation'), onClick: () => app.classList.toggle('mobile-nav-open') });
   menuBtn.classList.add('show-mobile');
   const searchBtn = iconButton('search', { title: `${t('Search and commands')} (Ctrl K)`, onClick: openPalette });
@@ -249,7 +246,6 @@ function buildShell() {
   }
   renderWorkspaceChip();
   renderNav();
-  renderModelButton();
   renderBanners();
   updateHealthButton();
 }
@@ -821,36 +817,6 @@ function openHealth(anchor) {
   }, { wide: true });
 }
 
-/* ------------------------------------------------------------------ AI engine */
-
-function renderModelButton() {
-  const enabled = isModuleEnabled('analyst') || isModuleEnabled('finops');
-  shell.modelBtn.hidden = !enabled || !store.model;
-  const val = shell.modelBtn.querySelector('.control-value');
-  if (val) val.textContent = store.model || '';
-}
-
-async function openModelMenu(anchor) {
-  if (!aiModels) {
-    try {
-      const res = await api.get('/api/v1/ai/models');
-      aiModels = res.data;
-    } catch (e) {
-      aiModels = { defaultModel: store.boot.aiEngine.defaultModel, models: (store.boot.aiEngine.models || []).map((id) => ({ id, allowed: true, source: 'configured' })) };
-    }
-  }
-  openPopover(anchor, (close) => h('div', null,
-    h('div', { class: 'menu-label' }, t('AI engine')),
-    (aiModels.models || []).filter((m) => m.allowed !== false).map((m) => menuItem({
-      label: m.id,
-      desc: m.id === aiModels.defaultModel ? t('Workspace default') : (m.source === 'discovered' ? t('Discovered in this project') : null),
-      checked: store.model === m.id,
-      onClick: () => { close(); setModel(m.id); renderModelButton(); toast({ title: t('AI engine switched'), text: m.id, tone: 'success', timeout: 2500 }); },
-    })),
-    h('div', { class: 'menu-sep' }),
-    h('div', { class: 'menu-label' }, t('Used by AI Analyst and FinOps analysis'))), { wide: false });
-}
-
 /* ------------------------------------------------------------------ user menu */
 
 function openUserMenu(anchor) {
@@ -1149,12 +1115,11 @@ function route() {
   renderNav();
   renderCrumbs(r);
   updateRangeControl();
-  renderModelButton();
   document.title = `${t(r.label)} \u00b7 ${productName()}`;
-  renderPage();
+  renderPage(false, { closeModals: true });
 }
 
-async function renderPage(force = false) {
+async function renderPage(force = false, { closeModals = false } = {}) {
   const r = current.route;
   if (!r) return;
   if (current.controller) current.controller.abort();
@@ -1164,6 +1129,7 @@ async function renderPage(force = false) {
   current.controller = controller;
   closePopover();
   document.querySelectorAll('dialog.drawer[open]').forEach((d) => d.close());
+  if (closeModals) document.querySelectorAll('dialog.modal[open]').forEach((d) => d.close());
   const { params, query } = parseHash();
   const container = h('div', { class: 'page' });
   // Personal widgets live next to the page (not inside it), so page re-renders never remove them.
@@ -1227,7 +1193,6 @@ function applyBootPatch(patch) {
   if (patch.branding) applyAccent(patch.branding.accentColor);
   if (patch.workspace && patch.workspace.timezone) setTimezone(patch.workspace.timezone);
   if (patch.workspace && patch.workspace.today) syncRangeToToday();
-  aiModels = null;
   buildShell();
   renderNav();
   if (current.route) { renderCrumbs(current.route); updateRangeControl(); }

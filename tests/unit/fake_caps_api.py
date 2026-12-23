@@ -17,6 +17,10 @@ FakeCapsState(v190=True) speaks the 1.9.0 contract as well: `capabilities` and `
 accounts (GET / PUT / DELETE /v1/caps/protected-service-accounts), POST /v1/caps/policy/preview, principal_type /
 protected / protected_reason on cap rows, and HTTP 409 protected_principal on a direct write to a protected identity.
 
+FakeCapsState(v191=True) adds what the next release brings: the capabilities group_resolution, user_warning_thresholds,
+cap_requests and usage_source, `failed_requests` / `provider_metering` on usage rows and facts, cost_basis server_reported,
+and /v1/cap-requests with approve / reject / cancel (Idempotency-Key, HTTP 409 when a request was decided already).
+
 Every request is recorded in state.calls as (method, path, query dict) and every write body in state.writes; the
 Authorization header is checked and never recorded. Every answer carries X-Request-Id req_NNNN (state.request_ids).
 Fault injection: state.fail(status, times=1, retry_after=None, path_prefix="", body=None) queues error answers;
@@ -43,6 +47,7 @@ ALL_SERVICES = ("antigravity", "gemini_platform", "gemini_enterprise")
 CAPABILITIES_V190 = ("service_account_caps", "policy_preview", "protected_service_accounts", "rule_actions",
                      "rule_metered_services", "service_caps", "group_service_account_action",
                      "project_cap_service_accounts", "block_batch_prediction")
+CAPABILITIES_V191 = CAPABILITIES_V190 + ("group_resolution", "user_warning_thresholds", "cap_requests", "usage_source")
 
 
 def is_sa(email):
@@ -58,19 +63,28 @@ def hour(ts):
 
 
 def fact(email, surface, model, ts, requests=1, input_tokens=0, output_tokens=0, cached_tokens=0, client=None,
-         project="demo-project", list_cost=None, traffic=None):
-    """One atomic hourly usage slice (the fake aggregates these into facts and user rows)."""
-    return {"email": email, "surface": surface, "model": model, "bucket_start": hour(ts), "client": client,
+         project="demo-project", list_cost=None, traffic=None, failed=0, wtu=0, google_cost=None):
+    """One atomic hourly usage slice (the fake aggregates these into facts and user rows). google_cost (USD): the cost
+    that Google wrote in the log rows, which is then the cost of the slice; failed: calls that are no usage."""
+    if google_cost is not None and list_cost is None:
+        list_cost = google_cost
+    return {"failed": failed, "wtu": wtu, "google_cost": google_cost, "email": email, "surface": surface, "model": model, "bucket_start": hour(ts), "client": client,
             "project": project, "location": "global", "requests": requests, "input_tokens": input_tokens,
             "output_tokens": output_tokens, "cached_tokens": cached_tokens,
             "total_tokens": input_tokens + output_tokens, "list_cost": list_cost, "traffic": traffic}
 
 
 class FakeCapsState:
-    def __init__(self, api_key=API_KEY, legacy_v1412=False, legacy_reject_surface=False, v190=False):
+    def __init__(self, api_key=API_KEY, legacy_v1412=False, legacy_reject_surface=False, v190=False,
+                 v191=False):
         self.api_key = api_key
-        self.v190 = bool(v190)
-        self.capabilities = list(CAPABILITIES_V190) if v190 else None
+        self.v191 = bool(v191)
+        self.v190 = bool(v190 or v191)
+        self.capabilities = list(CAPABILITIES_V191 if v191 else CAPABILITIES_V190) if self.v190 else None
+        self.usage_source = "auto"     # v1.9.1: "logging" = installed without BigQuery
+        self.cap_requests = {}         # id -> request
+        self.idempotency = {}          # key -> (path, body, answer)
+        self.headers_seen = []         # (method, path, Idempotency-Key) of every write
         self.service_account_subjects = True
         self.protected = {}            # registered exact emails -> {"note", ...}
         self.protected_scope_ok = True  # False: the key lacks the scopes for PUT / DELETE (403)
@@ -119,6 +133,9 @@ class FakeCapsState:
         if self.v190:
             self.policy["service_account_caps"] = "explicit_only"
             self.policy["block_batch_prediction"] = False   # an upgraded installation; a new one starts with True
+        if self.v191:
+            self.policy["group_resolution"] = "priority"
+            self.policy["user_warning_thresholds"] = [75, 90]
         self.window = ("2026-11-01T00:00:00Z", "2026-12-01T00:00:00Z")   # current_window start / end (next reset)
         self.rules = {}
         self.blocks = {}
@@ -171,6 +188,36 @@ class FakeCapsState:
         uncached = max(0, rec["input_tokens"] - rec["cached_tokens"])
         return round((uncached * p["input"] + rec["cached_tokens"] * p["cached"] + rec["output_tokens"] * p["output"])
                      / 1e6, 6)
+
+    def metering(self, atoms):
+        """failed_requests and provider_metering of a row (v1.9.1), {} before."""
+        if not self.v191:
+            return {}
+        known = [a for a in atoms if a.get("google_cost") is not None]
+        return {"failed_requests": sum(a.get("failed") or 0 for a in atoms),
+                "provider_metering": {"requests": sum(a["requests"] for a in known),
+                                      "total_tokens": sum(a["total_tokens"] for a in known),
+                                      "wtu": sum(a.get("wtu") or 0 for a in atoms),
+                                      "cost_usd": round(sum(a["google_cost"] for a in known), 6)}}
+
+    def basis_of(self, atoms):
+        """cost_basis of a usage fact, as the Caps API reports it."""
+        used = [a for a in atoms if a["requests"] or a["total_tokens"]]
+        if not used:
+            return "no_tokens"
+        kinds = {"included_quota" if a.get("traffic") == "included_quota" and self._exclude_included() else
+                 "server_reported" if self.v191 and a.get("google_cost") is not None else "official_sku" for a in used}
+        return kinds.pop() if len(kinds) == 1 else "mixed"
+
+    def add_request(self, email, requested, reason="Release week", duration="period_end", status="open", current=None):
+        rid = "cr_%016x" % (len(self.cap_requests) + 1)
+        self.cap_requests[rid] = {
+            "object": "cap_request", "id": rid, "email": email, "status": status, "requested": dict(requested),
+            "current": dict({"cost_cap": 10.0, "token_cap": 0, "request_cap": 0, "currency": "USD"}, **(current or {})),
+            "approved": None, "reason": reason, "duration": duration, "created_at": "2026-11-20T00:00:00Z",
+            "created_by": email, "decided_at": None, "decided_by": None, "note": None, "restore_at": None,
+            "restore_status": None}
+        return rid
 
     def cost(self, rec):
         if rec.get("traffic") == "included_quota" and self._exclude_included():
@@ -269,7 +316,13 @@ class FakeCapsState:
                     basis = "mixed"
                 else:
                     basis = "official_sku"
-                m = dict(m, estimated_cost=bcost, cost_partial=False, cost_basis=basis, by_traffic=bt)
+                own = [a for a in atoms if (a["email"], a["model"], a["surface"]) == (u["email"], m["model"], m["surface"])]
+                used = [a for a in own if a["requests"]]
+                if self.v191 and used and basis == "official_sku" and all(a.get("google_cost") is not None for a in used):
+                    basis = "server_reported"
+                elif self.v191 and not used:
+                    basis = "no_tokens"
+                m = dict(m, estimated_cost=bcost, cost_partial=False, cost_basis=basis, by_traffic=bt, **self.metering(own))
                 models.append(m)
             models.sort(key=lambda r: (-r["estimated_cost"], r["model"]))
             cost = round(sum(m["estimated_cost"] for m in models), 6)
@@ -281,6 +334,7 @@ class FakeCapsState:
             if not self.legacy_v1412:
                 mine = [a for a in atoms if a["email"] == u["email"]]
                 row["quota_breakdown"] = self.quota_breakdown(mine)
+                row.update(self.metering(mine))
             rows.append(row)
         rows.sort(key=lambda r: (-r["estimated_cost"], r["email"]))
         return rows
@@ -848,6 +902,8 @@ class FakeCapsState:
         excl = self._exclude_included()
         out = []
         for u in self.user_rows(atoms):
+            if not u["requests"] and not u["total_tokens"]:
+                continue    # only failed calls: the Caps API has nothing to bill
             mine = [a for a in atoms if a["email"] == u["email"]]
             has_waived_inc = excl and any(a.get("surface") == "antigravity" and a.get("traffic") == "included_quota"
                                           and a.get("total_tokens", 0) > 0 for a in mine)
@@ -910,6 +966,8 @@ class FakeCapsState:
         out = []
         for k in sorted(groups, key=lambda k: tuple(str(x) for x in k)):
             g = groups[k]
+            g.update(self.metering(group_atoms[k]))
+            g["cost_basis"] = self.basis_of(group_atoms[k])
             if not self.legacy_v1412:
                 ga = [a for a in group_atoms[k] if a.get("surface") == "antigravity"]
                 if ga:
@@ -1006,6 +1064,8 @@ def start_fake_caps(state=None):
                 if state.capabilities is not None:
                     payload["capabilities"] = list(state.capabilities)
                     payload["service_account_subjects"] = bool(state.service_account_subjects)
+                if state.v191:
+                    payload.update(version="1.9.1", usage_source=state.usage_source)
                 if not state.legacy_v1412:
                     hub = sorted(state.managed_projects)[0] if state.managed_projects else "demo-project"
                     payload["workspace_configured"] = True
@@ -1111,6 +1171,15 @@ def start_fake_caps(state=None):
                 self._send(200, state.pricing)
             elif path == "/v1/caps/policy":
                 self._send(200, state.policy_view())
+            elif path == "/v1/cap-requests" and state.v191:
+                rows = sorted(state.cap_requests.values(), key=lambda x: x["id"], reverse=True)
+                counts = {k: sum(1 for x in rows if x["status"] == k)
+                          for k in ("open", "approved", "rejected", "cancelled")}
+                rows = [x for x in rows if q.get("status") in (None, x["status"]) and q.get("email") in (None, x["email"])]
+                chunk, more, cursor = _page(rows, query, 100, state.page_size)
+                self._send(200, {"object": "list", "data": chunk, "total": len(rows), "has_more": more,
+                                 "next_cursor": cursor, "open_count": counts["open"],
+                                 "summary": dict(counts, total=len(state.cap_requests))})
             elif path == "/v1/caps/protected-service-accounts" and state.v190:
                 rows = state.protected_rows()
                 chunk, more, cursor = _page(rows, query, 100, state.page_size)
@@ -1276,6 +1345,38 @@ def start_fake_caps(state=None):
                                 % (len(state.audit) % 60), "action": action, "actor": "key:acp-bff",
                                 "auth_type": "api_key", "target": target, "details": details or {}})
 
+        def _decide(self, path, body):
+            """POST /v1/cap-requests/{id}/approve | reject | cancel, with a replay for a known Idempotency-Key."""
+            _, _, _, rid, action = path.split("/")
+            key, rec = self.headers.get("Idempotency-Key"), state.cap_requests.get(rid)
+            seen = state.idempotency.get(key) if key else None
+            if seen is not None:
+                if seen[:2] != (path, body):
+                    return self._error(409, "conflict", "Idempotency-Key was used with another request.")
+                return self._send(200, dict(seen[2], idempotent_replay=True))
+            if rec is None:
+                return self._error(404, "not_found", "Cap request not found.")
+            if rec["status"] != "open":
+                return self._error(409, "cap_request_already_decided", "The request is %s." % rec["status"])
+            if action == "approve":
+                approved = body.get("approved") or dict(rec["requested"])
+                if any(v < (rec["current"].get(k) or 0) for k, v in approved.items()):
+                    return self._error(400, "bad_request", "The approved amount is below the current cap.")
+                if is_sa(rec["email"]) and body.get("confirm_service_account_impact") is not True:
+                    return self._send(409, {"error": {
+                        "type": "conflict", "code": "service_account_confirmation_required",
+                        "message": "Confirm the impact.", "details": state.confirmation([rec["email"]])}})
+                if (state.rules.get(rec["email"]) or {}).get("type") == "block":
+                    return self._error(409, "user_block_rule_active", "User '%s' has an active block rule." % rec["email"])
+                rec.update(approved=approved, duration=body.get("duration") or rec["duration"])
+                state.rules[rec["email"]] = dict(approved, type="limit", note=body.get("note") or "")
+                state.suspensions.pop(rec["email"], None)
+            rec.update(status={"approve": "approved", "reject": "rejected", "cancel": "cancelled"}[action],
+                       decided_at="2026-11-20T01:00:00Z", decided_by="key:acp-bff", note=body.get("note"))
+            if key:
+                state.idempotency[key] = (path, body, dict(rec))
+            return self._send(200, rec)
+
         def _write(self, method):
             begun = self._begin(method)
             if begun is None:
@@ -1287,6 +1388,10 @@ def start_fake_caps(state=None):
                 state.writes.append((method, path, dict(body) if isinstance(body, dict) else body))
             body = body if isinstance(body, dict) else {}
             parts = path.split("/")
+            state.headers_seen.append((method, path, self.headers.get("Idempotency-Key")))
+            if state.v191 and method == "POST" and path.startswith("/v1/cap-requests/") and len(parts) == 5:
+                self._decide(path, body)
+                return
             if state.v190:
                 target = parts[4] if path.startswith("/v1/caps/users/") and method == "PUT" else (
                     parts[3] if path.startswith("/v1/users/") and path.endswith("/block") else None)

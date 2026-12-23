@@ -25,7 +25,7 @@ variable "service_account_id" {
 
 variable "container_image" {
   type        = string
-  description = "Container image to deploy, for example REGION-docker.pkg.dev/PROJECT/REPOSITORY/ai-control-plane:2.10.0."
+  description = "Container image to deploy, for example REGION-docker.pkg.dev/PROJECT/REPOSITORY/ai-control-plane:2.11.0."
 }
 
 variable "audit_dataset_id" {
@@ -216,6 +216,12 @@ variable "ingress" {
     "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER"], var.ingress)
     error_message = "ingress must be INGRESS_TRAFFIC_ALL, INGRESS_TRAFFIC_INTERNAL_ONLY or INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER."
   }
+}
+
+variable "deletion_protection" {
+  type        = bool
+  default     = false
+  description = "Prevent Terraform from destroying the Cloud Run service. Defaults to false so terraform destroy succeeds."
 }
 
 # Caps API (install it first): per-user Antigravity usage, caps and their enforcement run there.

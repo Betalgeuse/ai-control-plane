@@ -172,7 +172,7 @@ export default async function render(ctx) {
     panel.append(banner({ tone: 'warning', title: t('Settings are not persisted durably'), text: t('Changes are stored in {backend} and may be lost when the service restarts. Configure a Cloud Storage bucket (storage.gcs_bucket) for durable settings.', { backend: data.persistence.backend }) }));
   }
   const view = { general, workspace, modules, models, ai, 'data-collection': dataCollection, governance, chargeback: chargebackSettings, access, about }[tab];
-  view(ctx, panel, data, editable);
+  await view(ctx, panel, data, editable);
   return null;
 }
 
@@ -466,13 +466,11 @@ function numberError(raw, f) {
   const v = Number(text);
   if (!text || !Number.isFinite(v)) return t('Enter a number.');
   if (f.integer && !Number.isInteger(v)) return t('Enter a whole number.');
-  if (f.range) {
-    const lo = isNum(f.min) ? f.min : null;
-    const hi = isNum(f.max) ? f.max : null;
-    if ((lo !== null && v < lo) || (hi !== null && v > hi)) {
-      if (lo !== null && hi !== null) return t('Enter a value from {min} to {max}.', { min: fmt.num(lo, 4), max: fmt.num(hi, 4) });
-      return lo !== null ? t('Enter a value of at least {min}.', { min: fmt.num(lo, 4) }) : t('Enter a value of at most {max}.', { max: fmt.num(hi, 4) });
-    }
+  const lo = isNum(f.min) ? f.min : null;
+  const hi = isNum(f.max) ? f.max : null;
+  if ((lo !== null && v < lo) || (hi !== null && v > hi)) {
+    if (lo !== null && hi !== null) return t('Enter a value from {min} to {max}.', { min: fmt.num(lo, 4), max: fmt.num(hi, 4) });
+    return lo !== null ? t('Enter a value of at least {min}.', { min: fmt.num(lo, 4) }) : t('Enter a value of at most {max}.', { max: fmt.num(hi, 4) });
   }
   return '';
 }
@@ -1434,6 +1432,7 @@ async function ai(ctx, panel, data, editable) {
   const eff = getPath(data.effective, ['ai_engine']) || {};
   let discovered = null;
   try { discovered = (await api.get('/api/v1/ai/models', null, { signal: ctx.signal })).data; } catch (e) { discovered = null; }
+  if (ctx.signal.aborted) return;
   const ids = [...new Set([...(eff.models || []), ...((discovered && discovered.models) || []).map((m) => m.id)])];
   panel.append(sectionForm(ctx, {
     title: t('AI engine'), subtitle: t('Gemini model used by AI Analyst, FinOps spike analysis and optional SKU grouping. Users can switch among allowed models.'), section: 'ai_engine', data, editable,
@@ -1672,13 +1671,16 @@ function backendChooser({ value, set, editable }) {
   return { el: h('div', { class: 'stack-sm' }, h('div', { class: 'wb-pick-list', role: 'radiogroup', 'aria-label': t('Enforcement method') }, options), denyBox, notifyBox) };
 }
 
-function geAppToggle({ value, set, editable }) {
+export function geAppToggle({ value, set, editable }) {
   const warn = h('div', { hidden: value ? null : true }, banner({
     tone: 'warning',
     text: t('Suspended people also lose the Gemini Enterprise assistant (the web app), not only Antigravity. Turn this on only after checking it with a test user in one project.'),
   }));
   const sw = switchInput({ checked: Boolean(value), disabled: !editable, label: t('Also deny the Gemini Enterprise app'), onChange: (v) => { warn.hidden = !v; set(v); } });
-  return { el: h('div', { class: 'stack-sm' }, h('div', { class: 'row' }, sw), warn) };
+  const uncounted = ((store.boot && store.boot.capsApi) || {}).usageSource === 'logging' ? banner({
+    tone: 'info', text: t('The Caps API runs without BigQuery, so it has no Gemini Enterprise counts: a cap on Gemini Enterprise cannot be measured.'),
+  }) : null;
+  return { el: h('div', { class: 'stack-sm' }, h('div', { class: 'row' }, sw), warn, uncounted) };
 }
 
 function agentPlatformToggle({ value, set, editable }) {
@@ -2314,6 +2316,7 @@ export function accessMembers(ctx = {}, editable = true) {
   const signal = ctx && ctx.signal;
   const inDrawer = Boolean(ctx && ctx.inDrawer);
   const rerender = (ctx && ctx.rerender) || (() => {});
+  const markChanged = (ctx && typeof ctx.onChanged === 'function') ? ctx.onChanged : (() => {});
   const requestsSlot = h('div', { class: 'access-requests' });
   const googleSlot = h('div', { class: 'access-method', hidden: true });
   const oauthSlot = h('div', { class: 'access-method', hidden: true });
@@ -2382,6 +2385,7 @@ export function accessMembers(ctx = {}, editable = true) {
       const res = await api.post(path, payload);
       if (okTitle) toast({ title: okTitle, tone: 'success', timeout: 2600 });
       apply(res.data);
+      markChanged();
       const reported = reportIap(res.data && res.data.iapResults);
       if (!okTitle && !reported) toast({ title: t('Google sign-in is already allowed'), text: t('Identity-Aware Proxy already admits every approved Google account.'), tone: 'success', timeout: 4000 });
       return true;
@@ -2576,6 +2580,7 @@ export function accessMembers(ctx = {}, editable = true) {
         secretInput.value = '';
         toast({ tone: 'success', title: t('Google OAuth client connected'), text: t('Approved Google accounts, including accounts of other organizations, can now sign in with Google. Every dashboard instance switches within about 30 seconds.'), timeout: 9000 });
         apply(res.data);
+        markChanged();
       } catch (e) {
         setBusy(connectBtn, false);
         formErr.textContent = errorText(e);
@@ -2667,9 +2672,18 @@ export function accessMembers(ctx = {}, editable = true) {
       else emailInput.focus();
       return;
     }
-    const domainEntry = members.find((m) => m.startsWith('*@'));
-    if (domainEntry) {
-      const ok = await confirmDialog({ title: t('Approve an entire domain'), message: t('Every Google account in {domain} will be able to sign in as {role}. Continue?', { domain: domainEntry.slice(2), role: newRole === 'admin' ? t('Administrator') : t('Viewer') }), confirmLabel: t('Approve domain') });
+    if (members.includes('*')) {
+      const ok = await confirmDialog({
+        title: t('Approve every Google account'),
+        message: t('Any signed-in Google account will be able to access this dashboard as Viewer. Continue?'),
+        confirmLabel: t('Approve'),
+        tone: 'danger',
+      });
+      if (!ok) return;
+    }
+    const domainEntries = members.filter((m) => m.startsWith('*@'));
+    if (domainEntries.length) {
+      const ok = await confirmDialog({ title: t('Approve an entire domain'), message: t('Every Google account in {domain} will be able to sign in as {role}. Continue?', { domain: domainEntries.map((m) => m.slice(2)).join(', '), role: newRole === 'admin' ? t('Administrator') : t('Viewer') }), confirmLabel: t('Approve domain') });
       if (!ok) return;
     }
     const payload = members.length === 1 ? { email: members[0], role: newRole } : { emails: members, role: newRole };
@@ -2706,7 +2720,7 @@ export function accessMembers(ctx = {}, editable = true) {
 
   function rowMenu(u, data) {
     const items = [];
-    if (!u.pattern) items.push({ label: u.hasPassword ? t('Change password') : t('Set password'), iconName: 'lock', run: () => openPasswordModal(u, (updated) => apply(updated)) });
+    if (!u.pattern) items.push({ label: u.hasPassword ? t('Change password') : t('Set password'), iconName: 'lock', run: () => openPasswordModal(u, (updated) => { apply(updated); markChanged(); }) });
     if (u.canRemove) {
       items.push({
         label: t('Remove'), iconName: 'trash', danger: true,
@@ -2723,7 +2737,7 @@ export function accessMembers(ctx = {}, editable = true) {
         items.map((it) => menuItem({ label: it.label, iconName: it.iconName, danger: it.danger, onClick: () => { close(); it.run(); } })))),
     }, icon('more', { size: 16 }));
     const quick = u.defaultPassword && !u.pattern
-      ? button({ label: t('Set password'), icon: 'lock', size: 'xs', onClick: () => openPasswordModal(u, (updated) => apply(updated)) })
+      ? button({ label: t('Set password'), icon: 'lock', size: 'xs', onClick: () => openPasswordModal(u, (updated) => { apply(updated); markChanged(); }) })
       : null;
     return h('div', { class: 'row', style: { justifyContent: 'flex-end', gap: '4px' } }, quick, btn);
   }
@@ -2813,16 +2827,21 @@ export function accessMembers(ctx = {}, editable = true) {
 export function openAccessDrawer({ onChanged } = {}) {
   if (!requireAdmin(t('Add account / Manage access control'))) return;
   const controller = new AbortController();
-  const block = accessMembers({ signal: controller.signal, inDrawer: true, rerender: () => { if (onChanged) onChanged(); } }, isAdmin());
+  let changed = false;
+  const block = accessMembers({ signal: controller.signal, inDrawer: true, rerender: () => {}, onChanged: () => { changed = true; } }, isAdmin());
   const d = openDrawer({
     title: t('Add account'),
     subtitle: t('Create ID/Password accounts, change passwords (including admin), or pre-register Google accounts.'),
     content: block,
     width: 880,
   });
+  let notified = false;
   d.dialog.addEventListener('close', () => {
     controller.abort();
-    if (onChanged) onChanged();
+    if (changed && !notified && onChanged) {
+      notified = true;
+      onChanged();
+    }
   });
   setTimeout(() => { if (block.emailInput) block.emailInput.focus(); }, 60);
 }

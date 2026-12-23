@@ -19,12 +19,13 @@ import { proportionBar } from '../core/charts.js';
 import {
   IAM_STATE_COLORS, IAM_STATE_LABELS, REMEDIATION, reasonLabel, openUserDrawer, pageSkeleton, rangeText,
   modelCostCell, costShareCell, filteredCostSummary, capRuleText, capPeriodText, removeExceptionRule, ruleTag,
-  actionCell, quotaCostCell, extractQuota, ruleSourceLabel, quotaMiniBar, policySourceBadges, openCapsOnboardingModal,
+  actionCell, quotaCostCell, extractQuota, ruleSourceLabel, quotaMiniBar, costBasisBadge, policySourceBadges, openCapsOnboardingModal, meteringColumns, meteringLine, sumMetering, withMetering,
 } from './_shared.js';
 import {
   SERVICE_SETTING, blockAccount, confirmPending, editAccountCap, identityBadges, identityCell, isAccount, isAccountEmail, isAgentIdentity,
-  personFineFields, policyServicesField, postAction, postConfirmed, stoppedByCap, unmeteredNote, saveGovernance, serviceChecks, serviceNames, ON_LIMIT_LABELS,
+  groupWarningFields, personFineFields, policyServicesField, resolutionText, patiently, postAction, postConfirmed, stoppedByCap, unmeteredNote, saveGovernance, serviceChecks, serviceNames, ON_LIMIT_LABELS,
 } from './_accounts.js';
+import { capRequestsCard } from './_cap_requests.js';
 
 const GATE_TEXT = {
   G1_POLICY_READABLE: ['Policy readable', 'The project IAM policy can be read. Failure aborts the run.'],
@@ -918,6 +919,13 @@ function renderStatus(ctx, body, s, hooks) {
   } else if (prereq.telemetryDetected === false) {
     body.append(banner({ tone: 'info', title: t('No Antigravity token usage logs in this project'), text: t('Turn on Metadata logging in Gemini Enterprise > Settings > AI developer tools > Compliance (off by default). From then on every Antigravity call writes {log} with the user and token counts, and usage, cost and caps appear here.', { log: prereq.inferenceLog || t('set in Settings') }) }));
   }
+  if (policy.capsUsageSource === 'logging') {
+    const note = banner({ tone: 'info', title: t('Usage comes from Cloud Logging only'), text: t('The Caps API is installed without BigQuery. Gemini Enterprise counts are not available, and usage older than the log retention (30 days unless you changed it) cannot be shown.') });
+    note.setAttribute('data-testid', 'usage-source-logging');
+    body.append(note);
+  }
+  const outside = externalChangeBanner(enforcement.externalDenyChanges);
+  if (outside) body.append(outside);
   if (enforcement.durable === false) {
     body.append(banner({ tone: 'warning', title: t('Exception rules are not stored durably'), text: t('Settings are kept in memory on this deployment, so exception rules and suspension records are lost when the service restarts. Configure a settings bucket (SETTINGS_BUCKET).') }));
   }
@@ -990,8 +998,8 @@ function renderStatus(ctx, body, s, hooks) {
       label: onlyAntigravity ? t('Antigravity estimated cost') : t('Estimated cost ({services})', { services: serviceNames(capped) }),
       value: isNum(totals.estimatedCost) ? fmt.currency(totals.estimatedCost, ccy) : DASH,
       meta: hasIncSplit
-        ? h('div', { class: 'cell-stack', style: 'width:100%' }, h('span', null, costMetaText), quotaMiniBar(totQb, ccy, { kpi: true }), accountsNote)
-        : h('div', { class: 'cell-stack' }, h('span', null, costMetaText), accountsNote),
+        ? h('div', { class: 'cell-stack', style: 'width:100%' }, h('span', null, costMetaText), quotaMiniBar(totQb, ccy, { kpi: true }), meteringLine(totals), accountsNote)
+        : h('div', { class: 'cell-stack' }, h('span', null, costMetaText), meteringLine(totals), accountsNote),
       tip: effectiveWaivedMode
         ? t('Overage-only mode: seat-included Regular Quota is waived ($0) and shown separately. Only billable Overage counts toward cost caps.')
         : t('Bill-all mode (default): both Regular Quota and Overage tokens are billed at list price and counted toward cost caps.'),
@@ -1184,7 +1192,8 @@ function renderStatus(ctx, body, s, hooks) {
       render: (u) => modelCostCell(u.byModel, 'USD'),
       csv: (u) => (u.byModel || []).map((m) => `${m.model}:${isNum(m.cost) ? m.cost : m.tokens}`).join('|'),
     },
-    { key: 'estimatedCost', label: t('This week'), align: 'num', value: (u) => u.estimatedCost, render: (u) => h('div', { class: 'cell-stack' }, quotaCostCell(u, 'USD', { showSub: false, costField: 'estimatedCost' }), h('span', { class: 'cell-sub' }, isNum(u.tokens) ? t('{n} tokens', { n: fmt.compact(u.tokens) }) : DASH)) },
+    { key: 'estimatedCost', label: t('This week'), align: 'num', value: (u) => u.estimatedCost, render: (u) => h('div', { class: 'cell-stack' }, quotaCostCell(u, 'USD', { showSub: false, costField: 'estimatedCost' }), h('span', { class: 'cell-sub' }, isNum(u.tokens) ? t('{n} tokens', { n: fmt.compact(u.tokens) }) : DASH), meteringLine(u)) },
+    ...meteringColumns(visibleRows, { exportOnly: true }),
     { key: 'freeWeek', label: t('Free credit this week'), align: 'num', value: (u) => (u.credit ? u.credit.freeUsedWeek : null), render: (u) => creditWeekCell(u.credit), csv: (u) => (u.credit ? u.credit.freeUsedWeek : '') },
     { key: 'paidMonth', label: t('Paid this month'), align: 'num', value: (u) => (u.credit ? u.credit.paidMonth : null), render: (u) => paidMonthCell(u.credit), csv: (u) => (u.credit ? u.credit.paidMonth : '') },
     { key: 'budget', label: t('Paid budget'), align: 'num', value: (u) => (u.credit ? u.credit.budget : null), render: budgetCell, csv: (u) => (u.credit && isNum(u.credit.budget) ? u.credit.budget : '') },
@@ -1210,7 +1219,7 @@ function renderStatus(ctx, body, s, hooks) {
     },
     {
       key: 'estimatedCost', label: t('Estimated cost'), align: 'num',
-      render: (u) => quotaCostCell(u, ccy, { showSub: true, costField: 'estimatedCost' }),
+      render: (u) => withMetering(quotaCostCell(u, ccy, { showSub: true, costField: 'estimatedCost' }), u),
       value: (u) => u.estimatedCost,
       csv: (u) => {
         const qb = u.quotaBreakdown || {};
@@ -1218,6 +1227,7 @@ function renderStatus(ctx, body, s, hooks) {
         return qb.includedTokens > 0 ? `${base} (regular:${qb.includedTokens}tok,overage:${qb.overageTokens || 0}tok)` : base;
       },
     },
+    ...meteringColumns(visibleRows, { exportOnly: true }),
     { key: 'capUsage', label: t('Cap usage'), align: 'num', value: (u) => u.capUsage, render: (u) => capUsageCell(u.capUsage) },
     {
       key: 'costCap', label: t('Cost cap'), align: 'num', value: (u) => (u.caps ? u.caps.costCap : null),
@@ -1352,7 +1362,7 @@ function renderStatus(ctx, body, s, hooks) {
     renderPeopleCard();
   };
 
-  const historyColumns = (histCcy) => [
+  const historyColumns = (histCcy, histRows) => [
     { key: 'email', label: t('User'), render: (u) => userCell(u.email) },
     {
       key: 'models', label: t('Models & cost'), sortable: false,
@@ -1370,9 +1380,10 @@ function renderStatus(ctx, body, s, hooks) {
     },
     {
       key: 'estimatedCost', label: t('Estimated cost'), align: 'num',
-      render: (u) => quotaCostCell(u, histCcy, { showSub: true, costField: 'estimatedCost' }),
+      render: (u) => withMetering(quotaCostCell(u, histCcy, { showSub: true, costField: 'estimatedCost' }), u),
       value: (u) => u.estimatedCost,
     },
+    ...meteringColumns(histRows, { exportOnly: true }),
     {
       key: 'lastActive', label: t('Last active'), align: 'num',
       render: (u) => (u.lastActive
@@ -1431,7 +1442,7 @@ function renderStatus(ctx, body, s, hooks) {
           requests: fmt.int(hTotals.requests),
           tokens: fmt.compact(hTotals.tokens),
           cost: money(hTotals.estimatedCost, histCcy),
-        })}${histIncText}`))) : null;
+        })}${histIncText}`), meteringLine(hTotals))) : null;
     const exportBase = `antigravity-usage-${d.period || peopleState.period.replace(':', '-')}`;
     const histRange = d.start && d.end ? { start: d.start, end: d.end, key: peopleState.period, scope: 'antigravity' } : null;
     let content;
@@ -1452,7 +1463,7 @@ function renderStatus(ctx, body, s, hooks) {
       });
     } else {
       content = dataTable({
-        columns: historyColumns(histCcy),
+        columns: historyColumns(histCcy, rows),
         rows, pageSize: 15, exportName: exportBase,
         initialSort: { key: 'tokens', dir: 'desc' },
         emptyText: t('No Antigravity usage was recorded in this period.'),
@@ -1596,7 +1607,7 @@ function renderStatus(ctx, body, s, hooks) {
           requests: fmt.int(prereq.recentRequests),
           days: fmt.int(prereq.recentLookbackDays || 30),
         }),
-        action: h('div', { class: 'row wrap' },
+        actions: h('div', { class: 'row wrap' },
           button({ label: t('View last 30 days'), size: 'sm', onClick: () => selectPeriod('days:30') }),
           prevMonth ? button({ label: t('View {month}', { month: prevMonth }), size: 'sm', onClick: () => selectPeriod(`month:${prevMonth}`) }) : null),
       }))
@@ -1662,6 +1673,16 @@ function renderStatus(ctx, body, s, hooks) {
   };
 
   /* ---- Tab 3: Review & access ---- */
+  // Requests for a higher cap hold names and reasons, so only administrators see them. The number arrives after the page.
+  let openRequests = 0;
+  const reviewTone = () => (reviewCount + openRequests > 0 ? 'warning' : '');
+  const reviewTotal = () => reviewCount + suspendedCount + (s.exceptions || []).length + openRequests;
+  if (admin && ((s.features || {}).capRequests)) {
+    panels.review.append(capRequestsCard(ctx, {
+      onCount: (n) => { openRequests = n || 0; if (tabBar) tabBar.setCount('review', reviewTotal(), reviewTone()); },
+      onApproved: () => rerenderFresh(ctx),
+    }));
+  }
   panels.review.append(queueCard(ctx, s), suspendedCard(ctx, s), exceptionsCard(ctx, s));
   const manual = s.manualActions || [];
   if (s.manualActions === null || s.manualActions === undefined || manual.length) {
@@ -1716,12 +1737,13 @@ function renderStatus(ctx, body, s, hooks) {
         [t('Paid budget per person'), budgetText(policy.paidBudgetMonth)],
         [t('Organization paid budget'), isNum(policy.orgPaidBudgetMonth) ? t('{v} ({used} used this month)', { v: usd(policy.orgPaidBudgetMonth), used: usd(policy.orgPaidMonth) }) : t('No limit')],
         [t('Multi-project scope'), capScopeLabel(policy.capScope)],
+        ...groupPolicyRows(policy),
         [t('Weekly reset'), resetText(policy)],
         [t('Budget month'), t('From the 1st at 00:00 ({tz})', { tz: policy.resetTimezone || 'UTC' })],
         policy.tokenCap || policy.requestCap ? [t('Weekly token and request caps'), weeklyCapsText(policy)] : null,
         [t('Token prices'), pricingSummary(pricing, 'USD')],
         [t('Change budget'), t('At most {n} suspensions per run', { n: fmt.int(policy.changeBudget) })],
-        [t('Usage source'), { caps_api: 'Caps API', bigquery: t('BigQuery log sink'), logging: t('Cloud Logging API'), unavailable: t('Unavailable') }[s.usageSource] || s.usageSource],
+        [t('Usage source'), { caps_api: policy.capsUsageSource === 'logging' ? t('Caps API (Cloud Logging only)') : 'Caps API', bigquery: t('BigQuery log sink'), logging: t('Cloud Logging API'), unavailable: t('Unavailable') }[s.usageSource] || s.usageSource],
       ]) : kv([
         [t('Capped services'), serviceNames(capped)],
         policy.serviceAccountCaps ? [t('Service accounts'), policy.serviceAccountCaps === 'inherit' ? badge(t('Default caps block them too'), 'warning', { size: 'sm' }) : t('Default caps only alert about them')] : null,
@@ -1736,11 +1758,12 @@ function renderStatus(ctx, body, s, hooks) {
             ? h('span', { class: 'cell-sub', title: t('Runtime Regular Quota switching requires Caps API v1.5.0+.') }, t('Caps API v1.5+ required to switch'))
             : null)],
         [t('Multi-project scope'), capScopeLabel(policy.capScope)],
+        ...groupPolicyRows(policy),
         [t('Settlement period'), periodLabel(policy)],
         [t('Period reset'), resetText(policy)],
         [t('Token prices'), pricingSummary(pricing, ccy)],
         [t('Change budget'), t('At most {n} suspensions per run', { n: fmt.int(policy.changeBudget) })],
-        [t('Usage source'), { caps_api: 'Caps API', bigquery: t('BigQuery log sink'), logging: t('Cloud Logging API'), unavailable: t('Unavailable') }[s.usageSource] || s.usageSource],
+        [t('Usage source'), { caps_api: policy.capsUsageSource === 'logging' ? t('Caps API (Cloud Logging only)') : 'Caps API', bigquery: t('BigQuery log sink'), logging: t('Cloud Logging API'), unavailable: t('Unavailable') }[s.usageSource] || s.usageSource],
       ]),
     });
     const priceTable = usedPriceTable(pricing, ccy);
@@ -1826,7 +1849,7 @@ function renderStatus(ctx, body, s, hooks) {
     { id: 'projects', tabId: 'agy-tab-projects', controls: 'agy-panel-projects', label: t('Project caps') },
     {
       id: 'review', tabId: 'agy-tab-review', controls: 'agy-panel-review', label: t('Review & access'),
-      count: reviewCount + suspendedCount + (s.exceptions || []).length, tone: reviewCount > 0 ? 'warning' : '',
+      count: reviewTotal(), tone: reviewTone(),
     },
     { id: 'report', tabId: 'agy-tab-report', controls: 'agy-panel-report', label: t('Monthly report') },
     {
@@ -1838,6 +1861,13 @@ function renderStatus(ctx, body, s, hooks) {
   syncTabs(activeTab);
 
   body.append(tabBar, panels.usage, panels.groups, panels.projects, panels.review, panels.report, panels.operations);
+}
+
+function groupPolicyRows(policy) {
+  return [
+    policy.groupResolution ? [t('People in several groups'), policy.groupResolution === 'strictest' ? badge(resolutionText(policy), 'warning', { size: 'sm' }) : resolutionText(policy)] : null,
+    Array.isArray(policy.userWarningThresholds) && policy.userWarningThresholds.length ? [t('Warning levels (%)'), policy.userWarningThresholds.map((n) => fmt.int(n)).join(', ')] : null,
+  ];
 }
 
 function flattenUserModels(users) {
@@ -1872,6 +1902,8 @@ function flattenUserModels(users) {
         overageCost: m.overageCost,
         costShare: share,
         credit: m.credit,
+        failedRequests: m.failedRequests,
+        providerMetering: m.providerMetering,
       });
     });
   });
@@ -1937,6 +1969,7 @@ function userModelBreakdownTable(ctx, allRows, { state, onFilter, ccy, showCredi
           value: (r) => r.costShare,
           csv: (r) => (isNum(r.costShare) ? r.costShare : ''),
         },
+        ...meteringColumns(rows),
       ],
       rows,
       pageSize: 15,
@@ -1956,7 +1989,7 @@ function monthOptions() {
 
 function billingReportCard(ctx) {
   let months = monthOptions();
-  const state = { month: months[0], credit: true, view: 'user', user: 'all', model: 'all' };
+  const state = { month: months[0] || '', credit: true, view: 'user', user: 'all', model: 'all' };
   let lastRes = null;
   const host = h('div');
   const buildMonthItems = (list) => {
@@ -1985,7 +2018,8 @@ function billingReportCard(ctx) {
   });
   const unsubReportMonths = on('availableMonths', () => {
     months = monthOptions();
-    if (!months.includes(state.month) && months.length) months = [state.month, ...months];
+    if (state.month && !months.includes(state.month) && months.length) months = [state.month, ...months];
+    else if (!state.month && months.length) state.month = months[0];
     monthSel.setOptions({ items: buildMonthItems(months) }, state.month);
   });
   if (ctx.signal) ctx.signal.addEventListener('abort', () => unsubReportMonths(), { once: true });
@@ -2048,8 +2082,9 @@ function billingReportCard(ctx) {
           { key: 'gemini', label: t('Gemini'), align: 'num', render: (u) => usd(u.gemini), value: (u) => u.gemini },
           { key: 'other', label: t('Claude and other models'), align: 'num', render: (u) => usd(u.other), value: (u) => u.other },
           { key: 'credit', label: t('Free credit'), align: 'num', render: (u) => (state.credit ? usd(u.credit) : h('span', { class: 'text-muted' }, DASH)), value: (u) => (state.credit ? u.credit : null) },
-          { key: 'chargeable', label: state.credit ? t('Amount to charge') : t('Cost'), align: 'num', render: (u) => h('span', { class: 'fw-600', title: u.costPartial ? t('Some models have no unit price') : null }, usd(amount(u)), u.costPartial ? ' *' : ''), value: (u) => amount(u) },
+          { key: 'chargeable', label: state.credit ? t('Amount to charge') : t('Cost'), align: 'num', render: (u) => withMetering(h('span', { class: 'fw-600', title: u.costPartial ? t('Some models have no unit price') : null }, usd(amount(u)), u.costPartial ? ' *' : ''), u), value: (u) => amount(u) },
           { key: 'budget', label: t('Paid budget'), align: 'num', render: (u) => budgetText(u.budget), value: (u) => u.budget, csv: (u) => (isNum(u.budget) ? u.budget : '') },
+          ...meteringColumns(rows, { exportOnly: true }),
         ] : [
           { key: 'email', label: t('User'), render: (u) => userCell(u.email) },
           {
@@ -2061,9 +2096,10 @@ function billingReportCard(ctx) {
           { key: 'promptTokens', label: t('Input tokens'), align: 'num', format: fmt.compact, csv: (u) => u.promptTokens },
           { key: 'cachedTokens', label: t('From cache'), align: 'num', format: fmt.compact, csv: (u) => u.cachedTokens },
           { key: 'outputTokens', label: t('Output tokens'), align: 'num', format: fmt.compact, csv: (u) => u.outputTokens },
-          { key: 'cost', label: t('Cost'), align: 'num', render: (u) => h('span', { title: u.costPartial ? t('Some models have no unit price') : null }, money(u.cost, ccy), u.costPartial ? ' *' : ''), value: (u) => u.cost },
+          { key: 'cost', label: t('Cost'), align: 'num', render: (u) => withMetering(h('span', { title: u.costPartial ? t('Some models have no unit price') : null }, money(u.cost, ccy), u.costPartial ? ' *' : ''), u), value: (u) => u.cost },
           { key: 'credit', label: t('Credit'), align: 'num', render: (u) => (state.credit ? money(u.credit, ccy) : h('span', { class: 'text-muted' }, DASH)), value: (u) => (state.credit ? u.credit : null) },
           { key: 'chargeable', label: state.credit ? t('Amount to charge') : t('Cost'), align: 'num', render: (u) => h('span', { class: 'fw-600' }, money(amount(u), ccy)), value: (u) => amount(u) },
+          ...meteringColumns(rows, { exportOnly: true }),
         ],
         rows, pageSize: 10, searchable: rows.length > 10, exportName: `antigravity-usage-${ym}`,
         initialSort: { key: 'chargeable', dir: 'desc' },
@@ -2075,7 +2111,8 @@ function billingReportCard(ctx) {
       h('div', { class: 'row wrap' },
         h('span', { class: 'fw-600' }, t('Total {v}', { v: money(state.credit ? totals.chargeable : totals.cost, ccy) })),
         h('span', { class: 'text-muted' }, t('{n} people \u00b7 {month} ({tz})', { n: fmt.int(rows.length), month: r.month || state.month, tz: r.timezone || '' })),
-        r.complete === false ? badge(t('Month in progress'), 'warning', { size: 'sm' }) : null),
+        r.complete === false ? badge(t('Month in progress'), 'warning', { size: 'sm' }) : null,
+        costBasisBadge(r.costBasis), meteringLine(totals)),
       h('p', { class: 'muted' }, t('Tokens are what Google logged for each call (businessaicode.googleapis.com/inference_response). Cost = tokens x unit price of each model; prompt tokens served from cache use the cache price. Google bills the project, not people, so this is how the project\'s usage is divided between people.')),
       creditCaps
         ? h('p', { class: 'muted' }, t('Free credit: {w} per person per week ({m} a month / 4), for Gemini models only; unused credit does not carry over. Claude is always paid. Amount to charge = Claude + Gemini beyond the weekly free share. Google bills the project and applies the credit as a shared pool, so the invoice can be lower than the sum.', { w: usd(r.creditPerWeek), m: usd(r.creditPerUserMonthUsd) }))
@@ -2163,7 +2200,7 @@ async function runEnforce(ctx, s, dry, btn, hooks) {
   }
   setBusy(btn, true, dry ? t('Simulating') : t('Applying'));
   try {
-    const res = await api.post('/api/v1/governance/antigravity/enforce', dry ? { dryRun: true } : {});
+    const res = await patiently(api.post('/api/v1/governance/antigravity/enforce', dry ? { dryRun: true } : {}));
     setBusy(btn, false);
     const r = res.data || {};
     // With an enforcement job the request only starts an execution; the job applies the changes.
@@ -2498,7 +2535,7 @@ async function runEnableVertexLogging(ctx, btn, projects, onDone) {
   if (!requireAdmin(t('Enable Vertex logging'))) return;
   setBusy(btn, true, t('Enabling'));
   try {
-    const res = await api.post('/api/v1/governance/antigravity/vertex-logging/enable', { projects });
+    const res = await patiently(api.post('/api/v1/governance/antigravity/vertex-logging/enable', { projects }));
     const d = (res && res.data) || {};
     const results = Array.isArray(d.results) ? d.results : [];
     const okCount = (d.enabledCount || 0) + (d.alreadyEnabledCount || 0);
@@ -2518,7 +2555,7 @@ async function runEnableVertexLogging(ctx, btn, projects, onDone) {
       openVertexLoggingFixModal(ctx, failed, onDone);
     }
   } catch (err) {
-    toast({ title: t('Could not enable Vertex logging'), text: errorText(err), tone: 'danger', timeout: 8000 });
+    toast(writeErrorToast(err, t('Could not enable Vertex logging'), { timeout: 8000 }));
   } finally {
     setBusy(btn, false);
   }
@@ -2740,6 +2777,7 @@ function renderEnforcementStatus(ctx, host, e, warnings, fallbackRealtime = null
   }
   append(host, [
     warningsNotice(warnings),
+    externalChangeBanner(e.externalDenyChanges),
     h('div', { class: 'stack' },
       h('div', { class: 'enf-grid' },
         enfItem(t('Enforcement method'), backendLabel(backend), backendSub(backend)),
@@ -2756,6 +2794,28 @@ function renderEnforcementStatus(ctx, host, e, warnings, fallbackRealtime = null
       denySection(e),
       spendCapSection(e.spendCaps)),
   ]);
+}
+
+/**
+ * Suspensions that were in force had disappeared from the deny policy: something outside the Caps API changed it.
+ * attachments is a number for readers who may not see project ids.
+ */
+export function externalChangeBanner(c) {
+  if (!c || !c.lastSeenAt) return null;
+  const names = Array.isArray(c.attachments) ? c.attachments : [];
+  const el = banner({
+    tone: 'danger',
+    title: t('The deny policy was changed outside this Caps API'),
+    text: h('div', { class: 'stack-sm' },
+      h('span', null, t('Suspensions of {n} people or service accounts were missing at {p} attachment points, first {first}, last {last}. Enforcement runs apply them again, but until then access was open.', {
+        n: fmt.int(c.people), p: fmt.int(names.length || c.attachments), first: fmt.dateTime(c.firstSeenAt), last: fmt.dateTime(c.lastSeenAt),
+      })),
+      h('span', null, t('Usually a second Caps API manages the same project with the same deny policy ID. Exclude the project from one of them, or set a different DENY_POLICY_ID for each.')),
+      names.length ? h('div', { class: 'chips' }, names.map((a) => h('span', { class: 'chip cell-mono' }, a))) : null,
+      h('span', { class: 'muted' }, t('This notice disappears 24 hours after the last time it was seen.'))),
+  });
+  el.setAttribute('data-testid', 'external-deny-changes');
+  return el;
 }
 
 /** Method, attachment points with their capacity, the enforcement job and project spend caps (GET .../enforcement). */
@@ -3533,6 +3593,7 @@ async function editCreditPolicy(ctx, policy) {
   const timeIn = textInput({ value: state.at, attrs: { placeholder: '00:00', maxlength: 5, inputmode: 'numeric' } });
   const tokenIn = textInput({ value: isNum(policy.tokenCap) ? String(policy.tokenCap) : '0', type: 'number', attrs: { min: 0, step: 1000 } });
   const reqIn = textInput({ value: isNum(policy.requestCap) ? String(policy.requestCap) : '0', type: 'number', attrs: { min: 0, step: 10 } });
+  const groupFields = groupWarningFields(policy, policy.features || {});
   const how = h('ul', { class: 'muted stack-sm' },
     h('li', null, t('Each person can use the weekly free credit for Gemini models. Claude is always paid.')),
     h('li', null, t('Paid usage counts against the monthly paid budget. While budget is left, nobody is stopped.')),
@@ -3582,6 +3643,7 @@ async function editCreditPolicy(ctx, policy) {
       h('div', { class: 'field-row' },
         field({ label: t('Token cap per user per week'), help: t('Optional. 0 disables it.'), control: tokenIn }),
         field({ label: t('Request cap per user per week'), help: t('Optional. 0 disables it.'), control: reqIn })),
+      groupFields ? groupFields.el : null,
       field({ label: t('How it works'), control: how }),
       field({ label: t('Token prices'), control: priceInfoBlock(policy.pricing || {}, 'USD') }),
       err]),
@@ -3613,7 +3675,9 @@ async function editCreditPolicy(ctx, policy) {
       reset_timezone: state.tz, reset_weekday: state.weekday, reset_time: at, token_cap: tc, request_cap: rc,
     };
     if (toggleSupported) values.exclude_included_quota = state.excludeIncludedQuota;
-    await savePolicy(ctx, m, save, err, values);
+    const extra = groupFields ? groupFields.read() : { values: {} };
+    if (extra.error) { err.textContent = extra.error; return; }
+    await savePolicy(ctx, m, save, err, { ...values, ...extra.values });
   });
 }
 
@@ -4148,6 +4212,7 @@ async function editPolicy(ctx, policy) {
     supported: toggleSupported,
     onChange: (v) => { state.excludeIncludedQuota = v; },
   });
+  const groupFields = groupWarningFields(policy, features);
   const priceInfo = priceInfoBlock(pricing, ccyOf(policy));
   const err = h('div', { class: 'field-error' });
   const save = button({ label: t('Save policy'), variant: 'primary' });
@@ -4221,6 +4286,7 @@ async function editPolicy(ctx, policy) {
         title: t('Services'),
         children: [policyServicesField(policy, features, state)],
       }),
+      groupFields ? polSection({ iconName: 'users', title: t('Groups and warnings'), children: [groupFields.el] }) : null,
       polSection({
         iconName: 'layers',
         title: t('Billing & project scope'),
@@ -4253,8 +4319,10 @@ async function editPolicy(ctx, policy) {
     const rc = Number(reqIn.value);
     if (!Number.isInteger(tc) || tc < 0 || !Number.isInteger(rc) || rc < 0) { err.textContent = t('Caps must be whole numbers of zero or more.'); return; }
     if (!cost.valid()) { err.textContent = t('The cost cap must be a number of zero or more.'); return; }
-    const at = String(timeIn.value || '').trim();
-    if (!/^([01][0-9]|2[0-3]):[0-5][0-9]$/.test(at)) { err.textContent = t('Enter the reset time as HH:MM, for example 09:00.'); return; }
+    const needsTime = state.window === 'calendar' && state.period !== 'all' && state.period !== 'wtu_cycle';
+    const rawAt = String(timeIn.value || '').trim();
+    const at = needsTime ? rawAt : (/^([01][0-9]|2[0-3]):[0-5][0-9]$/.test(rawAt) ? rawAt : (policy.resetTime || '00:00'));
+    if (needsTime && !/^([01][0-9]|2[0-3]):[0-5][0-9]$/.test(at)) { err.textContent = t('Enter the reset time as HH:MM, for example 09:00.'); return; }
     const cDays = Number(cycleDaysIn.value);
     if (state.period === 'custom' && (!Number.isInteger(cDays) || cDays < 1 || cDays > 92)) {
       err.textContent = t('Enter a cycle length from 1 to 92 days.');
@@ -4288,7 +4356,9 @@ async function editPolicy(ctx, policy) {
       Object.entries(SERVICE_SETTING).forEach(([service, key]) => { values[key] = state.services.includes(service); });
       if (features.serviceAccountCaps) values.service_account_caps = state.accounts;
     }
-    await savePolicy(ctx, m, save, err, values);
+    const extra = groupFields ? groupFields.read() : { values: {} };
+    if (extra.error) { err.textContent = extra.error; return; }
+    await savePolicy(ctx, m, save, err, { ...values, ...extra.values });
   });
 }
 
@@ -4388,7 +4458,7 @@ async function editPersonCap(ctx, s, user) {
     h('summary', null, t('Per-project caps & scope (optional)')),
     h('div', { class: 'stack' },
       field({ label: t('Multi-project scope'), control: capScopeSel }),
-      field({ label: t('Per-project cap overrides'), help: t('Limit this person\'s spend or tokens within specific projects.'), control: projCapsEd })));
+      field({ label: t('Per-project cap overrides'), help: t('Limit this person\'s spend or tokens within specific projects.'), control: projCapsEd.el })));
   const fineSupported = Boolean(((s && s.features) || (policy && policy.features) || {}).ruleActions);
   const fine = fineSupported ? personFineFields(rule, { currency: ccy, metered: policy.meteredServices || [] }) : null;
   const err = h('div', { class: 'field-error' });
@@ -4421,10 +4491,13 @@ async function editPersonCap(ctx, s, user) {
     const amount = picker.read();
     setBusy(save, true, t('Saving'));
     try {
-      const keepOther = isLimit && (isNum(rule.tokenCap) || isNum(rule.requestCap));
-      const hasFineCaps = Boolean(fineVal && fineVal.serviceCaps);
+      const hasStoredFine = Boolean(isLimit && !fineVal && (rule.onLimit || (Array.isArray(rule.meteredServices) && rule.meteredServices.length > 0)));
+      const keepOther = isLimit && (isNum(rule.tokenCap) || isNum(rule.requestCap) || hasStoredFine);
+      const hasFineCaps = Boolean(fineVal && (fineVal.serviceCaps || fineVal.onLimit || (Array.isArray(fineVal.meteredServices) && fineVal.meteredServices.length > 0)));
+      const hasScope = Boolean(capScopeVal);
+      const hasRule = amount !== null || keepOther || Boolean(pCapsRes.value) || hasFineCaps || hasScope;
       let res = null;
-      if (amount === null && !keepOther && !pCapsRes.value && !hasFineCaps) {
+      if (!hasRule) {
         if (isLimit) res = await postConfirmed('/api/v1/governance/antigravity/exceptions/delete', { email: user.email });
       } else {
         const body = {
@@ -4440,14 +4513,21 @@ async function editPersonCap(ctx, s, user) {
         }
         res = await postConfirmed('/api/v1/governance/antigravity/exceptions', body);
       }
-      if (!res && (amount !== null || keepOther || pCapsRes.value || hasFineCaps || isLimit)) { setBusy(save, false); return; }   // cancelled
+      if (!res && (hasRule || isLimit)) { setBusy(save, false); return; }   // cancelled
       const run = res && res.data && res.data.run;
-      const baseText = amount === null && !pCapsRes.value && !hasFineCaps
+      const fineSummary = fineVal && fineVal.serviceCaps
+        ? serviceNames(Object.keys(fineVal.serviceCaps))
+        : (fineVal && fineVal.onLimit
+          ? t(ON_LIMIT_LABELS[fineVal.onLimit] || String(fineVal.onLimit))
+          : (fineVal && Array.isArray(fineVal.meteredServices) && fineVal.meteredServices.length
+            ? serviceNames(fineVal.meteredServices)
+            : (capScopeVal ? capScopeLabel(capScopeVal) : '')));
+      const baseText = amount === null && !pCapsRes.value && !hasFineCaps && !hasScope
         ? t('{email} uses the default cap.', { email: user.email })
         : (amount === null
           ? (pCapsRes.value
             ? t('{email}: {n} project caps', { email: user.email, n: Object.keys(pCapsRes.value || {}).length })
-            : `${user.email} \u00b7 ${serviceNames(Object.keys((fineVal && fineVal.serviceCaps) || {}))}`)
+            : (fineSummary ? `${user.email} \u00b7 ${fineSummary}` : user.email))
           : t('{email}: {v}', { email: user.email, v: amount ? fmt.currency(amount, ccy) : t('no cost cap') }));
       const runNote = enforcementRunNote(run);
       toast({
@@ -4661,15 +4741,16 @@ function normalizeModelList(rawList) {
     if (!m || typeof m !== 'object') return;
     const id = String(m.model || m.id || m.name || '').trim();
     if (!id) return;
-    const prev = map.get(id) || { model: id, tokens: 0, requests: 0, cost: 0, hasCost: false };
+    const prev = map.get(id) || { model: id, tokens: 0, requests: 0, cost: 0, hasCost: false, rows: [] };
     prev.tokens += Number(m.tokens || m.totalTokens || 0);
     prev.requests += Number(m.requests || 0);
     const c = isNum(m.cost) ? m.cost : (isNum(m.spent) ? m.spent : (isNum(m.estimatedCost) ? m.estimatedCost : null));
     if (c !== null) { prev.cost += c; prev.hasCost = true; }
+    prev.rows.push(m);
     map.set(id, prev);
   });
   return [...map.values()]
-    .map((x) => ({ model: x.model, tokens: x.tokens, requests: x.requests, cost: x.hasCost ? x.cost : null }))
+    .map((x) => ({ model: x.model, tokens: x.tokens, requests: x.requests, cost: x.hasCost ? x.cost : null, ...sumMetering(x.rows) }))
     .sort((a, b) => ((isNum(b.cost) ? b.cost : -1) - (isNum(a.cost) ? a.cost : -1)) || (b.tokens - a.tokens));
 }
 
@@ -4706,7 +4787,8 @@ function drillModelBarsList(models, ccy, { emptyTitle = null, emptyBody = null }
         h('div', { class: 'ag-drill-bar-right' },
           h('span', { class: 'ag-drill-share' }, fmt.pct(share, 1)),
           h('span', { class: 'ag-drill-cost' }, isNum(m.cost) ? money(m.cost, ccy) : fmt.compact(m.tokens)))),
-      h('div', { class: 'ag-drill-bar-track' }, fill));
+      h('div', { class: 'ag-drill-bar-track' }, fill),
+      meteringLine(m));
     row.style.setProperty('--i', String(idx));
     return row;
   }));
@@ -4787,6 +4869,8 @@ function resolveGroupDrilldown(g, statusUsers = []) {
       requests,
       estimatedCost: cost,
       models,
+      // Of the same row as the tokens: a status row covers the cap period, which can be another range.
+      ...sumMetering([mu || u]),
       status: (mu && mu.status) || (d && d.status) || (u && u.state) || 'ELIGIBLE',
     };
   });
@@ -4814,7 +4898,7 @@ function openGroupMembersModal(ctx, g, ccy, statusUsers = []) {
       h('span', { class: 'ag-drill-stat-val' }, fmt.int(rows.length))),
     h('div', { class: 'ag-drill-stat' },
       h('span', { class: 'ag-drill-stat-label' }, t('Estimated cost')),
-      h('span', { class: 'ag-drill-stat-val' }, money(totalCost, ccy))),
+      h('span', { class: 'ag-drill-stat-val' }, money(totalCost, ccy)), meteringLine(sumMetering(rows))),
     h('div', { class: 'ag-drill-stat' },
       h('span', { class: 'ag-drill-stat-label' }, t('Tokens')),
       h('span', { class: 'ag-drill-stat-val' }, fmt.compact(totalTokens)),
@@ -4850,9 +4934,10 @@ function openGroupMembersModal(ctx, g, ccy, statusUsers = []) {
       },
       {
         key: 'estimatedCost', label: t('Estimated cost'), align: 'num',
-        render: (r) => (isNum(r.estimatedCost) ? h('span', { class: 'fw-600 tabular' }, money(r.estimatedCost, ccy)) : h('span', { class: 'text-muted' }, DASH)),
+        render: (r) => withMetering(isNum(r.estimatedCost) ? h('span', { class: 'fw-600 tabular' }, money(r.estimatedCost, ccy)) : h('span', { class: 'text-muted' }, DASH), r),
         value: (r) => (isNum(r.estimatedCost) ? r.estimatedCost : -1),
       },
+      ...meteringColumns(rows, { exportOnly: true }),
       {
         key: 'utilizationPct', label: t('Cap usage'), align: 'num',
         render: (r) => (isNum(r.utilizationPct) ? capUsageCell(r.utilizationPct / 100) : h('span', { class: 'text-muted' }, DASH)),
@@ -5093,7 +5178,7 @@ function groupsSection(ctx, s) {
         h('span', { class: 'agy-prec-label' }, t('Cap resolution order')),
         h('span', { class: ['agy-prec-step', 'user'] }, t('1. User exception')),
         h('span', { class: 'agy-prec-arrow', 'aria-hidden': 'true' }, '\u203a'),
-        h('span', { class: ['agy-prec-step', 'group'] }, t('2. Group cap (lowest priority # wins)')),
+        h('span', { class: ['agy-prec-step', 'group'] }, pol.groupResolution === 'strictest' ? t('2. Group cap (lowest cap of all groups)') : t('2. Group cap (lowest priority # wins)')),
         h('span', { class: 'agy-prec-arrow', 'aria-hidden': 'true' }, '\u203a'),
         h('span', { class: ['agy-prec-step', 'policy'] }, t('3. Global default policy'))),
       modeBadge);
@@ -5221,6 +5306,7 @@ function groupsSection(ctx, s) {
                 statusTags.length ? h('div', { class: 'row wrap' }, ...statusTags) : null,
                 costNode,
                 u ? h('span', { class: 'cell-sub' }, t('{tok} tokens \u00b7 {reqs} requests', { tok: fmt.compact(u.tokens), reqs: fmt.int(u.requests) })) : null,
+                meteringLine(g),
                 isNum(util) ? capUsageCell(util) : null);
             },
             value: (g) => {
@@ -5381,8 +5467,9 @@ async function toggleGroupBlock(ctx, group, onDone) {
             { key: 'source', label: t('Blocked by'), render: (u) => stillBlockedBy(u.source), value: (u) => u.source || '' },
             { key: 'when', label: t('When'), render: (u) => (u.when === 'next_run' ? t('At the next run') : t('Now')), value: (u) => u.when },
           ],
-          rows: still, pageSize: 10, searchable: still.length > 8, onRowClick: (u) => openUserDrawer(u.uid, { email: u.email, onChanged: onDone }),
+          rows: still, pageSize: 10, searchable: still.length > 8, onRowClick: (u) => u && u.uid && openUserDrawer(u.uid, { email: u.email, onChanged: onDone }),
         })]),
+        footer: (el, dialog) => append(el, [button({ label: t('Close'), variant: 'primary', onClick: () => dialog.close() })]),
       });
     }
     const recNote = reconciliationNote(res && res.data && res.data.reconciliation, res && res.data && res.data.run);
@@ -5447,6 +5534,9 @@ async function deleteGroupAction(ctx, group, onDone) {
 
 async function openGroupModal(ctx, s, { existing = null, prefill = null, policy = null, iamGroups = [], onSaved = null } = {}) {
   const pol = policy || (s && s.policy) || {};
+  const prioHelp = pol.groupResolution === 'strictest'
+    ? t('The lowest cap of all groups applies now, so this number does not change which cap a person gets.')
+    : t('Lower number = higher precedence over other groups.');
   const ccy = pol.currency || ccyOf(pol);
   const allUsers = [...(Array.isArray(s && s.users) ? s.users : []), ...(Array.isArray(s && s.serviceAccounts) ? s.serviceAccounts : [])];
   const isInheritedIam = Boolean((existing && (existing.inherited || existing.googleGroup)) || (prefill && prefill.googleGroup));
@@ -5787,7 +5877,7 @@ async function openGroupModal(ctx, s, { existing = null, prefill = null, policy 
 
   const modalBodyNodes = isInheritedIam ? [
     inheritedCard,
-    field({ label: t('Priority (0–100,000)'), help: t('Lower number = higher precedence over other groups.'), control: h('div', { class: 'stack-sm' }, prioIn, prioPresets) }),
+    field({ label: t('Priority (0–100,000)'), help: prioHelp, control: h('div', { class: 'stack-sm' }, prioIn, prioPresets) }),
     h('fieldset', { class: 'period-fieldset' },
       h('legend', { class: 'field-label' }, t('Group cap policy')),
       h('div', { class: 'stack' },
@@ -5803,7 +5893,7 @@ async function openGroupModal(ctx, s, { existing = null, prefill = null, policy 
       field({ label: t('Group name'), control: nameIn }),
       field({ label: t('Group ID'), help: t('Lowercase letters, numbers, hyphens, dots, underscores.'), control: idIn })),
     h('div', { class: 'field-row' },
-      field({ label: t('Priority (0–100,000)'), help: t('Lower number = higher precedence over other groups.'), control: h('div', { class: 'stack-sm' }, prioIn, prioPresets) }),
+      field({ label: t('Priority (0–100,000)'), help: prioHelp, control: h('div', { class: 'stack-sm' }, prioIn, prioPresets) }),
       field({ label: t('Linked Google / IAM Group (optional)'), help: t('Auto-syncs membership via Cloud Identity when configured in Caps API.'), control: h('div', null, ggIn, ggDatalist) })),
     field({ label: t('Description'), control: descIn }),
     h('fieldset', { class: 'period-fieldset' },
@@ -5832,7 +5922,7 @@ async function openGroupModal(ctx, s, { existing = null, prefill = null, policy 
       : (isUpdate ? t('Edit group: {name}', { name: existing.name || existing.id }) : t('Create priority group')),
     subtitle: isInheritedIam
       ? t('Set priority and raise or lower caps vs. default for this inherited GCP IAM group.')
-      : t('Lower priority number wins when a user belongs to multiple groups. User-level exception rules always take highest precedence.'),
+      : (pol.groupResolution === 'strictest' ? t('The lowest cap of all groups of a person applies. User-level exception rules always take highest precedence.') : t('Lower priority number wins when a user belongs to multiple groups. User-level exception rules always take highest precedence.')),
     wide: true,
     body: (el) => append(el, modalBodyNodes),
     footer: (el) => append(el, [button({ label: t('Cancel'), onClick: () => m.close() }), saveBtn]),
@@ -6069,14 +6159,18 @@ async function openBulkCapModal(ctx, s, emails, onDone) {
         action: 'limit', emails, scope, costCap, tokenCap, requestCap, note: noteIn.value.trim(),
       });
       const results = (res.data && res.data.results) || [];
-      const done = results.filter((r) => r.status === 'applied').length;
-      const other = results.filter((r) => r.status !== 'applied');
+      const isUnk = (r) => Boolean(r && (r.status === 'unknown' || r.resultUnknown === true));
+      const done = results.filter((r) => r && r.status === 'applied').length;
+      const unknown = results.filter(isUnk);
+      const other = [...unknown, ...results.filter((r) => r && r.status !== 'applied' && !isUnk(r))];
       const run = res.data && res.data.run;
       toast({
-        title: t('Bulk cap applied to {n} users', { n: fmt.int(done) }),
+        title: unknown.length
+          ? t('Bulk cap: {n} applied, {u} unknown', { n: fmt.int(done), u: fmt.int(unknown.length) })
+          : t('Bulk cap applied to {n} users', { n: fmt.int(done) }),
         text: [enforcementRunNote(run), ...other.map((r) => `${r.email}: ${serverText(r.message)}`)].filter(Boolean).join(' ') || null,
         tone: other.length ? 'warning' : 'success',
-        timeout: other.length ? 9000 : 5000,
+        timeout: unknown.length ? 12000 : (other.length ? 9000 : 5000),
       });
       scheduleJobRefresh(ctx, run);
       m.close();
@@ -6108,14 +6202,18 @@ async function runBulkSimpleAction(ctx, s, emails, action, onDone) {
   try {
     const res = await postAction('/api/v1/governance/antigravity/bulk-action', { action, emails });
     const results = (res.data && res.data.results) || [];
-    const done = results.filter((r) => r.status === 'applied').length;
-    const other = results.filter((r) => r.status !== 'applied');
+    const isUnk = (r) => Boolean(r && (r.status === 'unknown' || r.resultUnknown === true));
+    const done = results.filter((r) => r && r.status === 'applied').length;
+    const unknown = results.filter(isUnk);
+    const other = [...unknown, ...results.filter((r) => r && r.status !== 'applied' && !isUnk(r))];
     const run = res.data && res.data.run;
     toast({
-      title: t('Bulk action completed ({n}/{total})', { n: fmt.int(done), total: fmt.int(results.length) }),
+      title: unknown.length
+        ? t('Bulk action: {n} applied, {u} unknown', { n: fmt.int(done), u: fmt.int(unknown.length) })
+        : t('Bulk action completed ({n}/{total})', { n: fmt.int(done), total: fmt.int(results.length) }),
       text: [enforcementRunNote(run), ...other.map((r) => `${r.email}: ${serverText(r.message)}`)].filter(Boolean).join(' ') || null,
       tone: other.length ? 'warning' : 'success',
-      timeout: other.length ? 9000 : 5000,
+      timeout: unknown.length ? 12000 : (other.length ? 9000 : 5000),
     });
     scheduleJobRefresh(ctx, run);
     if (onDone) onDone();
@@ -6540,6 +6638,8 @@ function normalizeProjectCapItem(raw, defaultCcy) {
     spent,
     tokens: isNum(p.tokens) ? p.tokens : null,
     requests: isNum(p.requests) ? p.requests : null,
+    failedRequests: isNum(p.failedRequests) ? p.failedRequests : null,
+    providerMetering: p.providerMetering || null,
     utilizationPct: pct,
     state,
     paused,
@@ -6548,6 +6648,7 @@ function normalizeProjectCapItem(raw, defaultCcy) {
     action: hasCap ? (p.action || 'hard_cap') : null,
     currency: p.currency || defaultCcy || 'USD',
     spentCurrency: p.spentCurrency || null,
+    spentInCapCurrency: isNum(p.spentInCapCurrency) ? p.spentInCapCurrency : null,
     services,
     topModels,
     users,
@@ -6609,6 +6710,7 @@ function resolveProjectDrilldown(p, s, singleProject = false) {
         cost,
         groups: groupNames,
         models,
+        ...sumMetering([u]),
       };
     }).filter((u) => u.email);
   } else if (matchedFallbackUsers.length) {
@@ -6622,6 +6724,7 @@ function resolveProjectDrilldown(p, s, singleProject = false) {
         cost: isNum(su.estimatedCost) ? su.estimatedCost : 0,
         groups: groupNames,
         models: normalizeModelList(su.byModel || []),
+        ...sumMetering([su]),
       };
     });
   }
@@ -6649,6 +6752,7 @@ function resolveProjectDrilldown(p, s, singleProject = false) {
           tokens: Number((gu && gu.tokens) || 0),
           requests: Number((gu && gu.requests) || 0),
           models: normalizeModelList((gu && (gu.models || gu.byModel)) || []),
+          ...sumMetering([gu]),
         };
       }).filter((gu) => gu.email).sort((a, b) => (b.spent - a.spent) || (b.tokens - a.tokens));
       const gSpent = isNum(g.spent) ? g.spent : (isNum(g.cost) ? g.cost : gUsers.reduce((acc, u) => acc + (u.spent || 0), 0));
@@ -6660,6 +6764,7 @@ function resolveProjectDrilldown(p, s, singleProject = false) {
         spent: gSpent,
         tokens: gTokens,
         users: gUsers,
+        ...sumMetering(gUsers),
       };
     }).filter((g) => g.groupName);
   } else if (users.length) {
@@ -6673,10 +6778,10 @@ function resolveProjectDrilldown(p, s, singleProject = false) {
         acc.memberCount += 1;
         acc.spent += u.cost || 0;
         acc.tokens += u.tokens || 0;
-        acc.users.push({ uid: u.uid, email: u.email, spent: u.cost || 0, tokens: u.tokens || 0, requests: u.requests || 0, models: u.models || [] });
+        acc.users.push({ uid: u.uid, email: u.email, spent: u.cost || 0, tokens: u.tokens || 0, requests: u.requests || 0, models: u.models || [], ...sumMetering([u]) });
       });
     });
-    groups = [...byGrp.values()];
+    groups = [...byGrp.values()].map((g) => ({ ...g, ...sumMetering(g.users) }));
   }
   groups.sort((a, b) => (b.spent - a.spent) || (b.tokens - a.tokens));
 
@@ -6733,7 +6838,7 @@ function openProjectDrilldownModal(ctx, p, ccy, s, activeRange = null, singlePro
     h('div', { class: 'ag-drill-summary' },
       h('div', { class: 'ag-drill-stat' },
         h('span', { class: 'ag-drill-stat-label' }, activeRange ? t('Spend in range') : t('Spent this month')),
-        h('span', { class: 'ag-drill-stat-val' }, fmt.currency(shownSpent, ccy))),
+        h('span', { class: 'ag-drill-stat-val' }, fmt.currency(shownSpent, ccy)), meteringLine(p)),
       h('div', { class: 'ag-drill-stat' },
         h('span', { class: 'ag-drill-stat-label' }, t('Monthly hard cap')),
         h('span', { class: ['ag-drill-stat-val', p.hasCap ? '' : 'muted'] }, p.hasCap && isNum(p.amount) ? fmt.currency(p.amount, ccy) : t('Uncapped'))),
@@ -6786,7 +6891,7 @@ function openProjectDrilldownModal(ctx, p, ccy, s, activeRange = null, singlePro
           h('div', { class: 'ag-drill-group-metrics' },
             share !== null ? h('span', { class: 'ag-drill-share' }, fmt.pct(share, 1)) : null,
             g.tokens > 0 ? h('span', { class: 'cell-sub tabular' }, t('{n} tokens', { n: fmt.compact(g.tokens) })) : null,
-            h('span', { class: 'fw-600 tabular' }, money(g.spent || 0, ccy)),
+            withMetering(h('span', { class: 'fw-600 tabular' }, money(g.spent || 0, ccy)), g),
             h('span', { class: 'ag-drill-chev', 'aria-hidden': 'true' }, icon('chevron-down', { size: 14 })))),
         h('div', { class: 'ag-drill-group-body' },
           gUsers.length ? h('div', { class: 'ag-drill-member-list' }, gUsers.map((gu) => h('button', {
@@ -6799,7 +6904,7 @@ function openProjectDrilldownModal(ctx, p, ccy, s, activeRange = null, singlePro
             gu.models && gu.models.length ? compactModelPills(gu.models, ccy, 3) : null),
           h('div', { class: 'ag-drill-member-right' },
             gu.tokens > 0 ? h('span', { class: 'cell-sub tabular' }, fmt.compact(gu.tokens)) : null,
-            h('span', { class: 'fw-600 tabular' }, money(gu.spent || 0, ccy))))))
+            withMetering(h('span', { class: 'fw-600 tabular' }, money(gu.spent || 0, ccy)), gu)))))
             : h('p', { class: 'muted' }, t('No active member details available for this group.'))));
       return detailsEl;
     }));
@@ -6837,9 +6942,10 @@ function openProjectDrilldownModal(ctx, p, ccy, s, activeRange = null, singlePro
         },
         {
           key: 'cost', label: t('Estimated cost'), align: 'num',
-          render: (u) => h('span', { class: 'fw-600 tabular' }, money(u.cost || 0, ccy)),
+          render: (u) => withMetering(h('span', { class: 'fw-600 tabular' }, money(u.cost || 0, ccy)), u),
           value: (u) => u.cost || 0,
         },
+        ...meteringColumns(users, { exportOnly: true }),
         {
           key: 'share', label: t('Cost share'), align: 'num',
           render: (u) => costShareCell(totCost > 0 ? (u.cost || 0) / totCost : null),
@@ -7116,13 +7222,14 @@ function projectCapsTabSection(ctx, s) {
       const order = { paused: 0, provisioning: 1, warning: 2, active: 3, uncapped: 4 };
       const sorted = [...items].sort((a, b) => (((a.state in order) ? order[a.state] : 5) - ((b.state in order) ? order[b.state] : 5)) || (b.utilizationPct - a.utilizationPct));
       gridEl = h('div', { class: 'ag-pcard-grid' }, sorted.map((p, i) => {
-        const pCcy = p.currency || ccy;
-        const pSpentCcy = p.spentCurrency || pCcy;
+        const pCcy = String(p.currency || ccy).toUpperCase();
+        const pSpentCcy = String(p.spentCurrency || pCcy).toUpperCase();
         const isPaused = p.paused || p.state === 'paused';
         const isProv = p.state === 'provisioning';
         const pct = p.hasCap && isNum(p.amount) ? p.utilizationPct : 0;
         const tone = isProv ? 'info' : (isPaused || pct >= 100 ? 'danger' : (pct >= 80 ? 'warn' : (p.hasCap ? 'emerald' : 'neutral')));
-        const remaining = p.hasCap && isNum(p.amount) ? Math.max(0, p.amount - p.spent) : null;
+        const spentInCapCcy = pCcy === pSpentCcy ? p.spent : (isNum(p.spentInCapCurrency) ? p.spentInCapCurrency : null);
+        const remaining = p.hasCap && isNum(p.amount) && isNum(spentInCapCcy) ? Math.max(0, p.amount - spentInCapCcy) : null;
         const drill = resolveProjectDrilldown(p, s, singleProject);
         const openDetails = () => openProjectDrilldownModal(ctx, p, pCcy, s, activeRng, singleProject);
 
@@ -7263,8 +7370,12 @@ function openProjectCapModal(ctx, proj, defaultCcy, onDone, { accountChoice = fa
     placeholder: '100',
     attrs: { min: 0.01, step: 'any' },
   });
+  const baseCurrencies = ['USD', 'KRW', 'EUR', 'JPY'];
+  const ccyUpper = String(currency || 'USD').trim().toUpperCase();
+  currency = ccyUpper;
+  const currencyChoices = baseCurrencies.includes(ccyUpper) ? baseCurrencies : [ccyUpper, ...baseCurrencies];
   const ccySel = selectInput(
-    ['USD', 'KRW', 'EUR', 'JPY'].map((c) => ({ value: c, label: c })),
+    currencyChoices.map((c) => ({ value: c, label: c })),
     currency,
     (v) => { currency = v; },
     { 'aria-label': t('Currency') },
@@ -7316,7 +7427,7 @@ function openProjectCapModal(ctx, proj, defaultCcy, onDone, { accountChoice = fa
       h('div', { class: 'field-row' },
         field({ label: t('Monthly hard cap'), control: amtIn }),
         field({ label: t('Currency'), control: ccySel })),
-      field({ label: t('Protected AI services'), control: svcGrid, hint: t('Select the AI APIs blocked if this project hits its monthly hard cap.') }),
+      field({ label: t('Protected AI services'), control: svcGrid, help: t('Select the AI APIs blocked if this project hits its monthly hard cap.') }),
       accountChoice ? field({ label: t('Service accounts when the cap is reached'), control: h('div', { class: 'stack-sm' }, h('div', { class: 'wb-pick-list', role: 'radiogroup', 'aria-label': t('Service accounts when the cap is reached') }, accountRadios), accountsHost) }) : null,
       err,
     ]),

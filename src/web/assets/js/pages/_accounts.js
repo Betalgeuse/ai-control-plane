@@ -17,7 +17,7 @@ import {
   badge, banner, button, confirmDialog, dataTable, field, kv, openModal, requireAdmin, segmented, selectInput, setBusy,
   switchInput, textInput, toast, userCell,
 } from '../core/components.js';
-import { errorText, serverText, writeErrorToast } from '../core/messages.js';
+import { errorText, isUnknownResult, serverText, writeErrorToast } from '../core/messages.js';
 
 export const SERVICE_LABELS = {
   antigravity: 'Antigravity',
@@ -137,7 +137,7 @@ export function identityBadges(row) {
     badge(t('Service account'), 'info', { size: 'sm' }),
     row.protected ? h('span', { class: 'badge sm neutral', title: protectedReason(row.protectedReason), 'data-testid': 'protected-badge' },
       icon('lock', { size: 11 }), t('Protected')) : null,
-    row.onLimit && !row.protected ? badge(t(ON_LIMIT_LABELS[row.onLimit]), row.onLimit === 'block' ? 'warning' : 'neutral', { size: 'sm', title: t(ON_LIMIT_HELP[row.onLimit]) }) : null,
+    row.onLimit && !row.protected ? badge(t(ON_LIMIT_LABELS[row.onLimit] || String(row.onLimit)), row.onLimit === 'block' ? 'warning' : 'neutral', { size: 'sm', title: ON_LIMIT_HELP[row.onLimit] ? t(ON_LIMIT_HELP[row.onLimit]) : null }) : null,
   ].filter(Boolean);
 }
 
@@ -261,6 +261,7 @@ function confirmImpact(p, { intro, title }) {
       onClose: () => finish(false),
     });
     m.dialog.setAttribute('data-testid', 'policy-impact');
+    if (typed) setTimeout(() => typed.focus(), 30);
     cancel.addEventListener('click', () => m.close());
     save.addEventListener('click', () => { finish(true); m.close(); });
   });
@@ -346,8 +347,15 @@ export function postConfirmed(path, body) {
 
 const waiting = new Map();
 
+/** Writes an inline modal error, using warning styling when a write timed out with an unknown result. */
+export function showInlineWriteError(el, err) {
+  const unknown = isUnknownResult(err);
+  el.className = unknown ? 'field-warning' : 'field-error';
+  el.textContent = unknown ? `${t('Result unknown')}: ${errorText(err)}` : errorText(err);
+}
+
 /** Says why it takes long when an answer needs more than a few seconds. */
-async function patiently(request) {
+export async function patiently(request) {
   let note = null;
   const timer = setTimeout(() => {
     note = toast({ title: t('Still working'), text: t('Google Cloud access policies are being read. This can take a few minutes. Keep this page open.'), tone: 'info', timeout: 180000 });
@@ -379,7 +387,9 @@ async function sendConfirmed(path, body) {
           details: accountFacts(err.details), confirmLabel: t('Block anyway'), tone: 'danger', requireText: 'BLOCK',
         });
         if (!ok) return null;
-        sent = { ...sent, confirmServiceAccountImpact: true };
+        // The confirmed request is another request for the Caps API, so it needs an idempotency key of its own.
+        const key = sent.idempotencyKey && !sent.confirmServiceAccountImpact ? { idempotencyKey: `${sent.idempotencyKey}-c` } : {};
+        sent = { ...sent, ...key, confirmServiceAccountImpact: true };
       } else {
         throw err;
       }
@@ -495,6 +505,7 @@ export function editAccountCap(row, { currency = 'USD', projects = [], metered =
   });
   m.dialog.setAttribute('data-testid', 'account-cap');
   save.addEventListener('click', async () => {
+    err.className = 'field-error';
     err.textContent = '';
     const total = { costCap: readAmount(cost), tokenCap: readAmount(tokens, true), requestCap: readAmount(requests, true) };
     const amounts = Object.fromEntries(SERVICE_KEYS.map((s) => [s, readAmount(perService[s])]));
@@ -512,6 +523,7 @@ export function editAccountCap(row, { currency = 'USD', projects = [], metered =
     const missing = Object.keys(serviceCaps).filter((s) => !state.services.includes(s));
     if (missing.length) { err.textContent = t('Select {services} as well, or clear its amount.', { services: serviceNames(missing) }); return; }
     setBusy(save, true, t('Saving'));
+    err.className = 'field-error';
     try {
       const res = await postConfirmed(EXCEPTIONS_PATH, {
         email: row.email, type: 'limit', scope: 'permanent', ...total, onLimit: state.action, meteredServices: state.services,
@@ -524,7 +536,7 @@ export function editAccountCap(row, { currency = 'USD', projects = [], metered =
       if (onSaved) onSaved();
     } catch (e) {
       setBusy(save, false);
-      err.textContent = errorText(e);
+      showInlineWriteError(err, e);
     }
   });
   return m;
@@ -546,6 +558,8 @@ export async function blockAccount(row, { projects = [], onDone = null } = {}) {
     footer: (el) => append(el, [button({ label: t('Cancel'), onClick: () => m.close() }), go]),
   });
   go.addEventListener('click', async () => {
+    err.className = 'field-error';
+    err.textContent = '';
     if (!services.length) { err.textContent = t('Select at least one service.'); return; }
     setBusy(go, true, t('Checking'));
     try {
@@ -557,7 +571,7 @@ export async function blockAccount(row, { projects = [], onDone = null } = {}) {
       if (onDone) onDone();
     } catch (e) {
       setBusy(go, false);
-      err.textContent = errorText(e);
+      showInlineWriteError(err, e);
     }
   });
 }
@@ -658,6 +672,7 @@ export function editPersonCapModal(row, { currency = 'USD', projects = [], meter
   });
   m.dialog.setAttribute('data-testid', 'person-cap');
   save.addEventListener('click', async () => {
+    err.className = 'field-error';
     err.textContent = '';
     const total = { costCap: readAmount(cost), tokenCap: readAmount(tokens, true), requestCap: readAmount(requests, true) };
     const f = fine.read();
@@ -676,6 +691,7 @@ export function editPersonCapModal(row, { currency = 'USD', projects = [], meter
     try {
       const res = await postConfirmed(EXCEPTIONS_PATH, {
         email: row.email, type: 'limit', scope: 'permanent', ...total,
+        ...(rule.capScope ? { capScope: rule.capScope } : {}),
         onLimit: f.onLimit, meteredServices: f.meteredServices, serviceCaps: f.serviceCaps, projectCaps: pr.value,
         until: until.value ? `${until.value}T23:59:59Z` : null, note: rule.note || t('Individual cost cap'),
       });
@@ -689,7 +705,7 @@ export function editPersonCapModal(row, { currency = 'USD', projects = [], meter
       if (onSaved) onSaved();
     } catch (e) {
       setBusy(save, false);
-      err.textContent = errorText(e);
+      showInlineWriteError(err, e);
     }
   });
   return m;
@@ -717,6 +733,53 @@ export async function unblockAccount(row, { onDone = null } = {}) {
   }
 }
 
+const RESOLUTION_LABELS = { priority: 'The group with the best priority decides', strictest: 'The lowest cap of all groups applies' };
+const RESOLUTION_HELP = {
+  priority: 'Only the cap of the group with the lowest priority number counts. The caps of the other groups are ignored.',
+  strictest: 'For each limit (cost, tokens, requests) the lowest amount of all groups applies, and a block of any group blocks the person. An individual cap still comes first. This can suspend people who are under their cap today; the impact is shown before anything is saved.',
+};
+
+/** The warning levels in `text` ("75, 90"): sorted whole percentages, [] for the default, or null when invalid. */
+export function parseLevels(text) {
+  const parts = String(text || '').split(/[\s,;%]+/).filter(Boolean);
+  const list = [...new Set(parts.map(Number))].sort((a, b) => a - b);
+  return list.length <= 5 && list.every((n) => Number.isInteger(n) && n >= 1 && n <= 100) ? list : null;
+}
+
+/**
+ * Which cap applies to a person in several groups, and the warning levels people see. null when the Caps API has neither
+ * setting. read() gives {values} with only what changed (so nothing is pinned by accident), or {error}.
+ */
+export function groupWarningFields(policy, features) {
+  if (!features.groupResolution && !features.warningThresholds) return null;
+  const saved = policy.groupResolution || 'priority';
+  const levels = Array.isArray(policy.userWarningThresholds) ? policy.userWarningThresholds : [];
+  let resolution = saved;
+  const help = h('p', { class: 'cell-sub', role: 'status' }, t(RESOLUTION_HELP[resolution]));
+  const select = selectInput(Object.entries(RESOLUTION_LABELS).map(([value, label]) => ({ value, label: t(label) })), resolution,
+    (v) => { resolution = v; help.textContent = t(RESOLUTION_HELP[v]); }, { 'aria-label': t('People in several groups') });
+  const input = textInput({ value: levels.join(', '), placeholder: '75, 90', attrs: { inputmode: 'numeric', 'aria-label': t('Warning levels (%)') } });
+  const el = h('div', { class: 'stack' },
+    features.groupResolution ? field({ label: t('People in several groups'), control: h('div', { class: 'stack-sm' }, select, help) }) : null,
+    features.warningThresholds ? field({ label: t('Warning levels (%)'), help: t('Percent of a cap at which a person\u2019s quota status turns to a warning. Up to 5 whole numbers from 1 to 100. Empty = default. Warnings never suspend anyone.'), control: input }) : null);
+  const read = () => {
+    const values = {};
+    if (features.groupResolution && resolution !== saved) values.group_resolution = resolution;
+    if (features.warningThresholds) {
+      const next = parseLevels(input.value);
+      if (!next) return { error: t('Enter up to 5 warning levels as whole numbers from 1 to 100.') };
+      if (next.join() !== levels.join()) values.user_warning_thresholds = next;
+    }
+    return { values };
+  };
+  return { el, read };
+}
+
+/** One line for the policy card: how several group caps are combined. */
+export function resolutionText(policy) {
+  return t(RESOLUTION_LABELS[policy.groupResolution] || RESOLUTION_LABELS.priority);
+}
+
 /** Services and service account mode of the default policy, for the policy editor. */
 export function policyServicesField(policy, features, state) {
   const legacy = !features.policyPreview;
@@ -731,6 +794,7 @@ export function policyServicesField(policy, features, state) {
     onChange: (v) => { state.accounts = v ? 'inherit' : 'explicit_only'; },
   });
   return h('div', { class: 'stack' },
+    policy.capsUsageSource === 'logging' ? banner({ tone: 'info', text: t('The Caps API runs without BigQuery, so it has no Gemini Enterprise counts: a cap on Gemini Enterprise cannot be measured.') }) : null,
     field({ label: t('Services that count toward the caps and are denied when a cap is reached'), help: t('A person keeps the services that are not selected.'), control: checks }),
     features.serviceAccountCaps ? field({ label: t('Service accounts'), help: t('Off (recommended): the default caps only alert about service accounts. A cap set on one account can still block it.'), control: h('div', { class: 'row' }, inherit) }) : null);
 }

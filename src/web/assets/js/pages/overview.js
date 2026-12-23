@@ -107,7 +107,8 @@ function sectionHead(title, desc, extra) {
     extra || null);
 }
 
-function renderOverview(ctx, hosts, d, board) {
+function renderOverview(ctx, hosts, raw, board) {
+  const d = raw || {};
   const { kpiHost, restHost } = hosts;
   const body = restHost;
   mount(restHost);
@@ -430,18 +431,24 @@ function governanceCenter(ctx, nav) {
     const enfAuto = (enf.mode || policy.enforcementMode) === 'auto';
     const nextReset = policy.nextReset || (st.period && st.period.resetAt) || null;
 
+    const statusKnown = payload.status !== null;
+    const pcKnown = payload.projectCaps !== null;
     // ---- Header: status + policy chips
     const chip = (ic, text) => h('span', { class: 'gv-chip' }, icon(ic, { size: 13 }), h('span', null, text));
     const cappedProjects = projects.filter((p) => p && p.hasCap && isNum(p.amount) && p.amount > 0);
     mount(headRight,
-      h('span', { class: ['gv-status', enfAuto ? 'is-auto' : 'is-manual'] },
+      h('span', { class: ['gv-status', !statusKnown ? 'is-manual' : (enfAuto ? 'is-auto' : 'is-manual')] },
         h('span', { class: 'gv-status-dot', 'aria-hidden': 'true' }),
-        enfAuto ? t('Auto-suspend active') : t('Manual review mode')),
+        !statusKnown ? t('Access state temporarily unavailable') : (enfAuto ? t('Auto-suspend active') : t('Manual review mode'))),
       button({ label: t('Manage caps'), size: 'sm', variant: 'primary', iconRight: 'arrow-right', onClick: nav('#/antigravity') }));
     mount(chipRow,
-      chip('user', defaultCostCap > 0 ? t('Default cap {cap}/user', { cap: fmt.currency(defaultCostCap, ccy) }) : t('Default cap: Unlimited')),
+      chip('user', !statusKnown
+        ? t('Data source unavailable')
+        : (defaultCostCap > 0 ? t('Default cap {cap}/user', { cap: fmt.currency(defaultCostCap, ccy) }) : t('Default cap: Unlimited'))),
       groupsTotal > 0 ? chip('users', t('{n} groups', { n: fmt.int(groupsTotal) })) : null,
-      chip('folder', cappedProjects.length ? t('{n} project caps', { n: fmt.int(cappedProjects.length) }) : t('No project caps')),
+      chip('folder', !pcKnown
+        ? t('Data source unavailable')
+        : (cappedProjects.length ? t('{n} project caps', { n: fmt.int(cappedProjects.length) }) : t('No project caps'))),
       nextReset ? chip('clock', `${t('Next reset')} ${fmt.dateTime(nextReset)}`) : null);
 
     // ---- Aggregates
@@ -546,7 +553,9 @@ function governanceCenter(ctx, nav) {
             ? cappedProjects.map((p) => p.projectId).join(', ')
             : t('{capped} of {total} projects capped', { capped: fmt.int(cappedProjects.length), total: fmt.int(projTotal) }),
           unlimited: projBudget <= 0,
-          unlimitedText: t('{n} projects without a monthly hard cap', { n: fmt.int(projTotal) }),
+          unlimitedText: pcKnown
+            ? t('{n} projects without a monthly hard cap', { n: fmt.int(projTotal) })
+            : t('Data source unavailable'),
           cta: h('button', { type: 'button', class: 'gv-link', onclick: nav('#/antigravity') }, `${t('Set a project cap')} \u2192`),
         })));
 
@@ -800,11 +809,11 @@ function buildExplorer({ ctx, trends, pc, ccy, policy, projById, userByEmail }) 
     if (st.metric === 'cost' && active.length === 1) {
       const only = active[0];
       if (st.dim === 'project') {
-        const pm = projById.get(only.key);
+        const pm = projById.get(String(only.key || '').toLowerCase());
         const capAmt = isNum(only.capAmount) ? only.capAmount : (pm && isNum(pm.amount) ? pm.amount : null);
         if (isNum(capAmt) && capAmt > 0) refLine = { value: capAmt, label: t('Monthly cap {v}', { v: fmt.currency(capAmt, ccy) }), color: TONES.danger };
       } else if (st.dim === 'user') {
-        const u = userByEmail.get(only.key);
+        const u = userByEmail.get(String(only.key || '').toLowerCase());
         const cap = u ? effectiveUserCostCap(u, policy) : 0;
         if (cap > 0) refLine = { value: cap, label: t('Personal cap {v}', { v: fmt.currency(cap, ccy) }), color: TONES.danger };
       }
@@ -871,7 +880,7 @@ function buildExplorer({ ctx, trends, pc, ccy, policy, projById, userByEmail }) 
         let meta = h('span', { class: 'gv-rank-sub tabular' }, shareText(share));
         let open = null;
         if (st.dim === 'project' && !it.isOther) {
-          const pm = projById.get(it.key);
+          const pm = projById.get(String(it.key || '').toLowerCase());
           const capAmt = isNum(it.capAmount) ? it.capAmount : (pm && isNum(pm.amount) ? pm.amount : null);
           const paused = Boolean(!(pm && pm.lifted) && (it.paused || (pm && pm.paused)));
           // Lifted for this period (or still being lifted) and notify-only caps are named next to the figures.
@@ -888,7 +897,7 @@ function buildExplorer({ ctx, trends, pc, ccy, policy, projById, userByEmail }) 
             meta = h('span', { class: 'gv-rank-sub tabular' }, `${t('No limit')} \u00b7 ${shareText(share)}`);
           }
         } else if (st.dim === 'user' && !it.isOther) {
-          const u = userByEmail.get(it.key);
+          const u = userByEmail.get(String(it.key || '').toLowerCase());
           const pos = u ? userPosture(u, policy) : null;
           const up = u ? userCapPct(u, policy) : null;
           if (pos === 'blocked') {

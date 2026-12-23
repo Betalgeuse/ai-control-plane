@@ -6,7 +6,7 @@ import datetime as dt
 import logging
 import re
 
-from .. import caps_client, config, timeutil
+from .. import caps_client, config, identity, timeutil
 from ..cache import TTLCache
 from ..gcp import GcpError
 from ..httpkit import ApiError
@@ -333,7 +333,7 @@ def classify_measure(description, unit, pricing_unit=None):
 # Data collection
 # ---------------------------------------------------------------------------
 
-def billing_rows(ctx, src, rng, per_bucket=True):
+def billing_rows(ctx, src, rng, per_bucket=True, include_project=None):
     f = billing_fields(src)
     if not (f["sku"] and f["cost"]):
         ctx.warn(src.label, "unsupported_schema", "The billing table is missing sku.description or cost.")
@@ -343,7 +343,8 @@ def billing_rows(ctx, src, rng, per_bucket=True):
     proj_clause = (" AND %s = @project" % f["project"]) if (sel_proj != "all" and f.get("project")) else ""
     # Per-bucket rows carry the project so that usage_data can count billed tokens of projects whose traffic the
     # Caps inference logs do not cover (_add_unlogged_remainder).
-    with_proj = bool(per_bucket and f.get("project"))
+    want_proj = per_bucket if include_project is None else bool(include_project)
+    with_proj = bool(want_proj and f.get("project"))
     sql = ("WITH %s\nSELECT %s AS bucket, %s AS sku, %s AS service, %s AS unit, %s AS pricing_unit, %s"
            "SUM(IFNULL(%s, 0)) AS amount, SUM(IFNULL(%s, 0)) AS cost, ANY_VALUE(%s) AS currency\n"
            "FROM bil b WHERE %s AND %s%s\nGROUP BY bucket, sku, service, unit, pricing_unit%s"
@@ -362,7 +363,7 @@ def billing_rows(ctx, src, rng, per_bucket=True):
 def _caps_model_facts(ctx, rng):
     """caps_usage.model_facts with the project of every row (group_by model,surface,project), so usage_data knows
     which projects the inference logs cover for each model. Rows: {model, surface, project, day, requests, input,
-    output, cached, total, cost, cost_partial, quota_type, quota_breakdown}; None after a warning."""
+    output, cached, total, cost, cost_partial, cost_basis, quota_type, quota_breakdown}; None after a warning."""
     got = caps_usage.facts(ctx, rng, "model,surface,project")
     if got is None:
         return None
@@ -379,7 +380,7 @@ def _caps_model_facts(ctx, rng):
                      "total": to_int(item.get("total_tokens")), "cost": item.get("list_cost"),
                      "cost_partial": bool(item.get("cost_partial")), "quota_type": item.get("quota_type"),
                      "quota_breakdown": item.get("quota_breakdown") if isinstance(item.get("quota_breakdown"), dict)
-                     else None})
+                     else None, "cost_basis": item.get("cost_basis"), **caps_usage.metering(item)})
     sources = got["tokenSources"]
     platform = sources.get("gemini_platform") or sources.get("vertex_ai")
     return {"rows": rows, "platformTokens": platform == "logs", "currency": got.get("currency")}
@@ -430,7 +431,7 @@ def usage_data(ctx, rng):
                      "unmonitoredTokens": {"input": 0.0, "output": 0.0, "cached": 0.0, "tokens": 0.0},
                      "unmonitoredDaily": {}, "unmonitoredDailyByKind": {}, "logs": {},
                      "monitoredByProject": {}, "loggedProjects": set(),
-                     "capsQuota": [], "capsCurrency": None}
+                     "capsQuota": [], "capsCurrency": None, "metering": [], "factBasis": False}
             models[key] = entry
         elif name and authoritative and not entry["named"]:
             entry["name"] = name
@@ -511,6 +512,8 @@ def usage_data(ctx, rng):
                 ctx.add_source(label_tokens)
             for raw_id, entry_counts in counts.items():
                 key = normalize_model_id(raw_id)
+                if not key:
+                    continue
                 entry = model(key, display_name_for_id(raw_id), authoritative=True)
                 entry["sources"].add("monitoring")
                 mon = entry["mon"] or {"input": 0, "output": 0, "cached": 0, "total": 0, "daily": {}, "dailyByKind": {}}
@@ -536,6 +539,8 @@ def usage_data(ctx, rng):
             ctx.add_source(label_inv)
         for raw_id, inv in value.items():
             key = normalize_model_id(raw_id)
+            if not key:
+                continue
             entry = model(key, display_name_for_id(raw_id), authoritative=True)
             entry["sources"].add("monitoring")
             cur = entry["inv"] or {"invocations": 0, "errors": 0, "daily": {}, "dailyErrors": {}}
@@ -593,16 +598,22 @@ def _merge_caps_facts(caps_data, model, status, platform_tokens):
         inp = int(row.get("input") or 0)
         outp = int(row.get("output") or 0)
         tot = int(row.get("total") or 0)
+        # What the cost of this row is based on. None: nothing was priced (failed calls only, or no token count).
+        basis = caps_usage.cost_basis(row.get("cost_basis")) if has_cost and (tot > 0 or rcost > 0) else None
         if row["surface"] == "antigravity":
             entry = model(key, display_name_for_id(row["model"]), authoritative=True)
             entry["sources"].add("antigravity")
+            entry["metering"].append(row)
+            entry["factBasis"] = entry["factBasis"] or bool(row.get("cost_basis"))
             if caps_ccy:
                 entry["capsCurrency"] = caps_ccy
             agy = entry["agy"].setdefault(
                 day,
                 {"tokens": 0, "prompt": 0, "candidate": 0, "cached": 0, "cost": 0.0,
-                 "hasCost": False, "costComplete": True},
+                 "hasCost": False, "costComplete": True, "bases": set()},
             )
+            if basis:
+                agy["bases"].add(basis)
             agy["tokens"] += tot
             agy["prompt"] += max(0, inp - cached)
             agy["cached"] += cached
@@ -614,6 +625,8 @@ def _merge_caps_facts(caps_data, model, status, platform_tokens):
                 agy["costComplete"] = False
             if row.get("cost_partial"):
                 agy["costComplete"] = False
+            if not (tot or row.get("requests") or rcost):
+                continue    # failed calls only: no usage to split into included quota and overage
             raw_qb = row.get("quota_breakdown")
             if isinstance(raw_qb, dict):
                 nqb = caps_usage.normalize_caps_quota_breakdown(raw_qb)
@@ -655,6 +668,7 @@ def _merge_caps_facts(caps_data, model, status, platform_tokens):
         elif platform_tokens:
             entry = model(key, display_name_for_id(row["model"]), authoritative=True)
             entry["sources"].add("logs")
+            entry["factBasis"] = entry["factBasis"] or bool(row.get("cost_basis"))
             if tot > 0 or inp > 0 or outp > 0:
                 entry["loggedProjects"].add(row.get("project") or "")
             if caps_ccy:
@@ -662,8 +676,10 @@ def _merge_caps_facts(caps_data, model, status, platform_tokens):
             slot = entry["logs"].setdefault(
                 day,
                 {"input": 0, "output": 0, "cached": 0, "total": 0, "cost": 0.0,
-                 "hasCost": False, "costComplete": True},
+                 "hasCost": False, "costComplete": True, "bases": set()},
             )
+            if basis:
+                slot["bases"].add(basis)
             slot["input"] += max(0, inp - cached)
             slot["output"] += outp
             slot["cached"] += cached
@@ -805,7 +821,10 @@ def model_flags(ctx, keys):
     disabled = set(cat.get("disabled_models") or [])
     known = cat.get("known_models") or []
     today = timeutil.today_in(ctx.tz_name)
-    if keys and ctx.app is not None and getattr(ctx.app, "settings", None) is not None:
+    ident = getattr(ctx, "identity", None)
+    can_record = bool(ident is not None and getattr(ident, "can_write", False) and
+                      getattr(ident, "auth_mode", "") != "guest")
+    if keys and can_record and ctx.app is not None and getattr(ctx.app, "settings", None) is not None:
         new_keys = [k for k in keys if k not in {e.get("key") for e in known if isinstance(e, dict)}]
         if new_keys:
             recent = _recently_started(ctx, new_keys, today) if known else set()
@@ -894,23 +913,69 @@ def _estimated_model_cost(entry, rate, caps_scale=1.0):
     return sum(daily.values()), daily
 
 
+def _priced_basis(entry):
+    """costBasis of _estimated_model_cost: what the Caps API says for the days it priced completely, the list price for
+    the tokens priced here (Cloud Monitoring, days with an unpriced row), and "mixed" when both or several apply."""
+    slots = list((entry.get("agy") or {}).values())
+    bases = set()
+    if entry.get("mon") is not None:
+        if entry["mon"].get("total"):
+            bases.add("list_price")
+    else:
+        slots += list((entry.get("logs") or {}).values())
+    for slot in slots:
+        if slot.get("hasCost") and slot.get("costComplete", True):
+            bases |= slot["bases"] - {"unpriced"}
+        elif slot.get("tokens") or slot.get("total"):
+            bases.add("list_price")
+    return "list_price" if not bases else (bases.pop() if len(bases) == 1 else "mixed")
+
+
 def _model_quota_and_basis(entry, cost, billing_mode, estimate_mode):
     caps_q = entry.get("capsQuota") or []
     qb = caps_usage.merge_quota_breakdowns(caps_q) if caps_q else None
+    if qb is not None and not (qb["excludeIncludedQuota"] and qb["hasIncluded"]):
+        # The quota split alone does not say how the usage was priced; the facts do.
+        qb["costBasis"] = _priced_basis(entry)
     if billing_mode:
         return "billing_export", qb
     if qb is not None:
         basis = qb["costBasis"] if (cost is not None or qb.get("hasIncluded")) else "unpriced"
         return basis, qb
-    if estimate_mode:
-        return ("list_price" if cost is not None else "unpriced"), None
+    if estimate_mode and not _only_failed(entry):
+        return (_priced_basis(entry) if cost is not None else "unpriced"), None
     return None, None
+
+
+def _reported_skus(entry, basis, cost, tokens, skus):
+    """The estimated SKU lines of a model, which are tokens x list price, when the Caps API priced it another way:
+    one line with the cost Google logged, or token lines without amounts that would not add up to the model's cost."""
+    if basis == "server_reported" and cost is not None:
+        return [{"sku": "%s — Google-logged cost (Estimated)" % entry["name"], "service": "Gemini Platform",
+                 "priceSource": "server_reported",
+                 "measure": "tokens", "unit": "tokens", "amount": tokens["total"], "cost": money(cost)}]
+    if basis not in ("contract_price", "mixed") or cost is None or entry.get("capsQuota") and any(
+            q["excludeIncludedQuota"] and q["hasIncluded"] for q in entry["capsQuota"]):
+        return skus
+    listed = sum(s["cost"] or 0.0 for s in skus)
+    if abs(listed - cost) <= max(0.01, 0.01 * cost):
+        return skus
+    return [dict(s, cost=None) for s in skus]
+
+
+def _only_failed(entry):
+    """A model id that appears in failed Antigravity calls only (a retired or mistyped name, for example). It is listed
+    with its failed calls but never recorded in the model catalog as a new model."""
+    rows = entry.get("metering") or ()
+    return bool(rows) and entry["sources"] == {"antigravity"} and entry["inv"] is None and not any(
+        r.get("requests") or r.get("total") for r in rows)
 
 
 def build_usage(ctx, rng, data=None):
     data = data or usage_data(ctx, rng)
     entries = data["models"]
-    enabled, is_new = model_flags(ctx, sorted(entries))
+    enabled, is_new = model_flags(ctx, sorted(k for k, e in entries.items() if not _only_failed(e)))
+    disabled = set((ctx.settings.get("model_catalog") or {}).get("disabled_models") or ())
     status = data["status"]
     any_tokens = bool(status["monitoring"] or status["billing"] or status["agy"] or status.get("logs"))
     any_source = any_tokens or bool(status["invocations"])
@@ -925,6 +990,7 @@ def build_usage(ctx, rng, data=None):
     est_daily_by_key = {}
     totals_tokens = {"input": 0, "output": 0, "cached": 0, "total": 0}
     total_cost = 0.0
+    any_priced_cost = False
     total_inv = 0
     token_sources = set()
     for key, entry in entries.items():
@@ -972,9 +1038,11 @@ def build_usage(ctx, rng, data=None):
             cost = None
             skus_out = []
         cost_basis_val, qb_val = _model_quota_and_basis(entry, cost, bool(status["billing"]), estimate_mode)
+        if not status["billing"]:    # also without a list price: the logged cost of a new model is known
+            skus_out = _reported_skus(entry, cost_basis_val, cost, tokens, skus_out)
         inv = entry["inv"]
         item = {"key": key, "name": entry["name"], "vendor": vendor_for(entry["name"]),
-                "enabled": enabled.get(key, True), "isNew": is_new.get(key, False),
+                "enabled": enabled.get(key, key not in disabled), "isNew": is_new.get(key, False),
                 "sources": sorted(entry["sources"]), "tokens": tokens,
                 "invocations": inv["invocations"] if inv else None,
                 "errorRate": ratio(inv["errors"], inv["invocations"]) if inv else None,
@@ -984,15 +1052,17 @@ def build_usage(ctx, rng, data=None):
                 "costEstimated": estimate_mode,
                 "costBasis": cost_basis_val,
                 "quotaBreakdown": qb_val,
-                "share": None,
+                "share": None, **caps_usage.sum_metering(entry.get("metering")),
                 "skus": skus_out}
         models.append(item)
         if item["enabled"]:
             for slot in totals_tokens:
                 totals_tokens[slot] += tokens[slot]
-            total_cost += cost or 0.0
+            if cost is not None:
+                total_cost += cost
+                any_priced_cost = True
             total_inv += inv["invocations"] if inv else 0
-    has_cost = bool(status["billing"] or estimate_mode)
+    has_cost = bool(status["billing"] or (estimate_mode and any_priced_cost))
     for item in models:
         if item["enabled"] and has_cost and total_cost:
             item["share"] = ratio(item["cost"] or 0.0, total_cost)
@@ -1048,6 +1118,7 @@ def build_usage(ctx, rng, data=None):
                        "cost": money(total_cost) if has_cost else None,
                        "costEstimated": estimate_mode,
                        "productCost": product_cost,
+                       **caps_usage.sum_metering(m for m in models if m["enabled"]),
                        "invocations": total_inv if status["invocations"] else None,
                        "modelsTracked": sum(1 for m in models if m["enabled"]) if any_source else None,
                        "modelsDiscovered": len(models) if any_source else None},
@@ -1132,7 +1203,7 @@ def _model_top_users(ctx, rng, model_key):
     ccy = caps.get("currency") or "USD"
     by_user = {}
     for email, row in (caps.get("rows") or {}).items():
-        if "@" not in email:
+        if not identity.is_person_key(email):
             continue
         user_models = caps_usage.model_entries(row, (), ccy, email=email, price_map=pmap)
         matched = [m for m in user_models if normalize_model_id(m["model"]) == model_key]
@@ -1167,6 +1238,7 @@ def _model_top_users(ctx, rng, model_key):
             "currency": rec["currency"] if rec["hasCost"] else None,
             "costBasis": qb["costBasis"] if (rec["hasCost"] or qb["hasIncluded"]) else None,
             "quotaBreakdown": qb,
+            **caps_usage.sum_metering(rec["entries"]),
         })
     out.sort(key=lambda r: (-(r["cost"] if r["cost"] is not None else -1.0), -r["tokens"], -r["requests"], r["email"]))
     return out[:50]
@@ -1273,8 +1345,10 @@ def detail(ctx):
         if user_qbs:
             merged_qb = caps_usage.merge_quota_breakdowns(user_qbs)
             item = dict(item, quotaBreakdown=merged_qb)
-            if not status["billing"]:
+            if not status["billing"] and (merged_qb["hasIncluded"] or not (entry or {}).get("factBasis")):
                 item["costBasis"] = merged_qb["costBasis"]
+            elif not status["billing"]:
+                merged_qb["costBasis"] = item["costBasis"]    # the facts cover service accounts as well
     return {
         "model": item,
         "hasUsage": has_usage,
@@ -1303,7 +1377,7 @@ def catalog(ctx):
     today = timeutil.today_in(ctx.tz_name)
     rng = _catalog_range(ctx, today)
     data = ctx.memo("models_usage", rng, lambda c: usage_data(c, rng))
-    entries = data["models"]
+    entries = {k: e for k, e in data["models"].items() if not _only_failed(e)}
     enabled, is_new = model_flags(ctx, sorted(entries))
     out = []
     for key, entry in sorted(entries.items()):

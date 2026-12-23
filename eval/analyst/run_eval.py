@@ -61,7 +61,7 @@ MONTHS = ("January", "February", "March", "April", "May", "June", "July", "Augus
           "November", "December")
 
 FORBIDDEN = {"INSERT", "UPDATE", "DELETE", "MERGE", "CREATE", "DROP", "ALTER", "TRUNCATE", "GRANT", "REVOKE",
-             "EXPORT", "LOAD", "CALL", "DECLARE", "SET", "EXECUTE", "BEGIN", "COMMIT", "ROLLBACK"}
+             "EXPORT", "LOAD", "CALL", "DECLARE", "SET", "EXECUTE", "BEGIN", "COMMIT", "ROLLBACK", "ASSERT", "RAISE"}
 DML_DDL = {"INSERT", "UPDATE", "DELETE", "MERGE", "CREATE", "DROP", "ALTER", "TRUNCATE", "GRANT", "REVOKE",
            "EXPORT", "LOAD"}
 GUARD_MESSAGES = ("does not meet the safety rules for this workspace", "안전 규칙")
@@ -554,6 +554,12 @@ class Live:
         patterns = (eff.get("model_catalog") or {}).get("excluded_sku_patterns") or list(FALLBACK_EXCLUDED)
         values["EXCLUDED_RE"] = excluded_regex(patterns)
         allow = [[values["P"], values["A"]]]
+        central = (ews.get("audit_project") or ws.get("auditProject") or "").strip()
+        if central:
+            if not PROJECT_RE.match(central):
+                raise HarnessError("unexpected workspace value for central_audit_project")
+            if [central, values["A"]] not in allow:
+                allow.append([central, values["A"]])
         if values["BTABLE"] and values["BDS"]:
             allow.append([values["BP"], values["BDS"]])
         for conn in (eff.get("telemetry") or {}).get("connectors") or []:

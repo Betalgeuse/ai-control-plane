@@ -301,7 +301,9 @@ def billing_report(ctx, month, project=None):
                      "tokens": to_int(m.get("total_tokens")), "promptTokens": to_int(m.get("input_tokens")),
                      "cachedTokens": to_int(m.get("cached_tokens")), "outputTokens": to_int(m.get("output_tokens")),
                      "cost": _num(m.get("estimated_cost")), "costPartial": bool(m.get("cost_partial")),
-                     "costBasis": caps_usage.cost_basis(m.get("cost_basis"))} for m in agy]
+                     "costBasis": caps_usage.cost_basis(m.get("cost_basis"))
+                     if to_int(m.get("requests")) or to_int(m.get("total_tokens")) or _num(m.get("estimated_cost")) else None,
+                     **caps_usage.metering(m)} for m in agy]
         raw_qb = item.get("quota_breakdown")
         if isinstance(raw_qb, dict):
             qb = caps_usage.normalize_caps_quota_breakdown(raw_qb, model_rows=by_model)
@@ -318,7 +320,7 @@ def billing_report(ctx, month, project=None):
                      "cost": cost, "costPartial": bool(item.get("cost_partial")), "credit": credit,
                      "chargeable": chargeable, "byModel": by_model, "byProject": by_project, "last": None,
                      "creditSource": "caps_api", "tier": None, "costBasis": row_basis,
-                     "quotaBreakdown": qb})
+                     "quotaBreakdown": qb, **caps_usage.sum_metering(by_model)})
         for key, value in (("requests", requests), ("tokens", tokens), ("promptTokens", prompt),
                            ("cachedTokens", cached), ("outputTokens", output)):
             totals[key] += value
@@ -335,11 +337,13 @@ def billing_report(ctx, month, project=None):
     top_qb = None
     raw_tot_qb = (data.get("totals") or {}).get("quota_breakdown") if isinstance(data.get("totals"), dict) else None
     if isinstance(raw_tot_qb, dict):
-        top_qb = caps_usage.normalize_caps_quota_breakdown(raw_tot_qb)
+        # The totals say how much was included quota, not what the rest was priced at: the model rows do.
+        top_qb = caps_usage.normalize_caps_quota_breakdown(raw_tot_qb, model_rows=[m for u in rows for m in u["byModel"]])
     elif user_qbs:
         top_qb = caps_usage.merge_quota_breakdowns(user_qbs)
     if top_qb is not None:
         totals["quotaBreakdown"] = top_qb
+    totals.update(caps_usage.sum_metering(rows))
     if charged_elsewhere:
         # Only priced usage on other surfaces makes the Caps credit / chargeable differ from this Antigravity view.
         ctx.warn(caps_usage.source_label(BILLING_PATH), "scope_filtered",
@@ -371,6 +375,7 @@ def governance_billing_report(ctx):
     project = getattr(ctx, "selected_project", "all")
     report = billing_report(ctx, month, project=None if project == "all" else project)
     prefixes = governance.credit_prefixes(ag)
+    basis = report.get("costBasis") or "list_price"
     totals = dict(report["totals"], gemini=0.0, other=0.0, credit=0.0)
     known = True
     for row in report["users"]:
@@ -402,11 +407,11 @@ def governance_billing_report(ctx):
             "timezone": anchor["tz"], "currency": report["currency"],
             "pricing": {"configured": True, "currency": report["currency"], "source": caps_governance.SOURCE,
                         "inputPerMillion": 0.0, "outputPerMillion": 0.0, "models": [], "fx": None, "counts": None,
-                        "used": [], "costBasis": "list_price"},
+                        "used": [], "costBasis": basis},
             "capModel": governance.PERIOD_MODEL, "creditPerUserMonthUsd": credit_usd, "creditPerUser": credit_user,
             "creditPerUserSource": credit_user_source,
             "creditPerWeek": None, "paidBudgetMonth": None, "creditModels": list(prefixes),
-            "usageSource": caps_governance.SOURCE, "costBasis": "list_price", "creditSource": "caps_api",
+            "usageSource": caps_governance.SOURCE, "costBasis": basis, "creditSource": "caps_api",
             "users": report["users"], "totals": totals}
 
 

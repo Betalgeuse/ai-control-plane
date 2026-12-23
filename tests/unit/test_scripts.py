@@ -1290,7 +1290,9 @@ class LinkedProjectLicenseReaderTest(unittest.TestCase):
             calls = read_log(log)
         self.assertIn("projects remove-iam-policy-binding demo-spoke-a --member serviceAccount:%s --role "
                       "projects/demo-spoke-a/roles/%s --condition=None" % (HUB_SA, LICENSE_ROLE_ID), calls)
-        self.assertEqual(calls.count("projects get-iam-policy demo-spoke-a"), 1)  # duplicates are skipped
+        # Duplicates are skipped: once for restore_capped_users (--format=json), once for remove_bindings (--flatten).
+        self.assertEqual(calls.count("projects get-iam-policy demo-spoke-a --format=json"), 1)
+        self.assertEqual(calls.count("projects get-iam-policy demo-spoke-a --flatten=bindings[].members"), 1)
         for project in ("demo-hub-proj", "demo-spoke-a", "demo-spoke-b"):
             self.assertIn("gcloud iam roles delete %s --project %s" % (LICENSE_ROLE_ID, project), res.stdout)
 
@@ -1727,7 +1729,7 @@ class LegacyEnforcementTeardownTest(unittest.TestCase):
         stop_job = first("run jobs delete ai-control-plane-enforcer --project demo-hub-proj --region us-central1")
         for project in ("demo-hub-proj", "demo-spoke-a"):
             delete = first("iam policies delete ai-control-plane-caps --attachment-point=cloudresourcemanager."
-                           "googleapis.com/projects/%s --kind=denypolicies" % project)
+                           "googleapis.com%%2Fprojects%%2F%s --kind=denypolicies" % project)
             self.assertLess(stop_schedule, delete)
             self.assertLess(stop_job, delete)
         self.assertIn("iam service-accounts delete %s --project demo-hub-proj --quiet" % ENFORCER_SA, calls)
@@ -1753,8 +1755,10 @@ class LegacyEnforcementTeardownTest(unittest.TestCase):
         self.assertIn("ai-control-plane-agy-usage", res.stdout)
 
     def test_teardown_keeps_the_documented_rollback_command(self):
-        self.assertIn('gcloud iam policies delete "$DENY_POLICY_ID" --attachment-point="$point" --kind=denypolicies',
-                      read("scripts/teardown.sh"))
+        teardown_src = read("scripts/teardown.sh")
+        self.assertIn('encoded_point="${point//\\//%2F}"', teardown_src)
+        self.assertIn('gcloud iam policies delete "$DENY_POLICY_ID" --attachment-point="$encoded_point" --kind=denypolicies',
+                      teardown_src)
 
     def test_caps_settings_are_documented_and_match_the_application(self):
         example = read("deploy.env.example")
@@ -2255,8 +2259,9 @@ class TeardownCompletenessTest(unittest.TestCase):
                       "projects/demo-hub-proj/roles/TeamCapRole --condition=None --quiet", calls)
         deletes = [c for c in calls if c.startswith("iam policies delete")]
         for point in ("projects/demo-hub-proj", "projects/ui-added-proj", "folders/4455"):
+            encoded = point.replace("/", "%2F")
             self.assertIn("iam policies delete ai-control-plane-team --attachment-point=cloudresourcemanager."
-                          "googleapis.com/%s --kind=denypolicies --quiet" % point, deletes)
+                          "googleapis.com%%2F%s --kind=denypolicies --quiet" % encoded, deletes)
         self.assertEqual(len(deletes), 3)  # the invalid project id is never used
         res, calls = self.teardown("--dry-run", FAKE_SETTINGS=settings, FAKE_POLICY=policy)
         self.assertIn("projects/ui-added-proj folders/4455", res.stdout)
@@ -2385,8 +2390,8 @@ class TerraformAndTutorialTest(unittest.TestCase):
         for name in ("public_base_url", "enable_optional_apis", "caps_api_base_url", "caps_api_key_secret"):
             self.assertIn('variable "%s"' % name, variables)
             self.assertRegex(example, r"(?m)^%s\s+=" % name)
-        self.assertIn("ai-control-plane:2.10.0", variables)
-        self.assertIn("ai-control-plane:2.10.0", example)
+        self.assertIn("ai-control-plane:2.11.0", variables)
+        self.assertIn("ai-control-plane:2.11.0", example)
         self.assertIn("Not created by this module", tf)
         # Caps API: required https URL, key from an existing secret mounted as CAPS_API_KEY, accessor for the runtime only.
         caps_var = variables[variables.index('variable "caps_api_base_url"'):]

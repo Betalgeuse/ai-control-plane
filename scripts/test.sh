@@ -38,18 +38,26 @@ Live E2E options:
 EOF
 }
 
+need_val() {
+  if [[ $# -lt 2 || -z "$2" || "$2" == --* ]]; then
+    echo "ERROR: $1 needs a value" >&2
+    usage >&2
+    exit 2
+  fi
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --live) LIVE=1; shift ;;
     --mutate) MUTATE=1; shift ;;
     --live-only) LIVE=1; SKIP_OFFLINE=1; shift ;;
-    --project) PROJECT_ID="${2:-}"; shift 2 ;;
+    --project) need_val "$@"; PROJECT_ID="$2"; shift 2 ;;
     --project=*) PROJECT_ID="${1#*=}"; shift ;;
-    --region) REGION="${2:-}"; shift 2 ;;
+    --region) need_val "$@"; REGION="$2"; shift 2 ;;
     --region=*) REGION="${1#*=}"; shift ;;
-    --service) SERVICE_NAME="${2:-}"; shift 2 ;;
+    --service) need_val "$@"; SERVICE_NAME="$2"; shift 2 ;;
     --service=*) SERVICE_NAME="${1#*=}"; shift ;;
-    --admin) ADMIN_EMAIL="${2:-}"; shift 2 ;;
+    --admin) need_val "$@"; ADMIN_EMAIL="$2"; shift 2 ;;
     --admin=*) ADMIN_EMAIL="${1#*=}"; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
@@ -64,7 +72,8 @@ if [[ "$SKIP_OFFLINE" != "1" ]]; then
 
   echo "==> [2/4] Shell script syntax (bash -n)"
   for f in scripts/install.sh scripts/deploy.sh scripts/prepare.sh scripts/teardown.sh scripts/test.sh \
-      scripts/acp_freeze_enforcement.sh scripts/lib/common.sh; do
+      scripts/acp_freeze_enforcement.sh scripts/release_bundle.sh scripts/lib/common.sh scripts/lib/guide.sh \
+      scripts/git-hooks/pre-push; do
     bash -n "$f"
   done
   echo "    OK: all shell scripts parsed cleanly"
@@ -464,53 +473,79 @@ assert_error_envelope("action on missing route rt_deadbeef", st, 404, p, r)
 if do_mutate:
     print("  --- Phase 5: Full Write Lifecycles, RBAC Revocation & AI Guardrails ---")
 
+    def _safe_cleanup(label, fn):
+        try:
+            fn()
+        except Exception as cleanup_err:  # pylint: disable=broad-except
+            print(f"  [WARN] cleanup failed ({label}): {cleanup_err}", file=sys.stderr)
+
     # 5a. Viewer RBAC & immediate session revocation
     viewer_email = "viewer-e2e@example.org"
-    st, _, add_u = call_api("POST", "/api/v1/access/users", body={"email": viewer_email, "role": "viewer"})
-    assert st == 200, f"grant viewer failed: {st} {add_u}"
-    viewer_cookie = make_cookie(viewer_email)
-    st, _, v_boot, _, _ = call_raw("GET", "/api/v1/bootstrap", cookie=viewer_cookie)
-    assert st == 200, f"viewer bootstrap failed: {st} {v_boot}"
-    v_sess = ((v_boot.get("data") or {}).get("session") or {})
-    assert v_sess.get("role") == "viewer", f"expected viewer role, got {v_sess}"
-    v_csrf = v_sess.get("csrfToken") or ""
+    viewer_added = False
+    viewer_deleted = False
+    try:
+        st, _, add_u = call_api("POST", "/api/v1/access/users", body={"email": viewer_email, "role": "viewer"})
+        assert st == 200, f"grant viewer failed: {st} {add_u}"
+        viewer_added = True
+        viewer_cookie = make_cookie(viewer_email)
+        st, _, v_boot, _, _ = call_raw("GET", "/api/v1/bootstrap", cookie=viewer_cookie)
+        assert st == 200, f"viewer bootstrap failed: {st} {v_boot}"
+        v_sess = ((v_boot.get("data") or {}).get("session") or {})
+        assert v_sess.get("role") == "viewer", f"expected viewer role, got {v_sess}"
+        v_csrf = v_sess.get("csrfToken") or ""
 
-    # Viewer can read masked settings (editable=False) but is forbidden from /api/v1/access and admin writes
-    st, _, v_set, _, _ = call_raw("GET", "/api/v1/settings", cookie=viewer_cookie)
-    assert st == 200 and ((v_set.get("data") or {}).get("editable") is False), f"viewer settings not read-only: {v_set}"
-    st, _, p, r, _ = call_raw("GET", "/api/v1/access", cookie=viewer_cookie)
-    assert_error_envelope("viewer forbidden on GET /api/v1/access", st, 403, p, r)
-    st, _, p, r, _ = call_raw("POST", "/api/v1/telemetry/connectors", body={
-        "name": "Viewer Forbidden",
-        "source": "logging",
-        "logging": {"filter": "severity>=ERROR"},
-    }, cookie=viewer_cookie, csrf_cookie=v_csrf, csrf_header=v_csrf)
-    assert_error_envelope("viewer forbidden on POST /api/v1/telemetry/connectors", st, 403, p, r)
+        # Viewer can read masked settings (editable=False) but is forbidden from /api/v1/access and admin writes
+        st, _, v_set, _, _ = call_raw("GET", "/api/v1/settings", cookie=viewer_cookie)
+        assert st == 200 and ((v_set.get("data") or {}).get("editable") is False), f"viewer settings not read-only: {v_set}"
+        st, _, p, r, _ = call_raw("GET", "/api/v1/access", cookie=viewer_cookie)
+        assert_error_envelope("viewer forbidden on GET /api/v1/access", st, 403, p, r)
+        st, _, p, r, _ = call_raw("POST", "/api/v1/telemetry/connectors", body={
+            "name": "Viewer Forbidden",
+            "source": "logging",
+            "logging": {"filter": "severity>=ERROR"},
+        }, cookie=viewer_cookie, csrf_cookie=v_csrf, csrf_header=v_csrf)
+        assert_error_envelope("viewer forbidden on POST /api/v1/telemetry/connectors", st, 403, p, r)
 
-    # Delete viewer & verify immediate session revocation on the already-issued cookie
-    st, _, del_u = call_api("POST", "/api/v1/access/users/delete", body={"email": viewer_email})
-    assert st == 200, f"delete viewer failed: {st} {del_u}"
-    st, _, p, r, _ = call_raw("GET", "/api/v1/layouts", cookie=viewer_cookie)
-    if guest_access:
-        assert st == 200 and ((p.get("data") or {}).get("editable") is False), f"revoked viewer still editable: {p}"
-    else:
-        assert_error_envelope("revoked viewer session immediately rejected", st, 401, p, r)
-    print(f"  [OK] Viewer RBAC & instant session revocation verified ({viewer_email})")
+        # Delete viewer & verify immediate session revocation on the already-issued cookie
+        st, _, del_u = call_api("POST", "/api/v1/access/users/delete", body={"email": viewer_email})
+        assert st == 200, f"delete viewer failed: {st} {del_u}"
+        viewer_deleted = True
+        st, _, p, r, _ = call_raw("GET", "/api/v1/layouts", cookie=viewer_cookie)
+        if guest_access:
+            assert st == 200 and ((p.get("data") or {}).get("editable") is False), f"revoked viewer still editable: {p}"
+        else:
+            assert_error_envelope("revoked viewer session immediately rejected", st, 401, p, r)
+        print(f"  [OK] Viewer RBAC & instant session revocation verified ({viewer_email})")
+    finally:
+        if viewer_added and not viewer_deleted:
+            _safe_cleanup(f"delete viewer {viewer_email}",
+                          lambda: call_api("POST", "/api/v1/access/users/delete", body={"email": viewer_email}))
 
     # 5b. Settings update & clean reset
     prev_product_override = (((settings_cache.get("data") or {}).get("overrides") or {}).get("product") or {}).get("tagline")
-    st, _, upd_s = call_api("POST", "/api/v1/settings", body={
-        "section": "product",
-        "values": {"tagline": "E2E Integrity Verification"},
-    })
-    assert st == 200 and (((upd_s.get("data") or {}).get("effective") or {}).get("product") or {}).get("tagline") == "E2E Integrity Verification"
-    if prev_product_override is None:
-        st, _, rst_s = call_api("POST", "/api/v1/settings/reset", body={"section": "product", "keys": ["tagline"]})
-        assert st == 200, f"settings reset failed: {st} {rst_s}"
-    else:
-        st, _, rst_s = call_api("POST", "/api/v1/settings", body={"section": "product", "values": {"tagline": prev_product_override}})
+    settings_updated = False
+    settings_restored = False
+
+    def _restore_tagline():
+        if prev_product_override is None:
+            return call_api("POST", "/api/v1/settings/reset", body={"section": "product", "keys": ["tagline"]})
+        return call_api("POST", "/api/v1/settings", body={"section": "product", "values": {"tagline": prev_product_override}})
+
+    try:
+        st, _, upd_s = call_api("POST", "/api/v1/settings", body={
+            "section": "product",
+            "values": {"tagline": "E2E Integrity Verification"},
+        })
+        if st == 200:
+            settings_updated = True
+        assert st == 200 and (((upd_s.get("data") or {}).get("effective") or {}).get("product") or {}).get("tagline") == "E2E Integrity Verification"
+        st, _, rst_s = _restore_tagline()
         assert st == 200, f"settings restore failed: {st} {rst_s}"
-    print("  [OK] Settings update & reset round-trip verified")
+        settings_restored = True
+        print("  [OK] Settings update & reset round-trip verified")
+    finally:
+        if settings_updated and not settings_restored:
+            _safe_cleanup("restore product.tagline", _restore_tagline)
 
     # 5c. AI Engine live model ping
     st, ms_ping, ai_ping = call_api("POST", "/api/v1/ai/test", body={}, timeout=60)
@@ -523,65 +558,91 @@ if do_mutate:
         if c.get("name") == "E2E Smoke Connector" and c.get("id"):
             call_api("POST", "/api/v1/telemetry/connectors/delete", body={"id": c["id"]})
 
-    st, _, saved = call_api("POST", "/api/v1/telemetry/connectors", body={
-        "name": "E2E Smoke Connector",
-        "enabled": True,
-        "source": "logging",
-        "logging": {"filter": f'logName="projects/{project}/logs/run.googleapis.com%2Fstdout"'},
-        "mapping": {"time": "timestamp", "operation": "severity"},
-    })
-    assert st == 200, f"create connector failed: {st} {saved}"
-    conn_id = ((saved.get("data") or {}).get("connector") or {}).get("id")
-    assert conn_id, f"missing connector id: {saved}"
-
-    # Query live connector data
-    st, ms_cd, cdata = call_api("GET", f"/api/v1/telemetry/connectors/data?id={conn_id}", timeout=60)
-    assert st == 200 and ((cdata.get("data") or {}).get("connector") or {}).get("id") == conn_id, (
-        f"connector data failed: {st} {cdata}"
-    )
-
-    # Save & clear personal widget layout pinning this connector
-    st, _, prev_layouts = call_api("GET", "/api/v1/layouts")
-    prev_overview_widgets = (((prev_layouts.get("data") or {}).get("layouts") or {}).get("overview")) or []
-    st, _, saved_layout = call_api("POST", "/api/v1/layouts", body={
-        "page": "overview",
-        "widgets": [{"id": "w_e2e00001", "connector": conn_id, "view": "summary", "size": "m"}],
-    })
-    assert st == 200 and len((((saved_layout.get("data") or {}).get("layouts") or {}).get("overview")) or []) == 1, (
-        f"save layout failed: {st} {saved_layout}"
-    )
-
-    # Override source card title & verify both connector + override appear immediately in fast snapshot
+    conn_id = None
+    conn_deleted = False
+    prev_overview_widgets = None
+    layout_updated = False
+    layout_restored = False
     override_key = f"log:{project}:run.googleapis.com/stdout"
-    st, _, ov_res = call_api("POST", "/api/v1/telemetry/sources/override", body={
-        "key": override_key,
-        "title": "E2E Custom Stdout Title",
-    })
-    assert st == 200, f"source override failed: {st} {ov_res}"
+    override_updated = False
+    override_reset = False
+    try:
+        st, _, saved = call_api("POST", "/api/v1/telemetry/connectors", body={
+            "name": "E2E Smoke Connector",
+            "enabled": True,
+            "source": "logging",
+            "logging": {"filter": f'logName="projects/{project}/logs/run.googleapis.com%2Fstdout"'},
+            "mapping": {"time": "timestamp", "operation": "severity"},
+        })
+        assert st == 200, f"create connector failed: {st} {saved}"
+        conn_id = ((saved.get("data") or {}).get("connector") or {}).get("id")
+        assert conn_id, f"missing connector id: {saved}"
 
-    st, ms_overlay, disc_live = call_api("GET", "/api/v1/telemetry/discover")
-    assert st == 200
-    stdout_logs = [
-        lg for lg in ((disc_live.get("data") or {}).get("logs") or [])
-        if lg.get("shortName") == "run.googleapis.com/stdout" and lg.get("project") == project
-    ]
-    if stdout_logs:
-        assert stdout_logs[0].get("connectorId") == conn_id, f"live overlay missed connector: {stdout_logs[0]}"
-        assert ((stdout_logs[0].get("catalog") or {}).get("title")) == "E2E Custom Stdout Title", (
-            f"live overlay missed source title override: {stdout_logs[0].get('catalog')}"
+        # Query live connector data
+        st, ms_cd, cdata = call_api("GET", f"/api/v1/telemetry/connectors/data?id={conn_id}", timeout=60)
+        assert st == 200 and ((cdata.get("data") or {}).get("connector") or {}).get("id") == conn_id, (
+            f"connector data failed: {st} {cdata}"
         )
 
-    # Reset override, restore layout, delete connector
-    st, _, _ = call_api("POST", "/api/v1/telemetry/sources/override", body={"key": override_key, "reset": True})
-    assert st == 200
-    st, _, _ = call_api("POST", "/api/v1/layouts", body={"page": "overview", "widgets": prev_overview_widgets})
-    assert st == 200
-    st, _, deleted = call_api("POST", "/api/v1/telemetry/connectors/delete", body={"id": conn_id})
-    assert st == 200, f"delete connector failed: {st} {deleted}"
-    print(
-        f"  [OK] Connector ({conn_id}) + data ({ms_cd:.0f} ms) + widget layout + source override + "
-        f"snapshot overlay ({ms_overlay:.1f} ms) + cleanup verified"
-    )
+        # Save & clear personal widget layout pinning this connector
+        st, _, prev_layouts = call_api("GET", "/api/v1/layouts")
+        prev_overview_widgets = (((prev_layouts.get("data") or {}).get("layouts") or {}).get("overview")) or []
+        st, _, saved_layout = call_api("POST", "/api/v1/layouts", body={
+            "page": "overview",
+            "widgets": [{"id": "w_e2e00001", "connector": conn_id, "view": "summary", "size": "m"}],
+        })
+        if st == 200:
+            layout_updated = True
+        assert st == 200 and len((((saved_layout.get("data") or {}).get("layouts") or {}).get("overview")) or []) == 1, (
+            f"save layout failed: {st} {saved_layout}"
+        )
+
+        # Override source card title & verify both connector + override appear immediately in fast snapshot
+        st, _, ov_res = call_api("POST", "/api/v1/telemetry/sources/override", body={
+            "key": override_key,
+            "title": "E2E Custom Stdout Title",
+        })
+        assert st == 200, f"source override failed: {st} {ov_res}"
+        override_updated = True
+
+        st, ms_overlay, disc_live = call_api("GET", "/api/v1/telemetry/discover")
+        assert st == 200
+        stdout_logs = [
+            lg for lg in ((disc_live.get("data") or {}).get("logs") or [])
+            if lg.get("shortName") == "run.googleapis.com/stdout" and lg.get("project") == project
+        ]
+        if stdout_logs:
+            assert stdout_logs[0].get("connectorId") == conn_id, f"live overlay missed connector: {stdout_logs[0]}"
+            assert ((stdout_logs[0].get("catalog") or {}).get("title")) == "E2E Custom Stdout Title", (
+                f"live overlay missed source title override: {stdout_logs[0].get('catalog')}"
+            )
+
+        # Reset override, restore layout, delete connector
+        st, _, _ = call_api("POST", "/api/v1/telemetry/sources/override", body={"key": override_key, "reset": True})
+        assert st == 200
+        override_reset = True
+        st, _, _ = call_api("POST", "/api/v1/layouts", body={"page": "overview", "widgets": prev_overview_widgets})
+        assert st == 200
+        layout_restored = True
+        st, _, deleted = call_api("POST", "/api/v1/telemetry/connectors/delete", body={"id": conn_id})
+        assert st == 200, f"delete connector failed: {st} {deleted}"
+        conn_deleted = True
+        print(
+            f"  [OK] Connector ({conn_id}) + data ({ms_cd:.0f} ms) + widget layout + source override + "
+            f"snapshot overlay ({ms_overlay:.1f} ms) + cleanup verified"
+        )
+    finally:
+        if override_updated and not override_reset:
+            _safe_cleanup("reset source override",
+                          lambda: call_api("POST", "/api/v1/telemetry/sources/override",
+                                           body={"key": override_key, "reset": True}))
+        if layout_updated and not layout_restored and prev_overview_widgets is not None:
+            _safe_cleanup("restore overview layout",
+                          lambda: call_api("POST", "/api/v1/layouts",
+                                           body={"page": "overview", "widgets": prev_overview_widgets}))
+        if conn_id and not conn_deleted:
+            _safe_cleanup(f"delete connector {conn_id}",
+                          lambda: call_api("POST", "/api/v1/telemetry/connectors/delete", body={"id": conn_id}))
 
     # 5e. Managed BigQuery Log Route: estimate -> create -> enforce -> pause -> resume -> delete
     _, _, existing_rt = call_api("GET", "/api/v1/telemetry/routing")
@@ -596,25 +657,34 @@ if do_mutate:
     })
     assert st == 200 and "estimate" in (est_res.get("data") or {}), f"route estimate failed: {st} {est_res}"
 
-    st, _, route_res = call_api("POST", "/api/v1/telemetry/routing/routes", body={
-        "title": "E2E Smoke Route",
-        "logs": [target_log],
-        "policy": {"samplePercent": 10, "retentionDays": 7, "dailyGb": 1.0},
-    }, timeout=120)
-    assert st == 200, f"create route failed: {st} {route_res}"
-    route_id = ((route_res.get("data") or {}).get("route") or {}).get("id")
-    assert route_id, f"missing route id: {route_res}"
+    route_id = None
+    route_deleted = False
+    try:
+        st, _, route_res = call_api("POST", "/api/v1/telemetry/routing/routes", body={
+            "title": "E2E Smoke Route",
+            "logs": [target_log],
+            "policy": {"samplePercent": 10, "retentionDays": 7, "dailyGb": 1.0},
+        }, timeout=120)
+        assert st == 200, f"create route failed: {st} {route_res}"
+        route_id = ((route_res.get("data") or {}).get("route") or {}).get("id")
+        assert route_id, f"missing route id: {route_res}"
 
-    st, _, enf_res = call_api("POST", "/api/v1/telemetry/routing/enforce", body={}, timeout=60)
-    assert st == 200, f"route enforce failed: {st} {enf_res}"
+        st, _, enf_res = call_api("POST", "/api/v1/telemetry/routing/enforce", body={}, timeout=60)
+        assert st == 200, f"route enforce failed: {st} {enf_res}"
 
-    st, _, p_res = call_api("POST", "/api/v1/telemetry/routing/routes/action", body={"id": route_id, "action": "pause"})
-    assert st == 200, f"pause route failed: {st} {p_res}"
-    st, _, r_res = call_api("POST", "/api/v1/telemetry/routing/routes/action", body={"id": route_id, "action": "resume"})
-    assert st == 200, f"resume route failed: {st} {r_res}"
-    st, _, d_res = call_api("POST", "/api/v1/telemetry/routing/routes/action", body={"id": route_id, "action": "delete"})
-    assert st == 200, f"delete route failed: {st} {d_res}"
-    print(f"  [OK] Managed BigQuery log route ({route_id}): estimate -> create -> enforce -> pause -> resume -> delete")
+        st, _, p_res = call_api("POST", "/api/v1/telemetry/routing/routes/action", body={"id": route_id, "action": "pause"})
+        assert st == 200, f"pause route failed: {st} {p_res}"
+        st, _, r_res = call_api("POST", "/api/v1/telemetry/routing/routes/action", body={"id": route_id, "action": "resume"})
+        assert st == 200, f"resume route failed: {st} {r_res}"
+        st, _, d_res = call_api("POST", "/api/v1/telemetry/routing/routes/action", body={"id": route_id, "action": "delete"})
+        assert st == 200, f"delete route failed: {st} {d_res}"
+        route_deleted = True
+        print(f"  [OK] Managed BigQuery log route ({route_id}): estimate -> create -> enforce -> pause -> resume -> delete")
+    finally:
+        if route_id and not route_deleted:
+            _safe_cleanup(f"delete route {route_id}",
+                          lambda: call_api("POST", "/api/v1/telemetry/routing/routes/action",
+                                           body={"id": route_id, "action": "delete"}))
 
     # 5f. Explicit synchronous discovery refresh (?refresh=1)
     st, ms_ref, disc_ref = call_api("GET", "/api/v1/telemetry/discover?refresh=1", timeout=180)

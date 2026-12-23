@@ -336,7 +336,7 @@ def events_query(ctx, src, asrc, rng, verdict="blocked", flt=None, limit=100, em
     if email:
         if not attr:
             return [], 0
-        where.append("o.email = @email AND NOT o.inferred")
+        where.append("o.email = @email AND NOT o.inferred AND IFNULL(o.origin, 'unknown') != 'automatic'")
     flags = ", ".join("o.f_%s" % k for k in FILTER_KEYS)
     sql = ("WITH %s\nSELECT o.ts, %s, o.app, o.operation, o.blocked, o.reason, o.text, o.template, %s, "
            "o.op_id AS id, COUNT(*) OVER () AS total\n"

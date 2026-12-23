@@ -89,7 +89,10 @@ export function chartCard({ title, subtitle, source, actions, height = 240, buil
 /** Mount chart cards into a grid, then build charts once attached (accurate widths). */
 export function mountCharts(container, cards) {
   append(container, cards);
-  requestAnimationFrame(() => cards.forEach((c) => { if (c.build) c.build(); }));
+  requestAnimationFrame(() => {
+    if (!container.isConnected) return;
+    cards.forEach((c) => { if (c.build) c.build(); });
+  });
 }
 
 export function currencyFmt(currency) {
@@ -354,7 +357,61 @@ export function quotaDetailTip(q, ccy = 'USD', { rawCost = null, costPartial = f
   return parts.length ? parts.join(' \u00b7 ') : null;
 }
 
-/** Crisp badge for a model/user costBasis (`billing_export`, `list_price`, `contract_price`, `included_quota`, `mixed`, `unpriced`). */
+const REPORTED_TIP = 'Google wrote this cost in the usage log for every call. It already includes regional and long-context rates, so it can differ from tokens times list price.';
+
+/**
+ * What the logs say beyond tokens: consumed quota (WTU) and cost that Google recorded, and calls that failed. null when
+ * there is nothing to show: an older Caps API reports none of it, and zero is not worth a line under every amount.
+ */
+export function meteringLine(row) {
+  const pm = (row && row.providerMetering) || null;
+  const parts = [];
+  if (pm && pm.requests > 0) {
+    parts.push(h('span', { 'data-tip': t('Recorded by Google in the usage log for {n} calls, included quota as well. In USD.', { n: fmt.int(pm.requests) }) },
+      t('{wtu} WTU \u00b7 Google-logged {cost}', { wtu: fmt.compact(pm.wtu), cost: fmt.currency(pm.costUsd, 'USD', { precise: true }) })));
+  }
+  if (row && isNum(row.failedRequests) && row.failedRequests > 0) {
+    parts.push(h('span', { class: 'text-warning', 'data-tip': t('Failed calls are not in the requests, tokens or cost.') }, t('{n} failed', { n: fmt.int(row.failedRequests) })));
+  }
+  if (!parts.length) return null;
+  return h('span', { class: 'cell-sub', 'data-testid': 'metering' }, parts.length > 1 ? [parts[0], ' \u00b7 ', parts[1]] : parts);
+}
+
+/** The metering fields of several rows added up; null where no row knows them (an older Caps API). */
+export function sumMetering(rows) {
+  const list = (Array.isArray(rows) ? rows : []).filter(Boolean);
+  const failed = list.map((r) => r.failedRequests).filter(isNum);
+  const parts = list.map((r) => r.providerMetering).filter(Boolean);
+  const add = (k) => parts.reduce((acc, p) => acc + (Number(p[k]) || 0), 0);
+  return {
+    failedRequests: failed.length ? failed.reduce((a, b) => a + b, 0) : null,
+    providerMetering: parts.length ? { requests: add('requests'), tokens: add('tokens'), wtu: add('wtu'), costUsd: add('costUsd') } : null,
+  };
+}
+
+/** `cell` with the metering line under it. */
+export function withMetering(cell, row) {
+  const line = meteringLine(row);
+  return line ? h('div', { class: 'cell-stack' }, cell, line) : cell;
+}
+
+/** Table columns for the same figures: zero is shown as 0, an unknown value as a dash. [] when no row knows any of them. */
+export function meteringColumns(rows, extra = {}) {
+  const list = Array.isArray(rows) ? rows : [];
+  const num = (key, label, value, format) => ({
+    key, label, align: 'num', value, csv: (r) => (isNum(value(r)) ? value(r) : ''), render: (r) => (isNum(value(r)) ? format(value(r)) : h('span', { class: 'text-muted' }, DASH)), ...extra,
+  });
+  const metered = (name) => (r) => (r.providerMetering ? r.providerMetering[name] : null);
+  return [
+    ...(list.some((r) => r && isNum(r.failedRequests)) ? [num('failedRequests', t('Failed requests'), (r) => r.failedRequests, fmt.int)] : []),
+    ...(list.some((r) => r && r.providerMetering) ? [
+      num('wtu', t('WTU used'), metered('wtu'), fmt.int),
+      num('googleCost', t('Google-logged cost (USD)'), metered('costUsd'), (v) => fmt.currency(v, 'USD', { precise: true })),
+    ] : []),
+  ];
+}
+
+/** Crisp badge for a model/user costBasis (`billing_export`, `list_price`, `server_reported`, `contract_price`, `included_quota`, `mixed`, `unpriced`). */
 export function costBasisBadge(basis, qb = null) {
   const q = qb || null;
   if (q && q.hasSplit) return quotaBadge(basis || q.costBasis, q);
@@ -365,6 +422,8 @@ export function costBasisBadge(basis, qb = null) {
       return badge(t('Contract price'), 'accent', { size: 'sm', title: t('Calculated from configured contract or override token prices.') });
     case 'list_price':
       return h('span', { class: ['quota-pill', 'regular'], 'data-tip': t('Estimated from observed token usage at official Google Cloud list prices.') }, t('List price'));
+    case 'server_reported':
+      return h('span', { class: ['quota-pill', 'regular'], 'data-tip': t(REPORTED_TIP) }, t('Google-logged cost'));
     case 'included_quota':
       if (q && !q.hasIncluded) return null;
       return h('span', { class: ['quota-pill', 'waived'], 'data-tip': t('Covered by Google included regular quota ($0 billed). Only overage usage beyond included quota counts toward cost caps.') }, t('Included quota'));
@@ -558,6 +617,13 @@ export function costShareCell(share) {
 }
 
 /** Live filtered subtotal strip rendered above User x Model tables. */
+function summaryMetering(rows) {
+  return meteringColumns(rows).map((c) => {
+    const total = rows.reduce((sum, r) => sum + (isNum(c.value(r)) ? c.value(r) : 0), 0);
+    return [c.label, c.render({ failedRequests: total, providerMetering: { wtu: total, costUsd: total } })];
+  });
+}
+
 export function filteredCostSummary(rows, ccy = 'USD', { showUserCount = true } = {}) {
   const list = Array.isArray(rows) ? rows : [];
   const users = new Set(list.map((r) => r.email || r.person).filter(Boolean)).size;
@@ -608,6 +674,7 @@ export function filteredCostSummary(rows, ccy = 'USD', { showUserCount = true } 
     showUserCount ? item(t('Users'), fmt.int(users)) : null,
     item(t('Models'), fmt.int(models)),
     item(t('Requests'), fmt.int(reqs)),
+    ...summaryMetering(rows).map(([label, value]) => item(label, value)),
     hasTok ? item(t('Total tokens'), fmt.compact(tokSum)) : null,
     incTok > 0 && isWaivedMode ? item(
       t('Included quota ($0)'),
@@ -872,7 +939,7 @@ export function openUserDrawer(uid, { onChanged, email, range, scope = null } = 
         DETAIL_PARTS.forEach(fetchPart);
         update();
       });
-      if (subEl) subEl.textContent = t('No recent activity');
+      if (subEl) subEl.textContent = t('Data source unavailable');
       return;
     }
     const d = mergeUserDetail(data.core, data.activity);
@@ -882,7 +949,8 @@ export function openUserDrawer(uid, { onChanged, email, range, scope = null } = 
       if (u.lastActive) subEl.textContent = t('Last active {time}', { time: fmt.relative(u.lastActive) });
       else subEl.textContent = (pending.core || pending.activity) ? t('Loading') : t('No recent activity');
     }
-    showAvatar(u.email || '?');
+    if (u.email || known) showAvatar(u.email || known);
+    else if (!pending.core && !pending.activity) showAvatar('?');
     view.render(d, { pending, errors, warnings: mergeWarnings(metas.core, metas.activity) });
   };
 
@@ -1033,6 +1101,11 @@ function costOf(d, modelRows) {
   return { total, ccy };
 }
 
+function agyRequestsText(m, totals) {
+  const text = t('{n} requests', { n: fmt.int(m.antigravityRequests) });
+  return totals && totals.failedRequests > 0 ? `${text} \u00b7 ${t('{n} failed', { n: fmt.int(totals.failedRequests) })}` : text;
+}
+
 /** Headline numbers; a value whose part is still loading shows a placeholder bar. */
 function detailStats(d, pending) {
   const m = d.metrics || {};
@@ -1070,11 +1143,11 @@ function detailStats(d, pending) {
     return h('div', { class: 'stat-row' },
       stat(t('Estimated cost'), show(pending.core, isNum(total) ? _formatModelMoney(total, ccy) : DASH), costSub),
       stat(t('Gemini Platform calls'), show(pending.core, fmt.int(m.agentPlatformCalls))),
-      stat(t('Antigravity tokens'), show(pending.core, fmt.compact(m.antigravityTokens)), pending.core ? null : t('{n} requests', { n: fmt.int(m.antigravityRequests) })));
+      stat(t('Antigravity tokens'), show(pending.core, fmt.compact(m.antigravityTokens)), pending.core ? null : agyRequestsText(m, d.modelTotals)));
   }
   return h('div', { class: 'stat-row' },
     stat(t('Estimated cost'), show(pending.core, isNum(total) ? _formatModelMoney(total, ccy) : DASH), costSub),
-    stat(t('Antigravity tokens'), show(pending.core, fmt.compact(m.antigravityTokens)), pending.core ? null : t('{n} requests', { n: fmt.int(m.antigravityRequests) })),
+    stat(t('Antigravity tokens'), show(pending.core, fmt.compact(m.antigravityTokens)), pending.core ? null : agyRequestsText(m, d.modelTotals)),
     stat(t('Gemini Enterprise prompts'), show(pending.activity, fmt.int(m.gePrompts))),
     stat(t('Agent calls'), show(pending.activity, fmt.int(m.agentCalls))),
     stat(t('Gemini Notebook prompts'), show(pending.activity, fmt.int(m.notebooklmPrompts))),
@@ -1130,6 +1203,7 @@ function modelsSection(d, range = null) {
             value: (r) => r.cost,
             csv: (r) => (isNum(r.cost) ? r.cost : ''),
           },
+          ...meteringColumns(modelRows),
           {
             key: 'costShare',
             label: t('Cost share'),
@@ -1174,7 +1248,7 @@ function activitySection(d, range = null) {
     [{ value: 'workspace', label: t('Workspace') }, { value: 'antigravity', label: 'Antigravity' }],
     'workspace', (v) => { if (actChart) actChart.update(actOpts(v)); }, { label: t('Activity') }) : null;
   const c = card({ title: t('Activity'), subtitle: rangeText(range), actions: actToggle, body: actHost });
-  requestAnimationFrame(() => { actChart = lineChart(actHost, actOpts('workspace')); });
+  requestAnimationFrame(() => { if (!actHost.isConnected) return; actChart = lineChart(actHost, actOpts('workspace')); });
   return c;
 }
 
@@ -1196,10 +1270,13 @@ function agySection(d) {
       c.classList.add('span-6');
       return c;
     })());
-  requestAnimationFrame(() => donutChart(modelHost, {
-    items: (ag.byModel || []).map((x, i) => ({ label: x.model, value: x.tokens, color: colorAt(i) })),
-    format: fmt.compact, centerValue: fmt.compact((ag.byModel || []).reduce((a, b) => a + (b.tokens || 0), 0)), centerLabel: t('tokens'), size: 140,
-  }));
+  requestAnimationFrame(() => {
+    if (!modelHost.isConnected) return;
+    donutChart(modelHost, {
+      items: (ag.byModel || []).map((x, i) => ({ label: x.model, value: x.tokens, color: colorAt(i) })),
+      format: fmt.compact, centerValue: fmt.compact((ag.byModel || []).reduce((a, b) => a + (b.tokens || 0), 0)), centerLabel: t('tokens'), size: 140,
+    });
+  });
   return grid;
 }
 
@@ -1311,6 +1388,9 @@ const ACTION_LABELS = {
   'workspace.projects_excluded': 'Workspace projects excluded',
   'workspace.projects_restored': 'Workspace projects restored',
   notify: 'Notification sent',
+  cap_request_approve: 'Cap increase approved',
+  cap_request_reject: 'Cap increase rejected',
+  cap_request_cancel: 'Cap increase request cancelled',
   enforce_run: 'Enforcement run',
   exception_save: 'Exception rule saved',
   exception_delete: 'Exception rule removed',
@@ -1373,11 +1453,14 @@ export function ruleSourceLabel(ruleSource, groups = []) {
   if (rs === 'project_default') return t('Project default');
   if (rs === 'per_project_scope') return t('Per-project scope');
   if (rs.startsWith('group:')) {
-    const gid = rs.slice(6);
-    const match = (groups || []).find((g) => (typeof g === 'string' ? g === gid : g && g.id === gid));
-    const name = match && typeof match === 'object' ? (match.name || gid) : gid;
-    const prio = match && typeof match === 'object' && isNum(match.priority) ? ` (#${match.priority})` : '';
-    return t('Group: {name}', { name: `${name}${prio}` });
+    // "group:a", or "group:a+group:b" when the strictest caps of several groups apply together.
+    const names = rs.split('+').filter((part) => part.startsWith('group:')).map((part) => {
+      const gid = part.slice(6);
+      const match = (groups || []).find((g) => (typeof g === 'string' ? g === gid : g && g.id === gid));
+      const name = match && typeof match === 'object' ? (match.name || gid) : gid;
+      return `${name}${match && typeof match === 'object' && isNum(match.priority) ? ` (#${match.priority})` : ''}`;
+    });
+    return names.length > 1 ? t('Groups: {names}', { names: names.join(', ') }) : t('Group: {name}', { name: names[0] });
   }
   return t('Default');
 }
@@ -1712,7 +1795,7 @@ function formatProjectCapLimit(limit, ccy) {
 }
 
 /** User 360 card: per-project usage, Regular/Overage split, cap limit, utilization and enforcement status. */
-function userProjectsCard(d) {
+export function userProjectsCard(d) {
   const pb = d && d.projectsBreakdown;
   if (!pb || !Array.isArray(pb.projects) || !pb.projects.length) return null;
   const ccy = pb.currency || (d.iam && d.iam.currency) || 'USD';
@@ -1761,9 +1844,10 @@ function userProjectsCard(d) {
         { key: 'tokens', label: t('Tokens'), align: 'num', format: fmt.compact },
         {
           key: 'estimatedCost', label: t('Estimated cost'), align: 'num',
-          render: (p) => quotaCostCell(p, ccy, { showSub: true }),
+          render: (p) => withMetering(quotaCostCell(p, ccy, { showSub: true }), p),
           value: (p) => (isNum(p.estimatedCost) ? p.estimatedCost : -1),
         },
+        ...meteringColumns(rows, { exportOnly: true }),
         {
           key: 'limit', label: t('Cap limit'), align: 'num', sortable: false,
           render: (p) => h('div', { class: 'cell-stack', style: 'align-items:flex-end' },
@@ -1909,24 +1993,30 @@ async function allAiAccessAction(drawer, d, action, onChanged) {
   });
   if (!ok) return;
   try {
-    const res = await (blocking ? postConfirmed : postAction)('/api/v1/users/access-action', { uid: d.user.uid, action });
+    const res = await (blocking ? postConfirmed : postAction)('/api/v1/users/access-action', { uid: d.user.uid, email, action });
     if (!res) return;
     const r = res.data || {};
+    const target = r.email || email || DASH;
     const warn = (r.warnings || []).map((w) => serverText(w)).join(' ');
     if (blocking) {
       const count = (r.removedRoles || []).length;
       toast({
         title: t('All AI access blocked'),
         text: warn
-          ? `${r.email}: ${warn}`
-          : t('{email}: {n} project AI IAM role(s) removed and dashboard access revoked.', { email: r.email, n: fmt.int(count) }),
+          ? `${target}: ${warn}`
+          : (count > 0
+            ? t('{email}: {n} project AI IAM role(s) removed and dashboard access revoked.', { email: target, n: fmt.int(count) })
+            : t('{email}: AI access denied via Caps API and dashboard sign-in blocked.', { email: target })),
         tone: warn ? 'warning' : 'success',
         timeout: warn ? 10000 : 5000,
       });
     } else {
+      const restored = (r.restoredRoles || []).filter(Boolean);
       toast({
         title: t('AI access restored'),
-        text: t('{email}: restored {roles} and unblocked dashboard sign-in.', { email: r.email, roles: (r.restoredRoles || []).join(', ') || DASH }),
+        text: restored.length > 0
+          ? t('{email}: restored {roles} and unblocked dashboard sign-in.', { email: target, roles: restored.join(', ') })
+          : t('{email}: AI access restored and dashboard sign-in unblocked.', { email: target }),
         tone: 'success',
       });
     }
@@ -1999,6 +2089,7 @@ const _SAFE_DATASET_RE = /^[A-Za-z0-9_]{1,1024}$/;
 const _SAFE_ROLE_RE = /^roles\/[a-zA-Z0-9._-]+$/;
 const _SAFE_SA_RE = /^[a-z0-9._%+\-]+@[a-z0-9.\-]+\.iam\.gserviceaccount\.com$/;
 const _SAFE_TOKEN_RE = /^[a-z][a-z0-9-]{1,62}$/;
+const _SAFE_ORG_RE = /^\d{1,30}$/;
 
 function _buildDynamicProjectsCommand(d, selectedPids) {
   const hub = (d && d.hub) || {};
@@ -2049,22 +2140,29 @@ export function openCapsOnboardingModal(ctx, { projects = null, onChanged = null
   let initializedSelection = false;
   let latestPlan = null;
   let dirty = false;
+  let closed = false;
+  let loadAc = null;
+  let m = null;
+  const isAlive = () => !closed && Boolean(m && m.dialog.isConnected);
 
   const notifyChanged = async () => {
     dirty = true;
     if (ctx && typeof ctx.reloadBootstrap === 'function') {
       try { await ctx.reloadBootstrap(); } catch (e) { /* keep current bootstrap */ }
     }
-    if (typeof onChanged === 'function') onChanged();
   };
 
   const loadPlan = async (refresh = false) => {
+    if (loadAc) loadAc.abort();
+    const ac = new AbortController();
+    loadAc = ac;
     mount(host, skeleton('lines'));
     const params = {};
     if (Array.isArray(projects) && projects.length && !refresh) params.projects = projects.join(',');
     if (refresh) params.refresh = '1';
     try {
-      const res = await api.get('/api/v1/governance/antigravity/caps-onboarding', params, { signal: ctx && ctx.signal });
+      const res = await api.get('/api/v1/governance/antigravity/caps-onboarding', params, { signal: ac.signal });
+      if (ac.signal.aborted || !isAlive()) return;
       latestPlan = res.data || {};
       const validIds = new Set((latestPlan.projects || []).map((p) => p.id));
       if (!initializedSelection) {
@@ -2076,7 +2174,7 @@ export function openCapsOnboardingModal(ctx, { projects = null, onChanged = null
       }
       renderPlan(latestPlan);
     } catch (err) {
-      if (isAbort(err)) return;
+      if (isAbort(err) || ac.signal.aborted || !isAlive()) return;
       mount(host, errorState(err, { compact: true, onRetry: () => loadPlan(true) }));
     }
   };
@@ -2150,7 +2248,8 @@ export function openCapsOnboardingModal(ctx, { projects = null, onChanged = null
     const hub = d.hub || {};
     const cmds = d.commands || {};
     const admin = isAdmin();
-    const hasOrgCmd = Boolean(cmds.gcloudOrg && hub.orgId);
+    const safeOrgId = _SAFE_ORG_RE.test(String(hub.orgId || '').trim()) ? String(hub.orgId).trim() : '';
+    const hasOrgCmd = Boolean(cmds.gcloudOrg && safeOrgId);
     if (mode === 'org' && !hasOrgCmd) mode = 'projects';
 
     const buildPrepareCmd = (isOrg, picked, iamCode) => {
@@ -2158,8 +2257,8 @@ export function openCapsOnboardingModal(ctx, { projects = null, onChanged = null
       const rawDs = String(hub.auditDataset || '').trim();
       const dsFlag = (rawDs && rawDs !== 'ge_analytics' && _SAFE_DATASET_RE.test(rawDs)) ? ` --dataset ${rawDs}` : '';
       const lines = ['# 1. Create BigQuery Log Router sinks (partitioned tables) & Vertex AI logging inside ~/gcp-ai-usage-caps-api'];
-      if (isOrg && hub.orgId) {
-        lines.push(`./scripts/prepare.sh --project ${hubProj}${dsFlag} --scope-type organization --scope-ids ${hub.orgId} --aggregated-sink`);
+      if (isOrg && safeOrgId) {
+        lines.push(`./scripts/prepare.sh --project ${hubProj}${dsFlag} --scope-type organization --scope-ids ${safeOrgId} --aggregated-sink`);
       } else {
         const spokes = picked.filter((p) => p !== hubProj);
         lines.push(`./scripts/prepare.sh --project ${hubProj}${dsFlag}${spokes.length ? ` --managed-projects ${spokes.join(',')}` : ''}`);
@@ -2506,18 +2605,29 @@ export function openCapsOnboardingModal(ctx, { projects = null, onChanged = null
   const recheckBtn = button({ label: t('Re-check coverage'), icon: 'refresh' });
   recheckBtn.addEventListener('click', async () => {
     setBusy(recheckBtn, true, t('Checking'));
-    await loadPlan(true);
-    await notifyChanged();
-    setBusy(recheckBtn, false);
+    try {
+      await loadPlan(true);
+      if (isAlive()) await notifyChanged();
+    } finally {
+      if (isAlive()) setBusy(recheckBtn, false);
+    }
   });
   const closeBtn = button({ label: t('Close'), variant: 'primary' });
-  const m = openModal({
+  let notified = false;
+  m = openModal({
     title: t('Connect projects to Caps API'),
     subtitle: t('Select uncovered projects or connect your entire organization in 3 quick steps.'),
     wide: true,
     body: (el) => append(el, [host]),
     footer: (el) => append(el, [recheckBtn, h('span', { class: 'spacer' }), closeBtn]),
-    onClose: () => { if (dirty && typeof onChanged === 'function') onChanged(); },
+    onClose: () => {
+      closed = true;
+      if (loadAc) loadAc.abort();
+      if (dirty && !notified && typeof onChanged === 'function') {
+        notified = true;
+        onChanged();
+      }
+    },
   });
   closeBtn.addEventListener('click', () => m.close());
   loadPlan(false);

@@ -9,7 +9,7 @@ Google Cloud의 생성형 AI 사용 현황, 비용, 보안, 접근 통제를 하
 Gemini Enterprise · Gemini Platform · Gemini Notebook · Antigravity · Model Armor · FinOps
 
 [![CI Tests](https://github.com/ldu1225/ai-control-plane/actions/workflows/tests.yml/badge.svg)](https://github.com/ldu1225/ai-control-plane/actions/workflows/tests.yml)
-[![Release](https://img.shields.io/badge/release-v2.10.0-18181B?style=flat-square)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v2.11.0-18181B?style=flat-square)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-Apache%202.0-18181B?style=flat-square)](LICENSE)
 [![Cloud Run](https://img.shields.io/badge/Google%20Cloud-Cloud%20Run-18181B?style=flat-square&logo=googlecloud&logoColor=white)](#3-빠른-시작-명령-한-번으로-배포)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-18181B?style=flat-square&logo=python&logoColor=white)](#2-아키텍처)
@@ -1101,6 +1101,20 @@ Caps API 프로젝트 하드 캡은 그 프로젝트의 모든 주체를 막습�
 
 **Caps API 1.8.x와 함께 쓸 때**: 기존 기능은 그대로입니다. 위의 새 항목은 숨기고 업그레이드 안내를 보여 줍니다. Gemini Platform 차단은 새로 켤 수 없고, 이미 켜져 있으면 유지됩니다. Caps API를 1.9.0 미만으로 되돌리기 전에는 **배치 예측 작업도 차단**을 끄고 집행이 한 번 끝날 때까지 기다리세요. 이전 버전은 그 권한이 든 거부 정책을 읽지 못합니다. 되돌려도 안전한지는 Caps API의 `GET /v1/caps/rollback-check`가 알려 줍니다.
 
+### 8.9 한도 증액 요청, 여러 그룹의 한도, Google이 기록한 금액 (v2.11.0, Caps API 1.10.0 이상)
+
+**한도 증액 요청**(**검토 및 접근**): 열린 요청 수가 배지로 보입니다. 관리자는 금액을 바꿔 승인하거나, 메모와 함께 거절하거나, 취소합니다. **이번 주기만**으로 승인하면 초기화 후 이전 한도로 돌아갑니다. 이미 처리된 요청을 다시 누르면 목록을 새로 읽습니다. 신청은 Caps API의 `POST /v1/cap-requests`로 받습니다(사내 포털 연동). 이 콘솔에는 사용자가 직접 신청하는 화면이 없습니다.
+
+**여러 그룹에 속한 사람**(정책 편집): 우선순위가 높은 그룹의 한도를 쓸지, 속한 모든 그룹 중 **가장 낮은 한도**를 쓸지 고릅니다. 어느 쪽으로 바꾸든 영향을 미리 보고 확인해야 저장됩니다.
+
+**경고 단계**(정책 편집): 본인 사용 현황의 경고 비율을 1~5개 정합니다. 비우면 기본값(75%, 90%)입니다.
+
+**사용량 화면**: Google이 로그에 기록한 금액과 WTU, 실패한 호출 수가 함께 보입니다. 실패한 호출은 요청 수와 금액에 넣지 않습니다. 계약 단가를 넣은 모델은 계약 단가로 계산합니다.
+
+**WTU 풀**: 모두에게 적용되는 다음 초기화 시각 하나를 표시 시간대와 함께 보여 줍니다. 새 주기의 사용이 아직 없어 추정한 시각이면 추정이라고 표시합니다.
+
+**BigQuery 없이 설치한 Caps API**: Gemini Enterprise 요청 수를 볼 수 없고 조회 기간이 로그 보존 기간까지라는 안내가 나옵니다.
+
 ---
 
 ## 9. 설정 구조 (config.yaml, 환경 변수, 화면 설정)
@@ -1208,7 +1222,7 @@ Caps API 프로젝트 하드 캡은 그 프로젝트의 모든 주체를 막습�
 # 1. 이미지 빌드
 gcloud artifacts repositories create ai-control-plane --repository-format=docker --location=REGION --project=PROJECT_ID
 gcloud builds submit --project=PROJECT_ID --region=REGION \
-  --tag REGION-docker.pkg.dev/PROJECT_ID/ai-control-plane/ai-control-plane:2.10.0 .
+  --tag REGION-docker.pkg.dev/PROJECT_ID/ai-control-plane/ai-control-plane:2.11.0 .
 
 # 2. 변수 파일 작성 후 적용 (terraform.tfvars는 Git 제외)
 cd terraform

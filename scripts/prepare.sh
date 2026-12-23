@@ -81,7 +81,7 @@ if [[ -n "$CLI_PROJECTS" ]]; then
     FORWARD_ARGS+=("$arg")
     idx=$((idx + 1))
   done
-  for raw_pid in "${MULTI_LIST[@]}"; do
+  for raw_pid in ${MULTI_LIST[@]+"${MULTI_LIST[@]}"}; do
     pid="$(normalize_project_id "$raw_pid")"
     [[ -n "$pid" ]] || continue
     "$0" --project "$pid" ${FORWARD_ARGS[@]+"${FORWARD_ARGS[@]}"}

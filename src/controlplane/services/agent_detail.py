@@ -28,7 +28,7 @@ from .. import config, timeutil
 from ..gcp import GcpError
 from ..httpkit import ApiError
 from . import agents, governance, monitoring
-from .base import describe_error, iso, parse_rfc3339, ratio, to_int
+from .base import describe_error, iso, parse_rfc3339, ratio, require_identity_admin, to_int
 from .monitoring import Distribution
 
 LOG = logging.getLogger("controlplane.agent_detail")
@@ -135,9 +135,9 @@ def target(ctx):
         raise ApiError("bad_request", "Parameter 'region' must be one of the configured Agent Engine regions.")
     if not ENGINE_ID_RE.match(engine_id):
         raise ApiError("bad_request", "Parameter 'engine' must be an Agent Engine resource ID.")
-    ctx.params["project"] = project  # scopes the inventory (and its cache entry) to this project
     if project not in ctx.all_projects:
         raise ApiError("bad_request", "Parameter 'project' must be a project connected to this workspace.")
+    ctx.params["project"] = project  # scopes the inventory (and its cache entry) to this project
     engines, _ok = ctx.memo("reasoning_engines", "all", agents.reasoning_engines, ttl=300)
     for listed_region, engine in engines:
         if listed_region == region and (engine.get("_project") or ctx.project) == project and \
@@ -965,6 +965,12 @@ def _ordered(spans):
             walk(span["id"], depth + 1)
 
     walk(None, 0)
+    # Break pure parent cycles (including self-loops) so every span is emitted once instead of silently dropped.
+    for span in sorted(spans, key=lambda s: s["start"] or floor):
+        if span["id"] not in seen:
+            seen.add(span["id"])
+            out.append((span, 0))
+            walk(span["id"], 1)
     return out
 
 
@@ -1277,6 +1283,7 @@ def playground(ctx):
 
     The message reaches the agent unchanged: the control plane does not screen it. Prompt and response screening
     (for example Model Armor) is whatever the deployed agent and its project have in place."""
+    require_identity_admin(ctx)
     t = target(ctx)
     message = ctx.body.get("message")
     if not isinstance(message, str) or not message.strip() or len(message) > PLAYGROUND_MAX_CHARS:

@@ -108,9 +108,8 @@ class LayerMergeTest(unittest.TestCase):
                          "security:\n  admins: [main@example.com]\nbranding:\n  organization_name: From Yaml\n")
             with open(os.path.join(tmp, "config.local.yaml"), "w", encoding="utf-8") as fh:
                 fh.write("workspace:\n  audit_dataset: local_ds\nsecurity:\n  admins: [local@example.com]\n")
-            with mock.patch.dict(os.environ, {"CONFIG_PATH": main}):
-                settings, loaded = config.load_base_settings({"ORGANIZATION_NAME": "From Env",
-                                                              "ADMIN_EMAILS": "env@example.com"})
+            settings, loaded = config.load_base_settings({"CONFIG_PATH": main, "ORGANIZATION_NAME": "From Env",
+                                                          "ADMIN_EMAILS": "env@example.com"})
         self.assertEqual(loaded, ["config.yaml", "config.local.yaml"])
         self.assertEqual(settings["workspace"]["project_id"], "yaml-project")
         self.assertEqual(settings["workspace"]["audit_dataset"], "local_ds")

@@ -65,6 +65,7 @@ BUILTIN_PAGES = {
 }
 
 TRANSIENT_CODES = {"timeout", "query_failed", "upstream_unavailable", "credentials_unavailable", "api_error",
+                   "internal_error", "cost_limit", "caps_api_error",
                    # Caps API outage / degraded-mode copy (services/caps_usage.py): never cached as a good answer.
                    "caps_api_unavailable", "caps_api_stale"}
 
@@ -422,8 +423,18 @@ def parse_rfc3339(value):
 # ---------------------------------------------------------------------------
 
 def human_sql(col):
-    return ("(%s LIKE '%%@%%' AND NOT ENDS_WITH(%s, '.gserviceaccount.com') AND NOT STARTS_WITH(%s, 'principal://'))"
-            % (col, col, col))
+    """BigQuery predicate matching human principals (Google accounts and Workforce Identity Federation subjects)
+    while excluding service accounts, groups, domains, deleted principals, principalSets, and agent identities."""
+    lc = "LOWER(%s)" % col
+    return (
+        "((%s LIKE '%%@%%' AND NOT ENDS_WITH(%s, '.gserviceaccount.com')"
+        " AND NOT STARTS_WITH(%s, 'principal://')"
+        " AND NOT REGEXP_CONTAINS(%s, r'^(group|domain|deleted|serviceaccount|principalset):'))"
+        " OR REGEXP_CONTAINS(%s, r'^principal://iam\\.googleapis\\.com/locations/global/workforcepools/[^/]+/subject/[^\\s]+$')"
+        " OR (STARTS_WITH(%s, 'principal://goog/subject/') AND %s LIKE '%%@%%'"
+        " AND NOT ENDS_WITH(%s, '.gserviceaccount.com')))"
+        % (lc, lc, lc, lc, lc, lc, lc, lc)
+    )
 
 
 def bucket_sql(ts):
@@ -516,7 +527,10 @@ class Ctx:
     def selected_project(self):
         raw = (self.params.get("project") or "all").strip().lower()
         if raw and raw != "all" and config.valid_project(raw):
-            return raw
+            if any(p.lower() == raw for p in self.known_projects):
+                return raw
+            if any(p.lower() == raw for p in self.all_projects):
+                return raw
         return "all"
 
     def _crm_discovered(self, blocking=True):
@@ -938,6 +952,7 @@ class Ctx:
             self._cached_audit_loc_ready = True
             return None
         loc_scores = {}
+        loc_projects = {}
         primary_loc = None
         for idx, proj in enumerate(projects):
             if (proj, dataset) in self._dataset_failed:
@@ -954,10 +969,17 @@ class Ctx:
             if idx == 0:
                 primary_loc = loc
             loc_scores[loc] = loc_scores.get(loc, 0) + max(len(groups), 1)
+            loc_projects.setdefault(loc, []).append(proj)
         if len(loc_scores) <= 1:
             chosen = next(iter(loc_scores), None)
         else:
             chosen = max(loc_scores.keys(), key=lambda l: (loc_scores[l], 1 if l == primary_loc else 0))
+            dropped = sorted(p for loc, ps in loc_projects.items() if loc != chosen for p in ps)
+            if dropped:
+                self.warn("bigquery:%s" % dataset, "partial_data",
+                          "Audit datasets span multiple BigQuery locations (%s); querying %s and skipping %d "
+                          "project(s) in other locations."
+                          % (", ".join(sorted(loc_scores)), chosen, len(dropped)))
         self._cached_audit_loc = chosen
         self._cached_audit_loc_ready = True
         return chosen

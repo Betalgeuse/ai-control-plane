@@ -170,7 +170,7 @@ export function toCsv(columns, rows) {
   };
   const lines = [columns.map((c) => esc(c.label)).join(',')];
   for (const row of rows) {
-    lines.push(columns.map((c) => esc(c.csv ? c.csv(row) : row[c.key])).join(','));
+    lines.push(columns.map((c) => esc(c.csv ? c.csv(row) : (c.value ? c.value(row) : row[c.key]))).join(','));
   }
   return lines.join('\r\n');
 }

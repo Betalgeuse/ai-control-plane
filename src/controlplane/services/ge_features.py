@@ -36,7 +36,7 @@ import re
 from .. import config
 from ..gcp import GcpError
 from ..httpkit import ApiError
-from . import base as _base, governance
+from . import base as _base, governance, route_snapshots
 from .base import discovery_host, discovery_locations, require_identity_admin
 
 LOG = logging.getLogger("controlplane.ge_features")
@@ -171,7 +171,7 @@ def _mark_de_disabled(ctx, project, location):
 
 
 def _maybe_clear_disabled(ctx):
-    if str((getattr(ctx, "params", None) or {}).get("refresh") or "").lower() not in ("1", "true"):
+    if str((getattr(ctx, "params", None) or {}).get("refresh") or "").lower() not in ("1", "true", "yes"):
         return
     cache = getattr(getattr(ctx, "app", None), "cache", None)
     if cache is not None and hasattr(cache, "clear"):
@@ -638,9 +638,12 @@ def apply(ctx):
         "apps": audit_apps,
         **counts,
     })
-    cache = getattr(getattr(ctx, "app", None), "cache", None)
+    app = getattr(ctx, "app", None)
+    cache = getattr(app, "cache", None)
     if cache is not None:
         cache.clear()
+    if app is not None:
+        route_snapshots.purge(app)
     return dict(results=results, auditLogged=logged, **counts)
 
 

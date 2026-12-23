@@ -228,17 +228,16 @@ _RUNTIME_SA_LOCK = threading.Lock()
 
 def runtime_service_account(environ=None):
     """E-mail of the service account this deployment runs as: RUNTIME_SERVICE_ACCOUNT, else the metadata server
-    (Cloud Run), else None."""
+    (Cloud Run), else None. Only a successful metadata lookup is cached so transient errors retry."""
     environ = os.environ if environ is None else environ
     explicit = (environ.get("RUNTIME_SERVICE_ACCOUNT") or "").strip().lower()
     if explicit:
         return explicit
+    if not environ.get("K_SERVICE"):
+        return None
     with _RUNTIME_SA_LOCK:
-        if _RUNTIME_SA["checked"]:
+        if _RUNTIME_SA["value"]:
             return _RUNTIME_SA["value"]
-        _RUNTIME_SA["checked"] = True
-        if not environ.get("K_SERVICE"):
-            return None
         try:
             import urllib.request
             req = urllib.request.Request(
@@ -246,10 +245,13 @@ def runtime_service_account(environ=None):
                 headers={"Metadata-Flavor": "Google"})
             with urllib.request.urlopen(req, timeout=2) as resp:  # nosec B310 - fixed metadata server URL
                 value = resp.read(320).decode("utf-8").strip().lower()
-            _RUNTIME_SA["value"] = value if "@" in value else None
+            if "@" in value:
+                _RUNTIME_SA["value"] = value
+                _RUNTIME_SA["checked"] = True
+                return value
         except Exception:  # pylint: disable=broad-except
-            _RUNTIME_SA["value"] = None
-        return _RUNTIME_SA["value"]
+            pass
+        return None
 
 
 def scheduler_identity(headers, settings, verifier, path):
@@ -301,8 +303,8 @@ def anonymous_key(headers, peer, environ=None):
     return peer or "unknown"
 
 
-def guest_identity(headers, peer):
-    return Identity("", "viewer", GUEST_MODE, "guest:%s" % client_key(headers, peer))
+def guest_identity(headers, peer, environ=None):
+    return Identity("", "viewer", GUEST_MODE, "guest:%s" % anonymous_key(headers, peer, environ))
 
 
 def authenticate(headers, peer, settings, verifier, environ=None, sessions=None, settings_mgr=None):
@@ -315,7 +317,7 @@ def authenticate(headers, peer, settings, verifier, environ=None, sessions=None,
         user = sessions.user_from_headers(headers, settings) if sessions is not None else None
         if user is None:
             if sec.get("guest_access"):
-                return guest_identity(headers, peer)
+                return guest_identity(headers, peer, environ)
             raise ApiError("unauthenticated", "Sign in to continue.")
         email = user["email"]
         role = "admin" if (email == "admin" or user.get("role") == "admin" or

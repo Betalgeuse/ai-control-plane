@@ -166,10 +166,14 @@ def ev_cte(has_msg, has_act):
     ctes = []
     use_prompt = use_upload = "FALSE"
     if has_msg:
-        ctes.append("msg_used AS (SELECT COUNTIF(is_prompt AND ts >= @start_ts) > 0 AS prompts, "
-                    "COUNTIF(is_upload AND ts >= @start_ts) > 0 AS uploads FROM msg)")
-        use_prompt = "(SELECT prompts FROM msg_used)"
-        use_upload = "(SELECT uploads FROM msg_used)"
+        # Evaluate message-log presence independently for current and previous periods so enabling the message log
+        # mid-comparison does not suppress previous-period activity-log prompts/uploads.
+        ctes.append("msg_used AS (SELECT COUNTIF(is_prompt AND ts >= @start_ts) > 0 AS cur_prompts, "
+                    "COUNTIF(is_prompt AND ts < @start_ts) > 0 AS prev_prompts, "
+                    "COUNTIF(is_upload AND ts >= @start_ts) > 0 AS cur_uploads, "
+                    "COUNTIF(is_upload AND ts < @start_ts) > 0 AS prev_uploads FROM msg)")
+        use_prompt = "IF(ts >= @start_ts, (SELECT cur_prompts FROM msg_used), (SELECT prev_prompts FROM msg_used))"
+        use_upload = "IF(ts >= @start_ts, (SELECT cur_uploads FROM msg_used), (SELECT prev_uploads FROM msg_used))"
     parts = []
     if has_msg:
         parts.append("SELECT ts, email, IF(is_prompt AND %s, 1, 0) AS prompt, IF(is_upload AND %s, 1, 0) AS upload, "
@@ -366,7 +370,7 @@ def _top_users(ctx, msrc, asrc, rng):
         ctes += act_ctes(asrc, start_param="start_ts")[0]
     ctes.append(ev_cte(bool(msrc), bool(asrc)))
     sql = ("WITH %s\nSELECT email, SUM(prompt) AS prompts, SUM(agent_call) AS agent_calls, SUM(upload) AS uploads, "
-           "MAX(IF(human = 1, ts, NULL)) AS last_active\nFROM ev WHERE %s\nGROUP BY email\n"
+           "MAX(IF(human = 1, ts, NULL)) AS last_active\nFROM ev WHERE %s AND human = 1\nGROUP BY email\n"
            "ORDER BY prompts DESC, agent_calls DESC, email\nLIMIT 25" % (",\n".join(ctes), human_sql("email")))
     rows = ctx.query(sql, range_params(rng, with_prev=False), "gemini_enterprise")
     return [{"uid": uid_for(r["email"]), "email": r["email"], "prompts": to_int(r.get("prompts")),
@@ -591,7 +595,7 @@ def licenses(ctx):
     configs, purchased, configs_ok = [], None, False
     seen_configs = set()
     users, users_ok = [], False
-    seen_users = set()
+    seen_users = {}
     for proj in projects:
         is_primary = proj == ctx.project
         for loc in locations:
@@ -636,14 +640,18 @@ def licenses(ctx):
                 email = (item.get("userPrincipal") or "").strip().lower()
                 if not email:
                     continue
-                ukey = (email, loc)
-                if ukey in seen_users:
-                    continue
-                seen_users.add(ukey)
+                ukey = (proj, email, loc)
                 last = parse_rfc3339(item.get("lastLoginTime"))
                 idle = (today - last.astimezone(tz).date()).days if last else None
-                users.append({"uid": uid_for(email), "email": email, "state": item.get("licenseAssignmentState"),
-                              "lastLogin": iso(last), "idleDays": idle, "location": loc, "project": proj})
+                entry = {"uid": uid_for(email), "email": email, "state": item.get("licenseAssignmentState"),
+                         "lastLogin": iso(last), "idleDays": idle, "location": loc, "project": proj}
+                prev_idx = seen_users.get(ukey)
+                if prev_idx is not None:
+                    if users[prev_idx].get("state") != "ASSIGNED" and entry["state"] == "ASSIGNED":
+                        users[prev_idx] = entry
+                    continue
+                seen_users[ukey] = len(users)
+                users.append(entry)
     if configs_ok:
         out["configs"], out["purchased"] = configs, purchased
     if users_ok:

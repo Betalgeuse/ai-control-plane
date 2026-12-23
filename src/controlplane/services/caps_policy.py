@@ -19,7 +19,11 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
+import hmac
 import json
+import os
+import threading
+import time
 
 from ..caps_client import CapsApiError, api_error_for
 from ..httpkit import ApiError
@@ -38,7 +42,7 @@ BASE_FIELDS = CAP_FIELDS + SERVICE_FIELDS + (
     "currency", "period", "window", "reset_timezone", "reset_time", "reset_weekday", "reset_day", "cycle_days",
     "cycle_start", "enforcement_mode", "enforcement_backend", "cap_scope", "exclude_included_quota", "project_defaults",
     "wtu_anchor_project", "wtu_edition", "service_account_caps", "workspace_timezone",
-    "block_batch_prediction")
+    "block_batch_prediction", "group_resolution")
 KINDS = ("user", "service_account", "workforce")
 # Groups of the Caps answer that hold people a run does not suspend now but a later one can.
 PENDING_GROUPS = ("deferred", "held", "review")
@@ -74,6 +78,10 @@ def _norm(name, value):
         return bool(value)
     if name == "currency":
         return str(value or "").upper()
+    if name == "group_resolution":
+        return str(value or "priority")   # an older Caps API: priority decides
+    if name == "user_warning_thresholds":
+        return sorted({to_int(v) for v in value or ()})
     return value
 
 
@@ -83,6 +91,10 @@ def _relaxes(name, old, new):
         return new == 0 or (old > 0 and new > old)
     if name in SERVICE_FIELDS:
         return set(new) <= set(old)
+    if name == "user_warning_thresholds":
+        return True   # a warning level never suspends anyone
+    # group_resolution can suspend people in both directions: with priority the first group may leave a limit to the
+    # default cap that another group sets higher.
     return (name, new) in (("enforcement_mode", "manual"), ("enforcement_backend", "notify_only"),
                            ("block_batch_prediction", False),
                            ("service_account_caps", "explicit_only"), ("exclude_included_quota", True))
@@ -167,7 +179,7 @@ def _caused(rows):
 
 def _ask(client, body, caused_only=False):
     """The normalized preview, or raises CapsApiError. Anything but an explicit true is "not determinate"."""
-    data = client.write("POST", PREVIEW_PATH, body)
+    data = client.write("POST", PREVIEW_PATH, body, invalidate=False)
     data = data if isinstance(data, dict) else {}
     counts = data.get("counts") if isinstance(data.get("counts"), dict) else {}
     suspend, extend = _rows(data.get("would_suspend")), _rows(data.get("would_extend"))
@@ -228,16 +240,74 @@ def _total(answer):
         len(answer["projects"])
 
 
-def _token(body, current, answer):
-    doc = {"v": 1, "b": _digest(body), "p": _base_digest(current), "d": answer["determinate"], "n": _total(answer),
-           "t": answer["truncated"], "k": _impacted(answer)}
-    return base64.urlsafe_b64encode(json.dumps(doc, separators=(",", ":")).encode("ascii")).decode("ascii")
+TOKEN_TTL = 600
+_TOKEN_MAX_LEN = 65536
+_TOKEN_PURPOSE = b"control-plane/caps-policy-preview"
+_EPHEMERAL_LOCK = threading.Lock()
+_EPHEMERAL_KEY = None
 
 
-def _covered(token, body, current, answer):
+def _ephemeral_key():
+    global _EPHEMERAL_KEY  # pylint: disable=global-statement
+    if _EPHEMERAL_KEY is None:
+        with _EPHEMERAL_LOCK:
+            if _EPHEMERAL_KEY is None:
+                _EPHEMERAL_KEY = os.urandom(32)
+    return _EPHEMERAL_KEY
+
+
+def _token_key(ctx=None):
+    """Derives an HMAC-SHA256 signing key from the app's session secret (or Caps API key when running under IAP
+    without SESSION_SECRET, or a process-local random secret in tests/local runs without either)."""
+    app = getattr(ctx, "app", None) if ctx is not None else None
+    environ = getattr(app, "environ", None)
+    raw = ""
+    if environ is not None and hasattr(environ, "get"):
+        raw = str(environ.get("SESSION_SECRET") or "").strip() or str(environ.get("CAPS_API_KEY") or "").strip()
+    if not raw:
+        client = getattr(app, "caps_client", None)
+        for attr in ("api_key", "_api_key"):
+            api_key = getattr(client, attr, None)
+            if isinstance(api_key, str) and api_key.strip():
+                raw = api_key.strip()
+                break
+    seed = raw.encode("utf-8") if raw else _ephemeral_key()
+    return hmac.new(seed, _TOKEN_PURPOSE, hashlib.sha256).digest()
+
+
+def _b64e(raw):
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _b64d(text):
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+def _token(body, current, answer, ctx=None, now=None):
+    ts = int(time.time() if now is None else now)
+    doc = {"v": 2, "iat": ts, "exp": ts + TOKEN_TTL, "b": _digest(body), "p": _base_digest(current),
+           "d": answer["determinate"], "n": _total(answer), "t": answer["truncated"], "k": _impacted(answer)}
+    payload = _b64e(json.dumps(doc, separators=(",", ":"), sort_keys=True).encode("ascii"))
+    mac = _b64e(hmac.new(_token_key(ctx), payload.encode("ascii"), hashlib.sha256).digest())
+    return "%s.%s" % (payload, mac)
+
+
+def _covered(token, body, current, answer, ctx=None, now=None):
     try:
-        doc = json.loads(base64.urlsafe_b64decode(token.encode("ascii")))
-        if doc["v"] != 1 or doc["b"] != _digest(body) or doc["p"] != _base_digest(current):
+        if not isinstance(token, str) or not token or len(token) > _TOKEN_MAX_LEN or token.count(".") != 1:
+            return False
+        payload, mac = token.split(".")
+        expected = _b64e(hmac.new(_token_key(ctx), payload.encode("ascii"), hashlib.sha256).digest())
+        if not hmac.compare_digest(mac.encode("ascii"), expected.encode("ascii")):
+            return False
+        doc = json.loads(_b64d(payload))
+        if not isinstance(doc, dict) or doc.get("v") != 2:
+            return False
+        exp = doc.get("exp")
+        ts = int(time.time() if now is None else now)
+        if isinstance(exp, bool) or not isinstance(exp, int) or exp <= ts:
+            return False
+        if doc["b"] != _digest(body) or doc["p"] != _base_digest(current):
             return False
         if doc["d"] and not answer["determinate"]:
             return False
@@ -246,7 +316,7 @@ def _covered(token, body, current, answer):
         if doc["t"] or answer["truncated"]:
             return _total(answer) <= doc["n"]   # the lists are cut; the exact counts still bind
         return set(_impacted(answer)) <= set(doc["k"])
-    except (ValueError, KeyError, TypeError, AttributeError, binascii.Error):
+    except (ValueError, KeyError, TypeError, AttributeError, binascii.Error, UnicodeError):
         return False
 
 
@@ -354,7 +424,7 @@ def preview(ctx, body):
         out.update(_public(answer))
         out["enforcementMode"] = answer["enforcementMode"] or dict(change.current, **body).get("enforcement_mode")
         if not change.blockers:
-            out["token"] = _token(body, change.current, answer)
+            out["token"] = _token(body, change.current, answer, ctx=ctx)
     out["blockers"] = [{"code": code, "message": MESSAGES[code]} for code in dict.fromkeys(change.blockers)]
     return out
 
@@ -374,7 +444,7 @@ def authorize(ctx, body, token=None):
         raise api_error_for(err)
     if change.blockers:
         raise _error(change.blockers[0])
-    if not isinstance(token, str) or not _covered(token, body, change.current, answer):
+    if not isinstance(token, str) or not _covered(token, body, change.current, answer, ctx=ctx):
         raise _error("preview_stale")
     return {"revision": answer["revision"], "audit": _audit(answer, fields=change.risky)}
 
@@ -445,9 +515,9 @@ def confirm_change(ctx, target, ident, method, rule=None, stored=None):
         out["blockers"] = [{"code": "preview_indeterminate", "message": MESSAGES["preview_indeterminate"]}]
         raise ApiError("preview_indeterminate", MESSAGES["preview_indeterminate"], details={"preview": out})
     token = given.get("previewToken")
-    if isinstance(token, str) and token and _covered(token, change, {}, answer) and (
+    if isinstance(token, str) and token and _covered(token, change, {}, answer, ctx=ctx) and (
             not asks or given.get("confirmServiceAccountImpact") is True):
         return _audit(answer)
-    out["token"] = _token(change, {}, answer)
+    out["token"] = _token(change, {}, answer, ctx=ctx)
     code = "preview_stale" if token else "preview_required"
     raise ApiError(code, MESSAGES[code], details={"preview": out})

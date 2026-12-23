@@ -13,7 +13,7 @@ local code path otherwise. What changes when it is used:
   local midnight) and are re-bucketed into the workspace time zone (Caps buckets are UTC). Facts allow 31 days per
   hourly call: up to 93 days are read in 31-day chunks, longer ranges at day granularity (UTC days, with a warning).
 - Failures never fail a page: a warning per Caps path, and the value stays null. A degraded-mode copy (Caps
-  unreachable, data at most 15 minutes old) is used with a caps_api_stale warning. There is no local fallback.
+  unreachable, data at most 1 hour old) is used with a caps_api_stale warning. There is no local fallback.
 """
 
 from __future__ import annotations
@@ -99,6 +99,7 @@ def _note(ctx, path, reply):
                  "The Caps API could not read some of its log sources: %s." % ", ".join(degraded))
     if telemetry.get("truncated"):
         ctx.warn(source_label(path), "truncated", "The Caps API cut its log read for this window.")
+    note_warnings(ctx, path, data)
 
 
 def _failed(ctx, path, err):
@@ -276,7 +277,7 @@ def user_projects(ctx, rng, email, price_map=None):
         if selected and pid != selected:
             continue
         raw_models = [m for m in (item.get("models") or ()) if isinstance(m, dict)]
-        item_qb = normalize_caps_quota_breakdown(item.get("quota_breakdown"))
+        item_qb = normalize_caps_quota_breakdown(item.get("quota_breakdown"), model_rows=usage_bases(raw_models))
         if item_qb is None and raw_models:
             # Legacy v1.4.12 fallback: derive quota breakdown from model traffic buckets if present.
             m_entries = model_entries({"by_model": raw_models}, (), currency, price_map=price_map)
@@ -292,6 +293,7 @@ def user_projects(ctx, rng, email, price_map=None):
             "estimatedCost": _num_or_none(item.get("estimated_cost")),
             "quotaBreakdown": item_qb,
             "models": raw_models,
+            **sum_metering(metering(m) for m in raw_models),
             "cap": cap,
             "limit": cap.get("limit") if cap else None,
             "status": (cap or {}).get("status") or "active",
@@ -301,7 +303,8 @@ def user_projects(ctx, rng, email, price_map=None):
             "enforcementStatus": (cap or {}).get("enforcementStatus") or "none",
             "blockedServices": list((cap or {}).get("blockedServices") or []),
         })
-    top_qb = normalize_caps_quota_breakdown(data.get("quota_breakdown"))
+    top_qb = normalize_caps_quota_breakdown(data.get("quota_breakdown"), model_rows=usage_bases(
+        m for item in data.get("data") or () if isinstance(item, dict) for m in item.get("models") or ()))
     if top_qb is None:
         item_qbs = [e["quotaBreakdown"] for e in entries if isinstance(e.get("quotaBreakdown"), dict)]
         if item_qbs:
@@ -381,6 +384,36 @@ def last_active(row):
     return parse_rfc3339((row or {}).get("last_active"))
 
 
+def metering(rec):
+    """{"failedRequests", "providerMetering"} of a Caps usage row, model row or fact. failedRequests: calls that failed;
+    they are in no request, token or cost figure. providerMetering: the calls whose consumed quota (WTU) and cost
+    Google wrote in the usage log. None: the Caps API does not report it (older version), which is not zero."""
+    rec = rec if isinstance(rec, dict) else {}
+    failed, raw = _num_or_none(rec.get("failed_requests")), rec.get("provider_metering")
+    return {"failedRequests": max(0, int(failed)) if failed is not None else None,
+            "providerMetering": {"requests": to_int(raw.get("requests")), "tokens": to_int(raw.get("total_tokens")),
+                                 "wtu": to_int(raw.get("wtu")),
+                                 "costUsd": round(max(0.0, _num_or_none(raw.get("cost_usd")) or 0.0), 6)}
+            if isinstance(raw, dict) else None}
+
+
+def sum_metering(rows):
+    """The metering() fields of several rows added up; None where no row has a value."""
+    rows = [r for r in rows or () if isinstance(r, dict)]
+    failed = [r["failedRequests"] for r in rows if r.get("failedRequests") is not None]
+    parts = [r["providerMetering"] for r in rows if isinstance(r.get("providerMetering"), dict)]
+    return {"failedRequests": sum(failed) if failed else None,
+            "providerMetering": {k: round(sum(p[k] for p in parts), 6) for k in ("requests", "tokens", "wtu", "costUsd")}
+            if parts else None}
+
+
+def note_warnings(ctx, path, data):
+    """Shows the notice of a Caps API that reads Cloud Logging for more projects than its read quota allows."""
+    for item in (data.get("warnings") if isinstance(data, dict) else None) or ():
+        if isinstance(item, dict) and item.get("code") == "logging_mode_scale_limit":
+            ctx.warn(source_label(path), "logging_mode_scale_limit", caps_client.sanitize_message(item.get("message")))
+
+
 def cost_basis(caps_basis):
     """costBasis shown next to a per-user cost: Caps prices log tokens at list price unless a contract price
     (override) or the seat-included quota applies; it never reads the billing export."""
@@ -388,11 +421,19 @@ def cost_basis(caps_basis):
         return "contract_price"
     if caps_basis == "included_quota":
         return "included_quota"
-    if caps_basis == "mixed":
-        return "mixed"
+    if caps_basis in ("mixed", "server_reported"):   # server_reported: Google wrote the cost in the usage log
+        return caps_basis
     if caps_basis in ("unpriced", "not_token_priced", "no_tokens"):
         return "unpriced"
     return "list_price"
+
+
+def usage_bases(raw_rows):
+    """[{"costBasis"}] of the raw Caps model rows that have priced usage: the model_rows of
+    normalize_caps_quota_breakdown when only the raw rows are at hand. Rows of failed calls alone say nothing."""
+    return [{"costBasis": cost_basis(r["cost_basis"])} for r in raw_rows or ()
+            if isinstance(r, dict) and r.get("cost_basis") and (to_int(r.get("requests")) or to_int(r.get("total_tokens")))
+            and _num_or_none(r.get("estimated_cost")) is not None]
 
 
 def _num_or_none(value):
@@ -589,6 +630,8 @@ def model_entries(row, prefixes, currency, email=None, price_map=None, exclude_i
             basis = "mixed"
         elif waived and qsplit["includedTokens"] > 0 and qsplit["overageTokens"] == 0:
             basis = "included_quota"
+        elif not tokens and not to_int(m.get("requests")) and not cost:
+            basis = None    # failed calls only: nothing was priced, so it must not make a person's total "mixed"
         elif cost is not None:
             basis = cost_basis(m.get("cost_basis"))
         else:
@@ -642,7 +685,7 @@ def model_entries(row, prefixes, currency, email=None, price_map=None, exclude_i
                  "overageOutputTokens": qsplit["overageOutputTokens"],
                  "overageCachedTokens": qsplit["overageCachedTokens"],
                  "overageTokens": qsplit["overageTokens"],
-                 "overageListValue": ov_list}
+                 "overageListValue": ov_list, **metering(m)}
         if email is not None:
             entry["uid"] = uid_for(email)
             entry["email"] = email
@@ -771,7 +814,9 @@ def normalize_caps_quota_breakdown(caps_qb, model_rows=None):
     bases = {r.get("costBasis") for r in rows if r.get("costBasis")}
     has_inc = inc["tokens"] > 0 or inc["requests"] > 0
     has_ov = ov["tokens"] > 0 or ov["requests"] > 0 or (isinstance(ov["billedCost"], (int, float)) and ov["billedCost"] > 0)
-    if excl:
+    if rows and not (bases or has_inc or has_ov):
+        basis = None    # only failed calls: nothing was priced
+    elif excl:
         if has_inc and has_ov:
             basis = "mixed"
         elif has_inc:
@@ -879,7 +924,9 @@ def summarize_quota(model_rows, fallback_cost=None, caps_qb=None, exclude_includ
     has_inc = inc_toks > 0 or inc_reqs > 0
     has_ov = ov_toks > 0 or ov_reqs > 0 or (isinstance(ov_cost, (int, float)) and ov_cost > 0)
     bases = {r.get("costBasis") for r in rows if r.get("costBasis")}
-    if excl:
+    if rows and not (bases or has_inc or has_ov):
+        basis = None    # only failed calls: nothing was priced
+    elif excl:
         if has_inc and has_ov:
             basis = "mixed"
         elif has_inc:
@@ -970,7 +1017,9 @@ def merge_quota_breakdowns(items, exclude_included_quota=None):
         "cachedTokens": sum_int("overage", "cachedTokens", "overageCachedTokens"),
         "tokens": ov_toks, "listValue": ov_list, "billedCost": ov_billed,
     }
-    bases = {q.get("costBasis") for q in valid if q.get("costBasis")}
+    # Someone without usage has the default basis; it must not make the total "mixed".
+    used = [q for q in valid if q.get("hasIncluded") or q.get("hasOverage")] or valid
+    bases = {q.get("costBasis") for q in used if q.get("costBasis")}
     has_inc = inc["tokens"] > 0 or inc["requests"] > 0
     has_ov = ov["tokens"] > 0 or ov["requests"] > 0 or (isinstance(ov_billed, (int, float)) and ov_billed > 0)
     if excl:
@@ -1045,7 +1094,9 @@ def aggregate_project_drilldown(facts_rows=None, usage_rows=None, cap_rows=None,
 
     Prefers /v1/usage/facts (group_by=user,project,model) for 100% exact cross-project model attribution, and falls
     back cleanly to /v1/usage/users (by_project + by_model) or /v1/caps/users (projects[]) when facts are absent.
-    Returns {project_id: {"tokens", "requests", "cost", "models": {model: ...}, "users": {email: ...}}}."""
+    Returns {project_id: {"tokens", "requests", "cost", "models": {model: ...}, "users": {email: ...}, "meters"}}.
+    "meters": the metering() of the rows (for sum_metering). Without facts, a person's failed calls and logged quota
+    are known per project only for someone who used one project: the per-project rows of /v1/usage/users have none."""
     proj_filter = str(project_filter).strip().lower() if (project_filter and project_filter != "all") else None
     surf_filter = str(surface_filter).strip().lower() if (surface_filter and surface_filter != "all") else None
 
@@ -1059,21 +1110,26 @@ def aggregate_project_drilldown(facts_rows=None, usage_rows=None, cap_rows=None,
             "models": {},
             "users": {},
             "noIdentity": {"tokens": 0, "requests": 0, "cost": 0.0},
+            "meters": [],
         })
 
-    def _add_slice(pid, email, model, reqs, toks, cost):
+    def _add_slice(pid, email, model, reqs, toks, cost, meter=None):
         if not pid:
             return
         if proj_filter and pid != proj_filter:
             return
-        if reqs == 0 and toks == 0 and cost == 0.0:
+        meter = meter or metering(None)
+        if reqs == 0 and toks == 0 and cost == 0.0 and not meter["failedRequests"]:
             return
         prec = _touch_proj(pid)
+        prec["meters"].append(meter)
         prec["tokens"] += toks
         prec["requests"] += reqs
         prec["cost"] += cost
         if model:
-            mrec = prec["models"].setdefault(model, {"model": model, "tokens": 0, "requests": 0, "cost": 0.0})
+            mrec = prec["models"].setdefault(model, {"model": model, "tokens": 0, "requests": 0, "cost": 0.0,
+                                                     "meters": []})
+            mrec["meters"].append(meter)
             mrec["tokens"] += toks
             mrec["requests"] += reqs
             mrec["cost"] += cost
@@ -1089,12 +1145,16 @@ def aggregate_project_drilldown(facts_rows=None, usage_rows=None, cap_rows=None,
                 "requests": 0,
                 "cost": 0.0,
                 "models": {},
+                "meters": [],
             })
+            urec["meters"].append(meter)
             urec["tokens"] += toks
             urec["requests"] += reqs
             urec["cost"] += cost
             if model:
-                um = urec["models"].setdefault(model, {"model": model, "tokens": 0, "requests": 0, "cost": 0.0})
+                um = urec["models"].setdefault(model, {"model": model, "tokens": 0, "requests": 0, "cost": 0.0,
+                                                       "meters": []})
+                um["meters"].append(meter)
                 um["tokens"] += toks
                 um["requests"] += reqs
                 um["cost"] += cost
@@ -1116,7 +1176,7 @@ def aggregate_project_drilldown(facts_rows=None, usage_rows=None, cap_rows=None,
         reqs = to_int(item.get("requests"))
         toks = to_int(item.get("total_tokens"))
         cost = fact_cost(item)
-        _add_slice(pid, email, model, reqs, toks, cost)
+        _add_slice(pid, email, model, reqs, toks, cost, metering(item))
 
     if not used_facts and usage_rows:
         iter_rows = usage_rows.values() if isinstance(usage_rows, dict) else usage_rows
@@ -1138,14 +1198,15 @@ def aggregate_project_drilldown(facts_rows=None, usage_rows=None, cap_rows=None,
                         for m in raw_models:
                             mname = str(m.get("model") or "").strip()
                             mcost = _num_or_none(m.get("estimated_cost")) or 0.0
-                            _add_slice(pid, email, mname, to_int(m.get("requests")), to_int(m.get("total_tokens")), mcost)
+                            _add_slice(pid, email, mname, to_int(m.get("requests")), to_int(m.get("total_tokens")), mcost,
+                                       metering(m))
                     else:
                         sc = surface_counts(row, surf_filter) if surf_filter else {
                             "requests": to_int(row.get("requests")),
                             "tokens": to_int(row.get("total_tokens")),
                         }
                         rcost = _num_or_none(row.get("estimated_cost")) or 0.0
-                        _add_slice(pid, email, "", sc["requests"], sc["tokens"], rcost)
+                        _add_slice(pid, email, "", sc["requests"], sc["tokens"], rcost, metering(row))
                 continue
 
             if len(by_proj) == 1:
@@ -1156,7 +1217,8 @@ def aggregate_project_drilldown(facts_rows=None, usage_rows=None, cap_rows=None,
                     for m in pr_models:
                         mname = str(m.get("model") or "").strip()
                         mcost = _num_or_none(m.get("estimated_cost")) or 0.0
-                        _add_slice(pid, email, mname, to_int(m.get("requests")), to_int(m.get("total_tokens")), mcost)
+                        _add_slice(pid, email, mname, to_int(m.get("requests")), to_int(m.get("total_tokens")), mcost,
+                                   metering(m))
                 else:
                     _add_slice(pid, email, "", to_int(pr.get("requests")), to_int(pr.get("total_tokens")),
                                _num_or_none(pr.get("estimated_cost")) or 0.0)
@@ -1298,22 +1360,25 @@ def client_facts(ctx, rng, email):
     got = facts(ctx, rng, "client", email=email, surface="antigravity")
     if got is None:
         return None
-    by_client = {}
+    by_client, meters = {}, {}
     series = [0] * len(rng.buckets())
     for day, item in got["rows"]:
         name = str(item.get("client") or "unknown")
         agg = by_client.setdefault(name, {"client": name, "requests": 0, "tokens": 0})
         agg["requests"] += to_int(item.get("requests"))
         agg["tokens"] += to_int(item.get("total_tokens"))
+        meters.setdefault(name, []).append(metering(item))
         idx = rng.bucket_index(day)
         if idx is not None:
             series[idx] += to_int(item.get("requests"))
+    for name, agg in by_client.items():
+        agg.update({k: v for k, v in sum_metering(meters[name]).items() if v is not None})
     return {"byClient": sorted(by_client.values(), key=lambda x: (-x["tokens"], x["client"])), "series": series}
 
 
 def model_facts(ctx, rng):
     """Per model and surface daily tokens: {"rows": [{model, surface, day, requests, input, output, cached, total,
-    cost, cost_partial, quota_type, quota_breakdown}], "platformTokens": True when Caps has Gemini Platform tokens
+    cost, cost_partial, cost_basis, quota_type, quota_breakdown}], "platformTokens": True when Caps has Gemini Platform tokens
     from inference logs, "currency": str|None} or None."""
     got = facts(ctx, rng, "model,surface")
     if got is None:
@@ -1330,7 +1395,8 @@ def model_facts(ctx, rng):
                      "total": to_int(item.get("total_tokens")), "cost": item.get("list_cost"),
                      "cost_partial": bool(item.get("cost_partial")),
                      "quota_type": item.get("quota_type"),
-                     "quota_breakdown": item.get("quota_breakdown") if isinstance(item.get("quota_breakdown"), dict) else None})
+                     "quota_breakdown": item.get("quota_breakdown") if isinstance(item.get("quota_breakdown"), dict) else None,
+                     "cost_basis": item.get("cost_basis"), **metering(item)})
     sources = got["tokenSources"]
     platform = sources.get("gemini_platform") or sources.get("vertex_ai")
     return {"rows": rows, "platformTokens": platform == "logs", "currency": got.get("currency")}

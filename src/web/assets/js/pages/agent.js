@@ -178,7 +178,8 @@ function notReported() {
 
 /* ------------------------------------------------------------------ telemetry */
 
-function renderTelemetry(panel, d, st) {
+function renderTelemetry(panel, raw, st) {
+  const d = raw || {};
   const rt = d.runtime || {};
   const k = rt.kpis || {};
   const flags = d.telemetry || {};
@@ -233,7 +234,7 @@ function renderTelemetry(panel, d, st) {
         columns: [
           { key: 'agent', label: t('Agent'), render: (r) => h('span', { class: 'cell-main' }, r.agent) },
           { key: 'invocations', label: t('Invocations'), align: 'num', format: fmt.int },
-          { key: 'errors', label: t('Errors'), align: 'num', render: (r) => (r.errors ? h('span', { class: 'text-danger fw-600' }, fmt.int(r.errors)) : fmt.int(r.errors || 0)), value: (r) => r.errors },
+          { key: 'errors', label: t('Errors'), align: 'num', render: (r) => (r.errors ? h('span', { class: 'text-danger fw-600' }, fmt.int(r.errors)) : fmt.int(r.errors ?? null)), value: (r) => r.errors },
           { key: 'p50Ms', label: 'p50', align: 'num', format: ms },
           { key: 'p95Ms', label: 'p95', align: 'num', format: ms },
         ],
@@ -270,7 +271,8 @@ function renderTelemetry(panel, d, st) {
 
 /* ------------------------------------------------------------------ models and tools */
 
-function renderModels(panel, d) {
+function renderModels(panel, raw) {
+  const d = raw || {};
   if (d.reported === false) {
     panel.append(notReported());
     return null;
@@ -322,7 +324,7 @@ function renderModels(panel, d) {
         { key: 'tool', label: t('Tool'), render: (r) => h('div', { class: 'cell-stack' }, h('span', { class: 'cell-main cell-mono' }, r.tool), h('span', { class: 'cell-sub' }, r.type || '')) },
         { key: 'agents', label: t('Called by'), sortable: false, render: (r) => listCell(r.agents), csv: (r) => (r.agents || []).join(' ') },
         { key: 'calls', label: t('Calls'), align: 'num', format: fmt.int },
-        { key: 'errors', label: t('Errors'), align: 'num', render: (r) => (r.errors ? h('span', { class: 'text-danger fw-600' }, fmt.int(r.errors)) : fmt.int(r.errors || 0)), value: (r) => r.errors },
+        { key: 'errors', label: t('Errors'), align: 'num', render: (r) => (r.errors ? h('span', { class: 'text-danger fw-600' }, fmt.int(r.errors)) : fmt.int(r.errors ?? null)), value: (r) => r.errors },
         { key: 'errorRate', label: t('Error rate'), align: 'num', format: (v) => fmt.pct(v, 2) },
         { key: 'p50Ms', label: 'p50', align: 'num', format: ms },
         { key: 'p95Ms', label: 'p95', align: 'num', format: ms },
@@ -344,18 +346,19 @@ function contentNote() {
   });
 }
 
-function renderTraces(panel, d, st) {
+function renderTraces(panel, raw, st) {
+  const d = raw || {};
   panel.append(contentNote());
   const rows = d.traces;
   // Agents that do not record a user ID on their spans get no (empty) user column.
   const showUser = (rows || []).some((r) => r.userId || r.restricted);
   panel.append(card({
     title: t('Recent traces'), flush: true, source: 'Cloud Trace',
-    subtitle: rows === null ? t('Data source unavailable') : (d.truncated ? t('Latest {n} traces of the period', { n: fmt.int(rows.length) }) : t('{n} traces', { n: fmt.int(rows.length) })),
+    subtitle: rows === null || !Array.isArray(rows) ? t('Data source unavailable') : (d.truncated ? t('Latest {n} traces of the period', { n: fmt.int(rows.length) }) : t('{n} traces', { n: fmt.int(rows.length) })),
     body: dataTable({
       columns: [
         { key: 'start', label: t('Started'), render: (r) => fmt.dateTime(r.start, true), value: (r) => r.start },
-        { key: 'name', label: t('Root span'), render: (r) => h('div', { class: 'cell-stack' }, h('span', { class: 'cell-main truncate', title: r.name }, r.subject || r.agent || r.name), h('span', { class: 'cell-sub cell-mono' }, r.traceId.slice(0, 16))) },
+        { key: 'name', label: t('Root span'), render: (r) => h('div', { class: 'cell-stack' }, h('span', { class: 'cell-main truncate', title: r.name }, r.subject || r.agent || r.name), h('span', { class: 'cell-sub cell-mono' }, r.traceId ? String(r.traceId).slice(0, 16) : DASH)) },
         { key: 'durationMs', label: t('Elapsed time'), align: 'num', format: ms },
         { key: 'sessionId', label: t('Session'), render: (r) => (r.sessionId ? h('span', { class: 'cell-mono truncate', title: r.sessionId }, r.sessionId) : DASH) },
         showUser ? { key: 'userId', label: t('User'), render: (r) => (r.restricted ? h('span', { class: 'muted' }, t('Restricted')) : (r.userId ? h('span', { class: 'truncate', title: r.userId }, r.userId) : DASH)) } : null,
@@ -363,30 +366,36 @@ function renderTraces(panel, d, st) {
       ].filter(Boolean),
       rows, pageSize: 15, exportName: 'agent-traces', initialSort: { key: 'start', dir: 'desc' },
       emptyText: t('No traces in this period. Traces appear when the agent is deployed with telemetry turned on.'),
-      onRowClick: (r) => openTrace(st, r),
+      onRowClick: (r) => r && r.traceId && openTrace(st, r),
     }),
   }));
   return null;
 }
 
 function openTrace(st, row) {
+  if (!row || !row.traceId) return;
+  const ac = new AbortController();
   const drawer = openDrawer({
     title: row.subject || row.agent || row.name, subtitle: `${t('Trace')} ${row.traceId}`, width: 920,
     content: (body) => mount(body, skeleton('lines')),
   });
-  api.get(`${API}/trace`, { ...st.agentParams, trace: row.traceId }).then((res) => {
-    const tr = res.data.trace;
+  drawer.dialog.addEventListener('close', () => ac.abort(), { once: true });
+  api.get(`${API}/trace`, { ...st.agentParams, trace: row.traceId }, { signal: ac.signal }).then((res) => {
+    if (ac.signal.aborted || !drawer.body.isConnected) return;
+    const tr = res && res.data && res.data.trace;
     mount(drawer.body);
-    const notice = warningsNotice(res.meta && res.meta.warnings);
+    const notice = warningsNotice(res && res.meta && res.meta.warnings);
     if (notice) drawer.body.append(notice);
     if (!tr) return;
+    const spans = Array.isArray(tr.spans) ? tr.spans : [];
+    const totalTokens = (isNum(tr.inputTokens) || isNum(tr.outputTokens)) ? (tr.inputTokens || 0) + (tr.outputTokens || 0) : null;
     append(drawer.body, [
       h('div', { class: 'stat-row' },
         stat(t('Elapsed time'), ms(tr.durationMs)),
         stat(t('Spans'), fmt.int(tr.spanCount)),
         stat(t('Model calls'), fmt.int(tr.modelCalls)),
         stat(t('Tool calls'), fmt.int(tr.toolCalls)),
-        stat(t('Tokens'), fmt.compact(tr.inputTokens + tr.outputTokens), `${t('Input')} ${fmt.compact(tr.inputTokens)} \u00b7 ${t('Output')} ${fmt.compact(tr.outputTokens)}`),
+        stat(t('Tokens'), fmt.compact(totalTokens), `${t('Input')} ${fmt.compact(tr.inputTokens)} \u00b7 ${t('Output')} ${fmt.compact(tr.outputTokens)}`),
         stat(t('Errors'), fmt.int(tr.errors))),
       card({
         title: t('Trace details'),
@@ -397,10 +406,10 @@ function openTrace(st, row) {
           tr.restricted || tr.userId ? [t('User'), tr.restricted ? h('span', { class: 'muted' }, t('Restricted')) : tr.userId] : null,
         ]),
       }),
-      card({ title: t('Timeline'), subtitle: tr.truncated ? t('First {n} spans', { n: fmt.int(tr.spans.length) }) : null, flush: true, body: waterfall(tr) }),
+      card({ title: t('Timeline'), subtitle: tr.truncated ? t('First {n} spans', { n: fmt.int(spans.length) }) : null, flush: true, body: waterfall(tr) }),
     ]);
   }).catch((err) => {
-    if (!isAbort(err)) mount(drawer.body, errorState(err));
+    if (!isAbort(err) && !ac.signal.aborted && drawer.body.isConnected) mount(drawer.body, errorState(err));
   });
 }
 
@@ -416,8 +425,9 @@ function attributeText(span) {
 
 /** Span tree as a table: name indented by depth, duration, and a bar placed on the trace's time axis. */
 function waterfall(tr) {
-  const total = isNum(tr.durationMs) && tr.durationMs > 0 ? tr.durationMs : 1;
-  const rows = tr.spans.map((sp) => {
+  const total = isNum(tr && tr.durationMs) && tr.durationMs > 0 ? tr.durationMs : 1;
+  const spans = Array.isArray(tr && tr.spans) ? tr.spans : [];
+  const rows = spans.map((sp) => {
     const label = h('div', { class: 'wf-label' }, kindBadge(sp.kind),
       h('div', { class: 'cell-stack' },
         h('span', { class: 'cell-main truncate', title: sp.name }, sp.subject || sp.name),
@@ -522,10 +532,11 @@ function topologyGraph(nodes, edges) {
   return h('div', { class: 'topology-scroll' }, svg);
 }
 
-function renderTopology(panel, d) {
+function renderTopology(panel, raw) {
+  const d = raw || {};
   const nodes = d.nodes;
   const edges = d.edges || [];
-  if (nodes === null) {
+  if (nodes === null || nodes === undefined) {
     panel.append(card({ title: t('Call graph'), body: emptyState({ icon: 'share', tone: 'warning', title: t('Data source unavailable'), body: t('See the data source notices above.') }) }));
     return null;
   }
@@ -565,7 +576,7 @@ function renderTopology(panel, d) {
       columns: [
         { key: 'name', label: t('Component'), render: (n) => h('div', { class: 'row' }, kindBadge(n.kind), h('span', { class: 'cell-mono' }, n.name)) },
         { key: 'calls', label: t('Calls'), align: 'num', format: fmt.int },
-        { key: 'errors', label: t('Errors'), align: 'num', render: (n) => (n.errors ? h('span', { class: 'text-danger fw-600' }, fmt.int(n.errors)) : fmt.int(n.errors || 0)), value: (n) => n.errors },
+        { key: 'errors', label: t('Errors'), align: 'num', render: (n) => (n.errors ? h('span', { class: 'text-danger fw-600' }, fmt.int(n.errors)) : fmt.int(n.errors ?? null)), value: (n) => n.errors },
         { key: 'avgMs', label: t('Average elapsed time'), align: 'num', format: ms },
       ],
       rows: nodes.filter((n) => n.kind !== 'client'), searchable: false, pageSize: 10, exportName: 'agent-components', initialSort: { key: 'calls', dir: 'desc' },
@@ -592,7 +603,8 @@ function telemetryBadge(flags) {
   return flags.enabled ? badge(t('On'), 'success', { size: 'sm' }) : badge(t('Off'), 'neutral', { size: 'sm' });
 }
 
-function renderRevisions(panel, d) {
+function renderRevisions(panel, raw) {
+  const d = raw || {};
   const k = d.kpis || {};
   const rows = d.revisions;
   const latest = (rows || []).find((r) => r.latest);
@@ -622,7 +634,8 @@ function renderRevisions(panel, d) {
 
 /* ------------------------------------------------------------------ evaluation */
 
-function renderEvaluation(panel, d) {
+function renderEvaluation(panel, raw) {
+  const d = raw || {};
   const k = d.kpis || {};
   panel.append(h('div', { class: 'kpi-grid' },
     kpi({ label: t('Online monitors'), value: fmt.int(k.monitors), meta: isNum(k.activeMonitors) ? h('span', null, t('{n} active', { n: fmt.int(k.activeMonitors) })) : null, tip: t('Monitors that score a sample of this agent\'s live traces on a schedule.') }),

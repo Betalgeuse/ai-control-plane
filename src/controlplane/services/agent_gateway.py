@@ -29,7 +29,7 @@ import urllib.parse
 from .. import config, timeutil
 from ..gcp import GcpError, log_safe
 from ..httpkit import ApiError
-from . import agents, base as _base, governance
+from . import agents, base as _base, governance, route_snapshots
 from .base import discovery_host, discovery_locations, iso, parse_rfc3339, ratio, require_identity_admin, to_int
 
 LOG = logging.getLogger("controlplane.agent_gateway")
@@ -984,15 +984,17 @@ class _Decisions:
 
 def _metric_series(ctx, project, flt, rng, aligner, reducer, group_by=(), period=86400):
     """Reduced Cloud Monitoring series of one project: [(labels, [(time inside the period, number)])]."""
+    period = max(60, min(int(period or 86400), 86400))
     params = [("filter", flt), ("interval.startTime", iso(rng.start_ts())), ("interval.endTime", iso(rng.end_ts())),
               ("aggregation.alignmentPeriod", "%ds" % period), ("aggregation.perSeriesAligner", aligner),
               ("aggregation.crossSeriesReducer", reducer), ("pageSize", "1000")]
     params += [("aggregation.groupByFields", g) for g in group_by]
     out, token = [], None
+    quoted_project = urllib.parse.quote(str(project), safe="")
     for _ in range(5):
         page = params + ([("pageToken", token)] if token else [])
         try:
-            payload = ctx.rest("GET", "%s/projects/%s/timeSeries" % (MONITORING_V3, project), params=page, timeout=30)
+            payload = ctx.rest("GET", "%s/projects/%s/timeSeries" % (MONITORING_V3, quoted_project), params=page, timeout=30)
         except GcpError as err:
             if err.kind == "not_found":
                 # Cloud Monitoring creates a metric descriptor only after the first sample is written.
@@ -1045,7 +1047,7 @@ def _gateway_metrics(ctx, project, names, rng):
             row["requests"] += count
             row["denied"] += count if outcome == "denied" else 0
             row["errors"] += count if outcome == "server_error" else 0
-    seconds = max(60, int((rng.end_ts() - rng.start_ts()).total_seconds()))
+    seconds = max(60, min(int((rng.end_ts() - rng.start_ts()).total_seconds()), 86400))
     latency = {}
     for key, reducer in (("p50", "REDUCE_PERCENTILE_50"), ("p95", "REDUCE_PERCENTILE_95")):
         values = [n for _, points in _metric_series(
@@ -1057,7 +1059,7 @@ def _gateway_metrics(ctx, project, names, rng):
 
 def _project_latency(ctx, project, rng):
     """Latency percentiles of the metric the product documents for gateways, across the whole project."""
-    seconds = max(60, int((rng.end_ts() - rng.start_ts()).total_seconds()))
+    seconds = max(60, min(int((rng.end_ts() - rng.start_ts()).total_seconds()), 86400))
     out = {}
     for key, reducer in (("p50", "REDUCE_PERCENTILE_50"), ("p95", "REDUCE_PERCENTILE_95")):
         values = [n for _, points in _metric_series(
@@ -1135,20 +1137,38 @@ def traffic(ctx):
                'resource.type="%s" AND NOT httpRequest.requestMethod="CONNECT" AND %s'
                % (project, GATEWAY_RESOURCE_TYPE, window))
         if selected:
-            flt += ' AND resource.labels.gateway_name="%s" AND resource.labels.location="%s"' % (
-                selected["name"], selected["location"])
+            gname = selected["name"]
+            gloc = selected["location"]
+            flt += ' AND resource.labels.gateway_name="%s" AND resource.labels.location="%s"' % (gname, gloc)
         tasks[("req", project)] = (lambda p=project, f=flt: _read_log(ctx, p, f, MAX_REQUEST_ENTRIES))
         iap = ('logName="projects/%s/logs/cloudaudit.googleapis.com%%2Fdata_access" AND '
                'protoPayload.serviceName="%s" AND protoPayload.authorizationInfo.permission:"egressViaIAP" AND %s'
                % (project, IAP_SERVICE, window))
+        if selected:
+            iap += (' AND (protoPayload.resourceName:"agentGateways/%s" OR labels.gateway_name="%s" OR '
+                    'labels."networkservices.googleapis.com/gateway_name"="%s")' % (gname, gname, gname))
         tasks[("iap", project)] = (lambda p=project, f=iap: _read_log(ctx, p, f, MAX_DECISION_ENTRIES))
         if any(g["semantic"]["state"] in ("audit", "enforced") for g in mine):
             sgp = 'logName="projects/%s/logs/semantic-governance-policy" AND jsonPayload.verdict="DENY" AND %s' % (
                 project, window)
+            if selected:
+                sgp += ' AND (jsonPayload.gateway="%s" OR jsonPayload.gatewayName="%s" OR labels.gateway_name="%s")' % (
+                    gname, gname, gname)
             tasks[("sgp", project)] = (lambda p=project, f=sgp: _read_log(ctx, p, f, MAX_VERDICT_ENTRIES))
         if any(g["contentSecurity"]["state"] == "configured" for g in mine):
             armor = ('logName="projects/%s/logs/modelarmor.googleapis.com%%2Fsanitize_operations" AND '
                      'jsonPayload.sanitizationResult.filterMatchState="MATCH_FOUND" AND %s' % (project, window))
+            if selected:
+                cs = selected.get("contentSecurity") or {}
+                tmpls = sorted({t.rsplit("/", 1)[-1].replace("\\", "\\\\").replace('"', '\\"')
+                                for t in (cs.get("requestTemplate"), cs.get("responseTemplate"))
+                                if isinstance(t, str) and t.strip()})
+                if tmpls:
+                    armor += " AND (%s)" % " OR ".join(
+                        'resource.labels.template_id="%s" OR labels."modelarmor.googleapis.com/template_id"="%s"'
+                        % (t, t) for t in tmpls)
+                else:
+                    armor += ' AND resource.labels.location="%s"' % gloc
             tasks[("armor", project)] = (lambda p=project, f=armor: _read_log(ctx, p, f, MAX_VERDICT_ENTRIES))
         names = sorted({g["name"] for g in mine})
         if names:
@@ -1253,8 +1273,10 @@ def traffic(ctx):
                     errors=sum(days["server_error"]))
         out["requestTrend"] = timeutil.timeline(rng, [timeutil.series(k, n, days[k]) for k, n in OUTCOMES])
         out["byGateway"] = by_gateway
-    if latency.get("p50") is not None or latency.get("p95") is not None:
-        kpis["latencyP50"], kpis["latencyP95"] = latency.get("p50"), latency.get("p95")
+    if latency.get("p50") is not None:
+        kpis["latencyP50"] = latency["p50"]
+    if latency.get("p95") is not None:
+        kpis["latencyP95"] = latency["p95"]
     if out["byGateway"] is not None:
         names = {(g["project"], g["location"], g["name"]): g["key"] for g in gateways}
         out["byGateway"] = sorted(
@@ -1362,9 +1384,12 @@ class _Audit:
         if exc is not None:
             payload["error"] = getattr(exc, "code", None) or type(exc).__name__
         self.logged = governance.write_audit(self.ctx, self.action, payload)
-        cache = getattr(self.ctx.app, "cache", None)
+        app = getattr(self.ctx, "app", None)
+        cache = getattr(app, "cache", None)
         if cache is not None:
             cache.clear()
+        if app is not None:
+            route_snapshots.purge(app)
         return False
 
 
@@ -1676,8 +1701,16 @@ def operation(ctx):
     match = OPERATION_RE.match(name)
     if api not in API_HOSTS or not match:
         raise ApiError("bad_request", "Parameters 'api' and 'name' must identify an operation.")
-    if match.group(1) not in _workspace_projects(ctx):
-        raise ApiError("bad_request", MSG_PROJECT)
+    proj_ref = match.group(1)
+    ws_projects = _workspace_projects(ctx)
+    if proj_ref not in ws_projects:
+        matched_num = False
+        if proj_ref.isdigit():
+            from . import ge_features
+            candidates = sorted(ws_projects, key=lambda p: (p != ctx.project, p))[:MAX_GATEWAY_SCAN_PROJECTS]
+            matched_num = any(ge_features._resolve_project_number(ctx, p) == proj_ref for p in candidates)
+        if not matched_num:
+            raise ApiError("bad_request", MSG_PROJECT)
     try:
         op = ctx.rest("GET", "%s/v1/%s" % (API_HOSTS[api], name), timeout=15)
     except GcpError as err:
@@ -1685,9 +1718,12 @@ def operation(ctx):
     done = bool(op.get("done"))
     message = None
     if done:
-        cache = getattr(ctx.app, "cache", None)
+        app = getattr(ctx, "app", None)
+        cache = getattr(app, "cache", None)
         if cache is not None:
             cache.clear()
+        if app is not None:
+            route_snapshots.purge(app)
         try:
             _operation_failure(op, "operation")
         except ApiError as err:

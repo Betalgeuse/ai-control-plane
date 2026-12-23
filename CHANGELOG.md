@@ -2,6 +2,35 @@
 
 All notable changes to AI Control Plane are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## 2.11.0 — 2026-12-23
+
+Cap increase requests, the strictest limit across groups, and the cost Google logged. For Caps API 1.10.0; with older versions the new controls are hidden and everything else works as before.
+
+### Added
+
+- **Cap increase requests** (Review & access): see open requests with a badge, approve with another amount for this cycle or permanently, reject with a note, or cancel. Administrators only.
+- **Several groups**: the policy editor chooses between the first matching group and the strictest limit of all groups. A change shows the preview first.
+- **Warning levels** for a person's own quota status, in the policy editor.
+- **Logged cost and WTU**: usage views show the cost and WTU that Google wrote to the log, and failed calls.
+- **Caps API without BigQuery**: pages say which numbers are unavailable instead of showing an error.
+- **Another hub removed suspensions**: a notice on the Antigravity page when a second Caps API hub manages the same project and undoes blocks.
+
+### Changed
+
+- The WTU card shows the one reset time that everybody shares, with its time zone, and marks an estimated time.
+- The console's own Antigravity estimate skips failed calls and uses the logged cost when there is no contract price.
+- `scripts/deploy.sh` installs Caps API v1.10.0 when it upgrades a hub older than 1.9.0. A hub that already runs 1.9.0 is left alone, because the upgrade can change counted amounts: upgrade it yourself after reading its notes.
+
+### Fixed
+
+- The installer step that connects a custom OAuth client to IAP failed on bash 5.2 (for example Debian 13).
+- Defects found in a full audit of the backend, the pages, the installer and Terraform, with regression tests (`tests/unit/test_v2101_*.py`).
+
+### Known limits
+
+- There is no page where users file a request themselves. A portal can call `POST /v1/cap-requests` of the Caps API.
+- The BigQuery copy of the monthly billing report has no columns for WTU and failed calls.
+
 ## 2.10.0 — 2026-12-22
 
 Service accounts, a choice of services, and a preview before every change that can suspend someone. For Caps API 1.9.0; with 1.8.x everything that worked before still works.

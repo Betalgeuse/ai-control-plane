@@ -35,7 +35,7 @@ from ..gcp import GcpError
 from ..httpkit import ApiError, now_iso
 from ..settings_store import aux_docs
 from .base import iso, parse_rfc3339, require_identity_admin, to_float, to_int
-from . import telemetry_profile as profile
+from . import route_snapshots, telemetry_profile as profile
 
 LOG = logging.getLogger("controlplane.telemetry_routing")
 
@@ -112,7 +112,7 @@ def build_filter(logs, base_filter="", min_severity="", sample_percent=100.0):
         parts.append("logName=%s" % quoted[0])
     elif quoted:
         parts.append("logName=(%s)" % " OR ".join(quoted))
-    if base_filter:
+    if base_filter and base_filter.strip():
         parts.append("(%s)" % base_filter.strip())
     if min_severity:
         parts.append("severity>=%s" % min_severity)
@@ -241,8 +241,8 @@ def exported_bytes_today(ctx, project, tz_name, now=None):
               ("aggregation.alignmentPeriod", "%ds" % period), ("aggregation.perSeriesAligner", "ALIGN_SUM"),
               ("aggregation.crossSeriesReducer", "REDUCE_SUM"), ("aggregation.groupByFields", "resource.label.name"),
               ("pageSize", "1000")]
-    payload, _ = ctx.gcp.request("GET", MONITORING_V3 % project, quota_project=ctx.quota_project, params=params,
-                                 timeout=30)
+    payload, _ = ctx.gcp.request("GET", MONITORING_V3 % urllib.parse.quote(str(project), safe=""),
+                                 quota_project=ctx.quota_project, params=params, timeout=30)
     out = {}
     for series in payload.get("timeSeries") or []:
         name = ((series.get("resource") or {}).get("labels") or {}).get("name")
@@ -265,14 +265,16 @@ def _dataset_location(ctx, pol):
     Organizations that restrict resource locations reject a dataset created outside the allowed region."""
     if pol["datasetLocation"]:
         return pol["datasetLocation"]
+    audit_proj = getattr(ctx, "central_audit_project", None) or ctx.project
     try:
-        meta = ctx.rest("GET", "%s/projects/%s/datasets/%s" % (BQ_V2, ctx.project, ctx.audit_dataset))
+        meta = ctx.rest("GET", "%s/projects/%s/datasets/%s" % (BQ_V2, urllib.parse.quote(str(audit_proj), safe=""),
+                                                              urllib.parse.quote(str(ctx.audit_dataset), safe="")))
         if isinstance(meta, dict) and meta.get("location"):
             return meta["location"]
     except Exception:  # pylint: disable=broad-except
         pass
     try:
-        loc = ctx.registry.dataset_location(ctx.project, ctx.audit_dataset, ctx.quota_project)
+        loc = ctx.registry.dataset_location(audit_proj, ctx.audit_dataset, ctx.quota_project)
     except Exception:  # pylint: disable=broad-except
         loc = None
     return loc or "US"
@@ -316,19 +318,28 @@ def grant_writer(ctx, dataset, writer_identity):
     if not writer_identity.startswith("serviceAccount:"):
         return False
     email = writer_identity.split(":", 1)[1].strip()
-    url = "%s/projects/%s/datasets/%s" % (BQ_V2, ctx.project, dataset)
-    try:
-        meta = ctx.rest("GET", url)
-        access = list(meta.get("access") or [])
-        if not any(isinstance(a, dict) and a.get("userByEmail") == email and
-                   a.get("role") in ("WRITER", "OWNER", "roles/bigquery.dataEditor", "roles/bigquery.dataOwner")
-                   for a in access):
-            access.append({"role": "WRITER", "userByEmail": email})
-            ctx.rest("PATCH", url, json_body={"access": access})
-        return True
-    except GcpError as err:
-        LOG.warning("routing dataset grant failed kind=%s", err.kind)
-        return False
+    url = "%s/projects/%s/datasets/%s" % (BQ_V2, urllib.parse.quote(str(ctx.project), safe=""),
+                                          urllib.parse.quote(str(dataset), safe=""))
+    for attempt in (1, 2):
+        try:
+            meta = ctx.rest("GET", url)
+            access = list(meta.get("access") or [])
+            if not any(isinstance(a, dict) and a.get("userByEmail") == email and
+                       a.get("role") in ("WRITER", "OWNER", "roles/bigquery.dataEditor", "roles/bigquery.dataOwner")
+                       for a in access):
+                access.append({"role": "WRITER", "userByEmail": email})
+                etag = meta.get("etag")
+                patch_kw = {"json_body": {"access": access}}
+                if isinstance(etag, str) and etag.strip():
+                    patch_kw["headers"] = {"If-Match": etag}
+                ctx.rest("PATCH", url, **patch_kw)
+            return True
+        except GcpError as err:
+            if attempt == 1 and err.status in (409, 412):
+                continue
+            LOG.warning("routing dataset grant failed kind=%s", err.kind)
+            return False
+    return False
 
 
 def _sink_url(project, name=None):
@@ -376,7 +387,7 @@ def delete_sink(ctx, route):
             raise ApiError("upstream_error", "The Log Router sink %s could not be deleted (%s)." % (route["sink"], err.kind))
 
 
-def apply_retention(ctx, route, pol):
+def apply_retention(ctx, route, pol, errors=None):
     """Sets the partition expiration of the route's existing tables to its retention. Returns tables updated."""
     days = route_policy(route, pol)["retentionDays"]
     want = str(days * 86400000) if days > 0 else None
@@ -387,7 +398,9 @@ def apply_retention(ctx, route, pol):
                                                         urllib.parse.quote(table, safe=""))
         try:
             meta = ctx.rest("GET", url)
-        except GcpError:
+        except GcpError as err:
+            if err.kind != "not_found" and errors is not None:
+                errors.append((table, err.kind))
             continue  # the sink creates the table with the first entry
         part = dict(meta.get("timePartitioning") or {})
         if not part or part.get("expirationMs") == want:
@@ -398,6 +411,8 @@ def apply_retention(ctx, route, pol):
             updated += 1
         except GcpError as err:
             LOG.warning("table expiration update failed table=%s kind=%s", table, err.kind)
+            if errors is not None:
+                errors.append((table, err.kind))
     return updated
 
 
@@ -452,7 +467,8 @@ def get_routing(ctx):
     for proj in projects:
         ok, val = results.get("bytes:%s" % proj, (False, None))
         if ok:
-            bytes_today.update(val or {})
+            for sname, sbytes in (val or {}).items():
+                bytes_today[(proj, sname)] = sbytes
         else:
             ctx.warn_error("monitoring:%s" % EXPORT_BYTES_METRIC, val, "Exported log volume from Cloud Monitoring")
     volumes = {}
@@ -469,7 +485,7 @@ def get_routing(ctx):
         live = {"exists": bool(ok), "disabled": bool(sink.get("disabled")) if ok else None,
                 "writerIdentity": sink.get("writerIdentity") if ok else None,
                 "filter": sink.get("filter") if ok else None}
-        today = bytes_today.get(route["sink"])
+        today = bytes_today.get((route.get("project"), route["sink"]))
         total_today += today or 0
         bpd = sum(volumes.get(urllib.parse.unquote(ln.split("/logs/", 1)[-1]), 0) for ln in route.get("logs") or [])
         route.update({"effectivePolicy": rp, "live": live, "bytesToday": today, "gbToday": _gb(today),
@@ -537,8 +553,11 @@ def estimate_route(ctx):
               "overTotalBudget": bool(pol["dailyBudgetGb"] and est["gibPerDay"] is not None and
                                       est["gibPerDay"] + others > pol["dailyBudgetGb"]),
               "otherRoutesGibPerDay": round(others, 6)}
+    raw_filter = body.get("filter")
+    if raw_filter is not None and not isinstance(raw_filter, str):
+        raise ApiError("bad_request", "Field 'filter' must be a string.")
     return {"policy": rp, "logs": per_log, "estimate": est, "checks": checks, "prices": prices,
-            "filter": build_filter(logs, body.get("filter") or "", rp["minSeverity"], rp["samplePercent"])}
+            "filter": build_filter(logs, raw_filter or "", rp["minSeverity"], rp["samplePercent"])}
 
 
 def _slug(text):
@@ -581,11 +600,21 @@ def save_route(ctx):
         "policy": _clean_policy(body.get("policy")) if body.get("policy") is not None else route.get("policy") or {},
     })
     if not route.get("sink"):
-        sink = (body.get("sinkName") or "").strip() or ("%s%s-%s" % (pol["sinkPrefix"], _slug(title), route["id"][3:]))
+        raw_sink = body.get("sinkName")
+        if raw_sink is not None and not isinstance(raw_sink, str):
+            raise ApiError("bad_request", "Field 'sinkName' must be a string.")
+        prefix = pol.get("sinkPrefix") or ""
+        sink = (raw_sink or "").strip() or ("%s%s-%s" % (prefix, _slug(title), route["id"][3:]))
         if not SINK_NAME_RE.match(sink):
             raise ApiError("bad_request", "The sink name may contain only letters, digits, '_' and '-'.")
+        if prefix and not sink.startswith(prefix):
+            raise ApiError("bad_request", "The sink name must start with '%s'." % prefix)
+        if sink.startswith("_"):
+            raise ApiError("bad_request", "The sink name cannot start with '_'.")
         route["sink"] = sink[:100]
     route.setdefault("status", "active")
+    old_project = (existing or {}).get("project")
+    old_sink = (existing or {}).get("sink")
     ensure_dataset(ctx, pol)
     sink = apply_sink(ctx, route, pol)
     route["writerIdentity"] = sink.get("writerIdentity") or route.get("writerIdentity")
@@ -606,6 +635,14 @@ def save_route(ctx):
                                                                 "samplePercent": rpol["samplePercent"],
                                                                 "retentionDays": rpol["retentionDays"]}))
     _mutate(ctx, mutate)
+    if existing and old_project and old_project != project and old_sink:
+        try:
+            delete_sink(ctx, existing)
+        except ApiError as err:
+            LOG.warning("orphaned sink cleanup failed project=%s sink=%s code=%s", old_project, old_sink, err.code)
+            ctx.warn("logging:%s/%s" % (old_project, old_sink), "cleanup_failed",
+                     "The previous sink '%s' in project '%s' could not be deleted automatically and may need "
+                     "manual cleanup." % (old_sink, old_project))
     try:
         apply_retention(ctx, route, pol)
     except ApiError:
@@ -616,6 +653,7 @@ def save_route(ctx):
         connector = telemetry.ensure_connector(ctx, body["quickAdd"], bigquery_sink="%s.%s" % (ctx.project, pol["dataset"]))
     if hasattr(ctx.app, "cache"):
         ctx.app.cache.clear()
+        route_snapshots.purge(ctx.app)
     return {"route": route, "writerGranted": granted, "connector": connector, "routing": get_routing(ctx)}
 
 
@@ -661,12 +699,14 @@ def route_action(ctx):
     _mutate(ctx, mutate)
     if hasattr(ctx.app, "cache"):
         ctx.app.cache.clear()
+        route_snapshots.purge(ctx.app)
     return {"routing": get_routing(ctx)}
 
 
 def legacy_create_sink(ctx):
     """POST /api/v1/telemetry/sinks (earlier one-click export): creates a managed route for the given logs."""
-    body = ctx.body or {}
+    orig_body = ctx.body
+    body = orig_body or {}
     log_names = [str(n).strip() for n in (body.get("logNames") or []) if isinstance(n, str) and n.strip()]
     project = (body.get("project") or "").strip().lower()
     if log_names and not project:
@@ -675,11 +715,18 @@ def legacy_create_sink(ctx):
             project = parts[1]
     quick = body.get("quickAdd") if isinstance(body.get("quickAdd"), dict) else None
     title = (quick or {}).get("name") or body.get("sourceId") or "Telemetry"
-    flt = "" if log_names else (body.get("filter") or "").strip()
-    ctx.body = {"title": title, "project": project or ctx.project, "logs": log_names, "filter": flt,
-                "sinkName": body.get("sinkName") or "", "createConnector": body.get("createConnector", True),
-                "quickAdd": quick}
-    return save_route(ctx)
+    raw_flt = body.get("filter")
+    if not log_names and raw_flt is not None and not isinstance(raw_flt, str):
+        raise ApiError("bad_request", "Field 'filter' must be a string.")
+    flt = "" if log_names else (raw_flt or "").strip()
+    mapped = {"title": title, "project": project or ctx.project, "logs": log_names, "filter": flt,
+              "sinkName": body.get("sinkName") or "", "createConnector": body.get("createConnector", True),
+              "quickAdd": quick}
+    ctx.body = mapped
+    try:
+        return save_route(ctx)
+    finally:
+        ctx.body = orig_body
 
 
 # ---------------------------------------------------------------------------
@@ -697,34 +744,43 @@ def run_enforcement(ctx, trigger="manual", follow=False):
     if not routes:
         return summary
     _, today = _local_midnight(ctx.tz_name)
+    tz = timeutil.get_zone(ctx.tz_name)
     bytes_today = {}
     for proj in sorted({r.get("project") for r in routes if r.get("project")}):
         try:
-            bytes_today.update(exported_bytes_today(ctx, proj, ctx.tz_name))
+            for sname, sbytes in (exported_bytes_today(ctx, proj, ctx.tz_name) or {}).items():
+                bytes_today[(proj, sname)] = sbytes
         except GcpError as err:
             summary["errors"] += 1
             LOG.warning("exported volume unreadable project=%s kind=%s", proj, err.kind)
     events, changes = [], {}
-    total = sum(bytes_today.get(r["sink"], 0) for r in routes)
+    total = sum(bytes_today.get((r.get("project"), r["sink"]), 0) for r in routes)
     summary["gbToday"] = _gb(total)
     total_over = bool(pol["dailyBudgetGb"] and total > pol["dailyBudgetGb"] * GIB)
     for route in routes:
         rp = route_policy(route, pol)
-        used = bytes_today.get(route["sink"], 0)
+        used = bytes_today.get((route.get("project"), route["sink"]), 0)
         status = route.get("status") or "active"
-        paused_day = (parse_rfc3339(route.get("pausedAt")) or dt.datetime.min.replace(tzinfo=dt.timezone.utc)) \
-            .astimezone(timeutil.get_zone(ctx.tz_name)).date()
-        if status == "paused_budget" and pol["autoResume"] and paused_day < today:
-            try:
-                set_disabled(ctx, route, False)
-                changes[route["id"]] = {"status": "active", "pausedAt": None, "pausedReason": None}
-                events.append(_event("resumed", route, "budget period reset", code="budget_period_reset"))
-                summary["resumed"] += 1
-                status = "active"
-            except GcpError as err:
-                summary["errors"] += 1
-                events.append(_event("error", route, "resume failed (%s)" % err.kind, code="resume_failed",
-                                     params={"error": err.kind}))
+        if status == "paused_budget" and pol["autoResume"]:
+            paused_at = parse_rfc3339(route.get("pausedAt"))
+            if paused_at is None:
+                paused_day = dt.date.min
+            else:
+                try:
+                    paused_day = paused_at.astimezone(tz).date()
+                except OverflowError:
+                    paused_day = dt.date.min if paused_at.year <= 1 else dt.date.max
+            if paused_day < today:
+                try:
+                    set_disabled(ctx, route, False)
+                    changes[route["id"]] = {"status": "active", "pausedAt": None, "pausedReason": None}
+                    events.append(_event("resumed", route, "budget period reset", code="budget_period_reset"))
+                    summary["resumed"] += 1
+                    status = "active"
+                except GcpError as err:
+                    summary["errors"] += 1
+                    events.append(_event("error", route, "resume failed (%s)" % err.kind, code="resume_failed",
+                                         params={"error": err.kind}))
         over_route = bool(rp["dailyGb"] and used > rp["dailyGb"] * GIB)
         if status == "active" and (over_route or total_over):
             reason = "route budget %.3f GiB" % rp["dailyGb"] if over_route else "total budget %.3f GiB" % pol["dailyBudgetGb"]
@@ -746,13 +802,21 @@ def run_enforcement(ctx, trigger="manual", follow=False):
                 events.append(_event("over_budget", route, "over %s" % reason, code="over_budget", params=over_params,
                                      bytes=used))
         changes.setdefault(route["id"], {})["lastCheck"] = {"at": now_iso(), "bytesToday": used}
+    retention_attempted = False
+    retention_ok = True
     if follow or trigger in ("daily", "manual"):
         if state.get("lastRetentionDay") != today.isoformat():
+            retention_attempted = True
             for route in routes:
+                ret_errors = []
                 try:
-                    summary["retention"] += apply_retention(ctx, route, pol)
-                except ApiError:
+                    summary["retention"] += apply_retention(ctx, route, pol, errors=ret_errors)
+                except (ApiError, GcpError):
+                    retention_ok = False
                     summary["errors"] += 1
+                if ret_errors:
+                    retention_ok = False
+                    summary["errors"] += len(ret_errors)
     if follow and pol["followGroups"]:
         added = _follow_groups(ctx, routes, pol, events, changes)
         summary["followed"] = added
@@ -763,7 +827,7 @@ def run_enforcement(ctx, trigger="manual", follow=False):
                 r.update(changes[r["id"]])
         doc["events"].extend(events)
         doc["lastEnforcement"] = summary
-        if follow or trigger in ("daily", "manual"):
+        if retention_attempted and retention_ok:
             doc["lastRetentionDay"] = today.isoformat()
     _mutate(ctx, mutate)
     for ev in events:
@@ -839,6 +903,7 @@ def enforce(ctx):
                               follow=follow)
     if hasattr(ctx.app, "cache"):
         ctx.app.cache.clear()
+        route_snapshots.purge(ctx.app)
     return {"summary": summary, "routing": get_routing(ctx)}
 
 

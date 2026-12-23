@@ -248,6 +248,12 @@ DEFAULTS = {
             # Also deny Gemini Platform batch prediction jobs to suspended identities (Caps API 1.9.0+): "on" or "off".
             # Batch jobs use another permission than online calls. Empty = as set in the Caps API.
             "block_batch_prediction": "",
+            # Several groups with a cap: priority = the group with the best priority decides; strictest = the lowest
+            # cap of all groups applies. Empty = as set in the Caps API.
+            "group_resolution": "",
+            # Percent of a cap at which a person's quota status turns to a warning (1 to 5 numbers). Empty = default
+            # of the Caps API.
+            "user_warning_thresholds": [],
             # G7 surge guard: when one run would newly suspend at least surge_guard_min people and at least
             # surge_guard_ratio of the population, the run suspends nobody and asks for a manual review.
             "surge_guard_min": 10,
@@ -983,6 +989,8 @@ VALIDATORS = {
     "governance.antigravity.deny_agent_platform": _bool,
     "governance.antigravity.service_account_caps": _enum("", "explicit_only", "inherit"),
     "governance.antigravity.block_batch_prediction": _enum("", "on", "off"),
+    "governance.antigravity.group_resolution": _enum("", "priority", "strictest"),
+    "governance.antigravity.user_warning_thresholds": _list(_int(1, 100), 5),
     "governance.antigravity.surge_guard_min": _int(1, 100000),
     "governance.antigravity.surge_guard_ratio": _float(0.01, 1.0),
     "governance.antigravity.spend_caps": _bool,
@@ -1157,7 +1165,7 @@ def repo_root():
 
 def config_paths(environ=None):
     environ = os.environ if environ is None else environ
-    explicit = (environ.get("CONFIG_PATH") or os.environ.get("CONFIG_PATH") or "").strip()
+    explicit = (environ.get("CONFIG_PATH") or "").strip()
     main = os.path.abspath(explicit) if explicit else os.path.join(repo_root(), "config.yaml")
     local = os.path.join(os.path.dirname(main), "config.local.yaml")
     return main, local

@@ -618,7 +618,8 @@ class SchemaRegistry:
                 raise
             return group_tables([(r.get("table_name"), r.get("table_type")) for r in res.rows])
 
-        value, _ = self._tables.get_or_compute(("tables", project, dataset), TABLES_TTL, load)
+        loc_key = (location or "").strip().upper() or None
+        value, _ = self._tables.get_or_compute(("tables", project, dataset, loc_key), TABLES_TTL, load)
         if isinstance(value, dict) and "__missing__" in value:
             raise value["__missing__"]
         return value

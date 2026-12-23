@@ -16,6 +16,10 @@ store every 30 seconds for multi-instance consistency.
 from __future__ import annotations
 
 import copy
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX
+    fcntl = None
 import json
 import logging
 import os
@@ -427,6 +431,7 @@ class MemoryStore:
     durable = False
 
     def __init__(self):
+        self._lock = threading.Lock()
         self._doc = copy.deepcopy(EMPTY_DOC)
         self._generation = 0
 
@@ -435,17 +440,20 @@ class MemoryStore:
         return "memory"
 
     def load(self):
-        return copy.deepcopy(self._doc), self._generation
+        with self._lock:
+            return copy.deepcopy(self._doc), self._generation
 
     def generation(self):
-        return self._generation
+        with self._lock:
+            return self._generation
 
     def save(self, doc, generation):
-        if generation != self._generation:
-            raise StoreConflict()
-        self._doc = copy.deepcopy(doc)
-        self._generation += 1
-        return self._generation
+        with self._lock:
+            if generation != self._generation:
+                raise StoreConflict()
+            self._doc = copy.deepcopy(doc)
+            self._generation += 1
+            return self._generation
 
 
 class FileStore:
@@ -454,6 +462,7 @@ class FileStore:
     def __init__(self, path, durable):
         self.path = path
         self.durable = durable
+        self._lock = threading.Lock()
 
     @property
     def location(self):
@@ -470,19 +479,18 @@ class FileStore:
         return self._generation()
 
     def load(self):
-        gen = self._generation()
-        if not gen:
-            return copy.deepcopy(EMPTY_DOC), 0
-        try:
-            with open(self.path, "r", encoding="utf-8") as fh:
-                doc = json.load(fh)
-        except (OSError, ValueError) as err:
-            raise StoreError("settings file unreadable: %s" % type(err).__name__)
-        return doc if isinstance(doc, dict) else copy.deepcopy(EMPTY_DOC), gen
+        with self._lock:
+            gen = self._generation()
+            if not gen:
+                return copy.deepcopy(EMPTY_DOC), 0
+            try:
+                with open(self.path, "r", encoding="utf-8") as fh:
+                    doc = json.load(fh)
+            except (OSError, ValueError) as err:
+                raise StoreError("settings file unreadable: %s" % type(err).__name__)
+            return doc if isinstance(doc, dict) else copy.deepcopy(EMPTY_DOC), gen
 
-    def save(self, doc, generation):
-        directory = os.path.dirname(self.path) or "."
-        os.makedirs(directory, mode=0o700, exist_ok=True)
+    def _save_locked(self, doc, generation, directory):
         if self._generation() != generation:
             raise StoreConflict()
         fd, tmp = tempfile.mkstemp(prefix=".settings-", suffix=".json", dir=directory)
@@ -499,7 +507,29 @@ class FileStore:
             except OSError:
                 pass
             raise
-        return self._generation()
+        new_gen = self._generation()
+        if new_gen == generation:
+            bump_ns = generation + 1000
+            try:
+                os.utime(self.path, ns=(bump_ns, bump_ns))
+                new_gen = self._generation()
+            except OSError:
+                pass
+        return new_gen
+
+    def save(self, doc, generation):
+        directory = os.path.dirname(self.path) or "."
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        with self._lock:
+            if fcntl is None:
+                return self._save_locked(doc, generation, directory)
+            lock_path = self.path + ".lock"
+            with open(lock_path, "a+", encoding="utf-8") as lfh:
+                fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+                try:
+                    return self._save_locked(doc, generation, directory)
+                finally:
+                    fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
 
 
 class GcsStore:
@@ -887,34 +917,41 @@ class SettingsManager:
         """Applies fn(doc) with optimistic concurrency (one retry after reload). bump=False is used
         for internal sign-in state: the settings version (cache key) and audit fields stay unchanged.
         check(effective) may raise ApiError to refuse the change before anything is written."""
+        hold_lock = getattr(self.store, "backend", None) in ("memory", "file")
         for attempt in (1, 2):
-            with self._lock:
-                doc = copy.deepcopy(self._doc)
-                generation = self._generation
-            result = fn(doc)
-            if check is not None:
-                check(self._compute(self._sanitize(doc)))
-            if bump:
-                doc["updatedAt"] = now_iso()
-                doc["updatedBy"] = actor
+            if hold_lock:
+                self._lock.acquire()
             try:
-                new_gen = self.store.save(doc, generation)
-            except StoreConflict:
-                if attempt == 1:
-                    self.reload()
-                    continue
-                raise ApiError("conflict", "Settings were changed concurrently. Reload and try again.")
-            except (StoreError, OSError) as err:
-                LOG.error("settings store write failed: %s", type(err).__name__)
-                raise ApiError("upstream_error", "The settings could not be saved.")
-            with self._lock:
-                self._doc = self._sanitize(doc)
-                self._generation = new_gen
+                with self._lock:
+                    doc = copy.deepcopy(self._doc)
+                    generation = self._generation
+                result = fn(doc)
+                if check is not None:
+                    check(self._compute(self._sanitize(doc)))
                 if bump:
-                    self._effective = self._compute()
-                    self.version += 1
-                self._loaded_at = time.monotonic()
-            return result
+                    doc["updatedAt"] = now_iso()
+                    doc["updatedBy"] = actor
+                try:
+                    new_gen = self.store.save(doc, generation)
+                except StoreConflict:
+                    if attempt == 1:
+                        self.reload()
+                        continue
+                    raise ApiError("conflict", "Settings were changed concurrently. Reload and try again.")
+                except (StoreError, OSError) as err:
+                    LOG.error("settings store write failed: %s", type(err).__name__)
+                    raise ApiError("upstream_error", "The settings could not be saved.")
+                with self._lock:
+                    self._doc = self._sanitize(doc)
+                    self._generation = new_gen
+                    if bump:
+                        self._effective = self._compute()
+                        self.version += 1
+                    self._loaded_at = time.monotonic()
+                return result
+            finally:
+                if hold_lock:
+                    self._lock.release()
         raise ApiError("conflict", "Settings were changed concurrently. Reload and try again.")
 
     def update_section(self, section, values, actor, check=None):

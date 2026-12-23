@@ -43,7 +43,7 @@ def _prev_caps_facts(ctx, prev):
         "start_time": caps_usage._iso_z(prev.start_ts()),
         "end_time": caps_usage._iso_z(prev.end_ts()),
         "granularity": gran,
-        "group_by": "model,surface",
+        "group_by": "model,surface,project",
         "include": "none",
         "limit": caps_usage.FACTS_PAGE,
     }
@@ -72,10 +72,17 @@ def _prev_caps_facts(ctx, prev):
         surface = str(item.get("surface") or "")
         if not model or surface not in ("antigravity", "gemini_platform", "vertex_ai"):
             continue
+        total = to_int(item.get("total_tokens"))
+        if "email" in item and not item.get("email"):
+            attr_total = 0
+        else:
+            attr_total = max(0, total - to_int(item.get("unattributed_tokens")))
         rows.append({
             "model": model,
             "surface": "gemini_platform" if surface == "vertex_ai" else surface,
-            "total": to_int(item.get("total_tokens")),
+            "project": str(item.get("project") or "").strip().lower(),
+            "total": total,
+            "attributedTotal": attr_total,
         })
     return {"rows": rows, "platformTokens": platform == "logs"}
 
@@ -132,7 +139,8 @@ def _prev_period_totals(ctx, prev, need_models, need_agy):
             sub_tasks["caps"] = lambda: _prev_caps_facts(c, prev)
         if need_models:
             if bsrc is not None:
-                sub_tasks["billing"] = lambda: models_service.billing_rows(c, bsrc, prev, per_bucket=False)
+                sub_tasks["billing"] = lambda: models_service.billing_rows(c, bsrc, prev, per_bucket=False,
+                                                                           include_project=True)
             if not has_caps:
                 sub_tasks["tokens"] = lambda: monitoring.token_counts(c, prev.start_ts(), prev.end_ts())
         sub = c.run(sub_tasks)
@@ -147,7 +155,9 @@ def _prev_period_totals(ctx, prev, need_models, need_agy):
 
         agy_total = None
         if need_caps_agy and caps_data is not None:
-            agy_total = sum(r["total"] for r in caps_data["rows"] if r["surface"] == "antigravity")
+            # Align previous-period Antigravity total with current-period usage_object (attributed rows only).
+            agy_total = sum(r.get("attributedTotal", r["total"]) for r in caps_data["rows"]
+                            if r["surface"] == "antigravity")
 
         if not need_models:
             return {"modelTokens": None, "agyTokens": agy_total}
@@ -159,7 +169,8 @@ def _prev_period_totals(ctx, prev, need_models, need_agy):
         per_model = {}
 
         def bucket(key):
-            return per_model.setdefault(key, {"mon": None, "logs": 0, "billing": 0.0, "unmonitored": 0.0, "agy": 0})
+            return per_model.setdefault(key, {"mon": None, "logs": 0, "billing": 0.0, "unmonitored": 0.0, "agy": 0,
+                                              "monitored_by_project": {}, "logged_projects": set()})
 
         if "billing" in sub:
             ok_b, rows = sub["billing"]
@@ -181,6 +192,9 @@ def _prev_period_totals(ctx, prev, need_models, need_agy):
                     entry["billing"] += amount
                     if not models_service._monitored_service(service):
                         entry["unmonitored"] += amount
+                    elif row.get("project"):
+                        pid = str(row["project"]).strip().lower()
+                        entry["monitored_by_project"][pid] = entry["monitored_by_project"].get(pid, 0.0) + amount
             else:
                 status["billing"] = False
                 if not ok_b:
@@ -213,7 +227,9 @@ def _prev_period_totals(ctx, prev, need_models, need_agy):
                 if row["surface"] == "antigravity":
                     bucket(key)["agy"] += row["total"]
                 elif caps_platform:
-                    bucket(key)["logs"] += row["total"]
+                    entry = bucket(key)
+                    entry["logs"] += row["total"]
+                    entry["logged_projects"].add(str(row.get("project") or "").strip().lower())
 
         any_tokens = bool(status["monitoring"] or status["billing"] or status["agy"] or status["logs"])
         if not any_tokens:
@@ -227,7 +243,12 @@ def _prev_period_totals(ctx, prev, need_models, need_agy):
             if entry["mon"] is not None:
                 model_total += int(entry["mon"] + entry["unmonitored"]) + entry["agy"]
             elif entry["logs"]:
-                model_total += int(entry["logs"] + entry["unmonitored"]) + entry["agy"]
+                logged = entry["logged_projects"]
+                unlogged = 0
+                if "" not in logged:
+                    unlogged = sum(int(round(float(amt or 0))) for pid, amt in entry["monitored_by_project"].items()
+                                   if pid not in logged)
+                model_total += int(entry["logs"] + entry["unmonitored"]) + unlogged + entry["agy"]
             else:
                 model_total += int(entry["billing"]) + entry["agy"]
         return {"modelTokens": model_total, "agyTokens": agy_total}

@@ -291,7 +291,11 @@ def _read_caps_written(raw):
         amount = _amount(rec.get("amount"))
         if amount is None or rec.get("action") not in ("notify", "hard_cap"):
             continue
-        out[project] = {"amount": amount, "action": rec["action"]}
+        entry = {"amount": amount, "action": rec["action"]}
+        raw_ccy = str(rec.get("currency") or "").strip().upper()
+        if len(raw_ccy) == 3 and raw_ccy.isalpha():
+            entry["currency"] = raw_ccy
+        out[project] = entry
     return out
 
 
@@ -651,8 +655,9 @@ def save_budgets(ctx, caps_written=None):
 
     def apply(doc):
         version = _count(doc.get("version")) + 1
+        prior = dict(doc["capsWritten"]) if (caps_written is None and isinstance(doc.get("capsWritten"), dict)) \
+            else caps_written
         doc.clear()
-        prior = doc.get("capsWritten") if caps_written is None else caps_written
         doc.update({"version": version, "updatedAt": now, "updatedBy": actor, "nodes": [_copy(n) for n in nodes]})
         if isinstance(prior, dict):
             doc["capsWritten"] = {p: dict(r) for p, r in prior.items()}

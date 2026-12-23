@@ -6,7 +6,7 @@ import { h, mount, append, copyText } from '../core/dom.js';
 import { icon } from '../core/icons.js';
 import { t, getLocale } from '../core/i18n.js';
 import { fmt, isNum, DASH } from '../core/format.js';
-import { api } from '../core/api.js';
+import { api, isAbort } from '../core/api.js';
 import { store, setModel } from '../core/state.js';
 import {
   pageHeader, card, dataTable, badge, button, banner, segmented, selectInput, markdownLite, codeBlock, toast,
@@ -27,10 +27,22 @@ const STARTERS = [
 
 export default async function render(ctx) {
   const models = (store.boot.aiEngine && store.boot.aiEngine.models) || [];
+  let busy = false;
+  let activeAc = null;
+  let focusTimer = null;
+  conversation.messages = conversation.messages.filter((m) => !m.pending);
+  const resetConversation = () => {
+    if (activeAc) { activeAc.abort(); activeAc = null; }
+    busy = false;
+    sendBtn.disabled = false;
+    conversation.messages = [];
+    renderThread();
+    input.focus();
+  };
   const header = pageHeader({
     title: t('AI Analyst'),
     desc: t('Ask questions in natural language. Answers are computed with validated, read-only BigQuery queries over your governance data.'),
-    actions: button({ label: t('New conversation'), icon: 'plus', onClick: () => { conversation.messages = []; renderThread(); input.focus(); } }),
+    actions: button({ label: t('New conversation'), icon: 'plus', onClick: resetConversation }),
   });
 
   const thread = h('div', { class: 'chat-thread', 'aria-live': 'polite' });
@@ -60,7 +72,6 @@ export default async function render(ctx) {
 
   mount(ctx.root, header, h('div', { class: 'analyst' }, main, side));
 
-  let busy = false;
   const autoSize = () => { input.style.setProperty('height', 'auto'); input.style.setProperty('height', `${Math.min(160, input.scrollHeight)}px`); };
   input.addEventListener('input', autoSize);
   input.addEventListener('keydown', (e) => {
@@ -83,33 +94,60 @@ export default async function render(ctx) {
   async function ask(question) {
     const q = String(question || '').trim();
     if (!q || busy) return;
+    if (activeAc) activeAc.abort();
+    const ac = new AbortController();
+    activeAc = ac;
     busy = true;
     sendBtn.disabled = true;
     input.value = '';
     autoSize();
-    const history = conversation.messages.slice(-10).map((m) => ({ role: m.role === 'user' ? 'user' : 'model', text: (m.role === 'user' ? m.text : (m.result && m.result.answer) || '').slice(0, 4000) }));
+    const history = conversation.messages
+      .filter((m) => !m.pending && !m.error)
+      .map((m) => ({
+        role: m.role === 'user' ? 'user' : 'model',
+        text: String(m.role === 'user' ? (m.text || '') : ((m.result && m.result.answer) || '')).trim().slice(0, 4000),
+      }))
+      .filter((m) => m.text.length > 0)
+      .slice(-10);
     conversation.messages.push({ role: 'user', text: q });
     const pending = { role: 'assistant', pending: true };
     conversation.messages.push(pending);
     renderThread();
     try {
-      const res = await api.post('/api/v1/analyst/chat', { question: q, history, model: store.model || undefined, locale: getLocale() });
+      const res = await api.post('/api/v1/analyst/chat', { question: q, history, model: store.model || undefined, locale: getLocale() }, { signal: ac.signal });
+      if (ac.signal.aborted || activeAc !== ac) return;
       pending.pending = false;
       pending.result = res.data;
     } catch (err) {
+      if (isAbort(err) || ac.signal.aborted || activeAc !== ac) {
+        const idx = conversation.messages.indexOf(pending);
+        if (idx >= 0) conversation.messages.splice(idx, 1);
+        return;
+      }
       pending.pending = false;
       pending.error = err;
     } finally {
-      busy = false;
-      sendBtn.disabled = false;
-      renderThread();
-      input.focus();
+      if (activeAc === ac) {
+        activeAc = null;
+        busy = false;
+        if (!ctx.signal.aborted && thread.isConnected) {
+          sendBtn.disabled = false;
+          renderThread();
+          input.focus();
+        }
+      }
     }
   }
 
   renderThread();
-  setTimeout(() => input.focus(), 50);
-  return null;
+  focusTimer = setTimeout(() => { if (!ctx.signal.aborted && input.isConnected) input.focus(); }, 50);
+  const cleanup = () => {
+    if (activeAc) { activeAc.abort(); activeAc = null; }
+    if (focusTimer) { clearTimeout(focusTimer); focusTimer = null; }
+    conversation.messages = conversation.messages.filter((m) => !m.pending);
+  };
+  if (ctx.signal) ctx.signal.addEventListener('abort', cleanup, { once: true });
+  return cleanup;
 }
 
 function userMsg(m) {
@@ -149,7 +187,10 @@ function assistantMsg(m, ask) {
 
 function toNumber(v) {
   if (isNum(v)) return v;
-  if (typeof v === 'string' && v.trim() !== '' && !Number.isNaN(Number(v))) return Number(v);
+  if (typeof v === 'string' && v.trim() !== '') {
+    const n = Number(v);
+    if (Number.isFinite(n)) return n;
+  }
   return null;
 }
 

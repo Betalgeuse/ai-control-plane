@@ -401,14 +401,18 @@ class AnalystChatDryRunTest(unittest.TestCase):
         self.assertEqual(out["answer"], analyst.MESSAGES["en"]["guard"])
 
     def test_dry_run_failure_or_cost_is_never_run(self):
-        for err in (GcpError("cost_limit"), GcpError("denied"), GcpError("credentials")):
+        for err, expected_key in ((GcpError("cost_limit"), "cost_limit"),
+                                  (GcpError("denied"), "failed"),
+                                  (GcpError("credentials"), "failed")):
             gcp = DryRunGcp({SQL: err})
             out = self.chat(gcp)
             self.assertEqual(gcp.queries, [], err.kind)
-            self.assertEqual(out["answer"], analyst.MESSAGES["en"]["failed"])
+            self.assertEqual(out["answer"], analyst.MESSAGES["en"][expected_key])
+            self.assertEqual(out["sql"], "")
         gcp = DryRunGcp({SQL: plan(size=10 ** 15)})
         out = self.chat(gcp)
         self.assertEqual(gcp.queries, [])
+        self.assertEqual(out["answer"], analyst.MESSAGES["en"]["cost_limit"])
 
     def test_text_guard_still_runs_first(self):
         # A statement the text guard refuses never reaches BigQuery, not even as a dry run.

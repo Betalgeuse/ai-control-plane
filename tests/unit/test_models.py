@@ -393,9 +393,11 @@ class GeminiEnterprisePromptSourceTest(unittest.TestCase):
         from controlplane.services import gemini_enterprise as ge
         sql = ge.ev_cte(True, True)
         self.assertIn("msg_used AS", sql)
-        self.assertIn("IF(is_prompt AND (SELECT prompts FROM msg_used), 1, 0) AS prompt", sql)
-        self.assertIn("IF(is_assist AND NOT (SELECT prompts FROM msg_used), 1, 0) AS prompt", sql)
-        self.assertIn("IF(is_upload AND NOT (SELECT uploads FROM msg_used), 1, 0) AS upload", sql)
+        use_p = "IF(ts >= @start_ts, (SELECT cur_prompts FROM msg_used), (SELECT prev_prompts FROM msg_used))"
+        use_u = "IF(ts >= @start_ts, (SELECT cur_uploads FROM msg_used), (SELECT prev_uploads FROM msg_used))"
+        self.assertIn("IF(is_prompt AND %s, 1, 0) AS prompt" % use_p, sql)
+        self.assertIn("IF(is_assist AND NOT %s, 1, 0) AS prompt" % use_p, sql)
+        self.assertIn("IF(is_upload AND NOT %s, 1, 0) AS upload" % use_u, sql)
         only_activity = ge.ev_cte(False, True)
         self.assertNotIn("msg_used", only_activity)
         self.assertIn("IF(is_assist AND NOT FALSE, 1, 0) AS prompt", only_activity)

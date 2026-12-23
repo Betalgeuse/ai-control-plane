@@ -9,7 +9,7 @@ A governance console for generative AI usage, cost, security and access control 
 Gemini Enterprise · Gemini Platform · Gemini Notebook · Antigravity · Model Armor · FinOps
 
 [![CI Tests](https://github.com/ldu1225/ai-control-plane/actions/workflows/tests.yml/badge.svg)](https://github.com/ldu1225/ai-control-plane/actions/workflows/tests.yml)
-[![Release](https://img.shields.io/badge/release-v2.10.0-18181B?style=flat-square)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v2.11.0-18181B?style=flat-square)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-Apache%202.0-18181B?style=flat-square)](LICENSE)
 [![Cloud Run](https://img.shields.io/badge/Google%20Cloud-Cloud%20Run-18181B?style=flat-square&logo=googlecloud&logoColor=white)](#3-quick-start-deploy-with-one-command)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-18181B?style=flat-square&logo=python&logoColor=white)](#2-architecture)
@@ -1096,6 +1096,20 @@ A cost cap is therefore not a ceiling for all AI spend. When calls without a tok
 
 **With Caps API 1.8.x** everything that worked before still works. The new controls are hidden and an upgrade hint is shown. Gemini Platform blocking cannot be newly turned on; if it is on already, it stays on. Before you go back to a Caps API older than 1.9.0, turn off **Also deny batch prediction jobs** and wait for one enforcement run: the older version cannot read a deny policy that contains that permission. `GET /v1/caps/rollback-check` of the Caps API tells you whether going back is safe.
 
+### 8.9 Cap increase requests, limits across groups, and the cost Google logged (v2.11.0, Caps API 1.10.0 or newer)
+
+**Cap increase requests** (**Review & access**): a badge shows how many are open. An administrator approves with the same or another amount, rejects with a note, or cancels. Approved **for this cycle**, the person returns to the previous cap after the reset. Acting on a request that is already decided reloads the list. Requests are filed through `POST /v1/cap-requests` of the Caps API (for example from your portal). This console has no page where users file one themselves.
+
+**People in several groups** (policy editor): use the cap of the group with the highest priority, or the **lowest cap** of all their groups. A change in either direction is saved only after the preview is confirmed.
+
+**Warning levels** (policy editor): one to five percentages for a person's own quota status. Empty means the default (75% and 90%).
+
+**Usage views** show the cost and WTU that Google wrote to the log, and failed calls. Failed calls count neither as requests nor as cost. Models with a contract price use the contract price.
+
+**WTU pool**: one next reset time that applies to everybody, with its time zone. It is marked as estimated while the new cycle has no usage yet.
+
+**Caps API installed without BigQuery**: the pages say that Gemini Enterprise request counts are unavailable and that history is limited to the log retention.
+
 ---
 
 ## 9. Configuration structure (config.yaml, environment variables, UI settings)
@@ -1203,7 +1217,7 @@ If `workspace.project_id` is empty or starts with `your-`, the data APIs return 
 # 1. build the image
 gcloud artifacts repositories create ai-control-plane --repository-format=docker --location=REGION --project=PROJECT_ID
 gcloud builds submit --project=PROJECT_ID --region=REGION \
-  --tag REGION-docker.pkg.dev/PROJECT_ID/ai-control-plane/ai-control-plane:2.10.0 .
+  --tag REGION-docker.pkg.dev/PROJECT_ID/ai-control-plane/ai-control-plane:2.11.0 .
 
 # 2. write the variables file, then apply (terraform.tfvars is excluded from Git)
 cd terraform

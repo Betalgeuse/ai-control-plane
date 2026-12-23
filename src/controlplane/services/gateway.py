@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from .. import timeutil
+from .. import identity as _identity, timeutil
 from ..gcp import GcpError
 from ..security import uid_for
 from .base import (AUDIT_ACTIVITY, AUDIT_DATA_ACCESS, bucket_or_sentinel, human_sql, iso, period_sql,
@@ -69,7 +69,8 @@ def summary(ctx):
                    "FROM (SELECT cl.*, %s AS period, %s AS bucket FROM cl)\nGROUP BY ROLLUP(period, bucket, outcome)"
                    % (",\n".join(ctes_prev), human, human, period_sql("ts"), bucket_or_sentinel("ts")))
         methods_sql = ("WITH %s\nSELECT service, method, COUNT(*) AS n, COUNTIF(outcome != 'success') AS errors "
-                       "FROM cl GROUP BY service, method" % ",\n".join(ctes_cur))
+                       "FROM cl GROUP BY service, method ORDER BY n DESC, service, method LIMIT 1000"
+                       % ",\n".join(ctes_cur))
         principals_sql = ("WITH %s\nSELECT principal, COUNT(*) AS n, COUNTIF(outcome != 'success') AS errors, "
                           "MAX(ts) AS last_seen FROM cl WHERE principal IS NOT NULL GROUP BY principal "
                           "ORDER BY n DESC, principal LIMIT 15" % ",\n".join(ctes_cur))
@@ -136,10 +137,17 @@ def summary(ctx):
             out["topPrincipals"] = []
             for row in rows:
                 principal = row.get("principal")
-                human = "@" in principal and not principal.endswith(".gserviceaccount.com") and \
-                    not principal.startswith("principal://")
+                parsed = _identity.parse(principal)
+                if parsed is not None and parsed.kind == _identity.WORKFORCE:
+                    ptype = "workforce"
+                elif parsed is not None and parsed.kind == _identity.GOOGLE_USER:
+                    ptype = "user"
+                elif isinstance(principal, str) and principal.lower().startswith("principal://agents."):
+                    ptype = "agent_identity"
+                else:
+                    ptype = "service_account"
                 out["topPrincipals"].append({"uid": uid_for(principal), "principal": principal,
-                                             "type": "user" if human else "service_account",
+                                             "type": ptype,
                                              "requests": to_int(row.get("n")), "errors": to_int(row.get("errors")),
                                              "lastSeen": iso(row.get("last_seen"))})
         else:
@@ -175,6 +183,8 @@ def summary(ctx):
         merged = {}
         for raw_id, entry in inv.items():
             key = normalize_model_id(raw_id)
+            if not key:
+                continue
             agg = merged.setdefault(key, {"invocations": 0, "errors": 0})
             agg["invocations"] += entry["invocations"]
             agg["errors"] += entry["errors"]

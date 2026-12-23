@@ -14,7 +14,7 @@ from __future__ import annotations
 import datetime as dt
 import re
 
-from .. import config
+from .. import config, identity
 from ..caps_client import CapsApiError, api_error_for
 from ..httpkit import ApiError
 from . import caps_governance
@@ -52,12 +52,15 @@ def pools(ctx):
         if not _AS_OF_RE.match(as_of):
             raise ApiError("bad_request", "as_of must be an RFC 3339 time, e.g. 2026-12-04T09:00:00Z.")
         query["as_of"] = as_of
-    fresh = str(params.get("fresh") or "").lower() in ("1", "true")
+    fresh = (
+        str(params.get("fresh") or "").strip().lower() in ("1", "true", "yes")
+        or str(params.get("refresh") or "").strip().lower() in ("1", "true", "yes")
+    )
     if fresh:
         query["fresh"] = "true"
     batch = {
         "pools": lambda: client.get(POOLS_PATH, query, fresh=fresh or bool(as_of)),
-        "policy": lambda: client.get(caps_governance.POLICY_PATH),
+        "policy": lambda: client.get(caps_governance.POLICY_PATH, fresh=fresh),
     }
     res = client.run_parallel(batch)
     ok, data = res.get("pools", (False, None))
@@ -91,8 +94,13 @@ def pools(ctx):
 def quota_status(ctx):
     """GET /api/v1/governance/antigravity/quota-status?email="""
     client = caps_governance._require_client(ctx)  # pylint: disable=protected-access
-    email = str(_params(ctx).get("email") or "").strip().lower()
-    if not _EMAIL_RE.match(email):
+    raw = str(_params(ctx).get("email") or "").strip().lower()
+    parsed = identity.parse(raw)
+    if parsed is not None and parsed.kind == identity.WORKFORCE:
+        email = parsed.key
+    elif _EMAIL_RE.match(raw):
+        email = raw
+    else:
         raise ApiError("bad_request", "Enter a valid email address.")
     try:
         reply = client.get(QUOTA_STATUS_PATH.replace("{email}", client.quote(email)), {"fresh": "true"}, fresh=True)
@@ -147,7 +155,9 @@ def cycle_preview(ctx, settings):
             cands.sort(key=lambda p: (not p.get("active"), p.get("edition") != "plus",
                                       -(p.get("utilization_pct") or 0.0)))
             if cands:
-                pool, project = cands[0], item.get("project_id")
+                # The Caps API names the pool its clock follows (the main one: a small side pool never takes it over).
+                named = [p for p in cands if "%s|%s" % (p.get("edition"), p.get("location")) == item.get("clock_anchor")]
+                pool, project = (named or cands)[0], item.get("project_id")
                 break
     except CapsApiError:
         pool = None

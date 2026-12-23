@@ -223,9 +223,13 @@ def save_user(ctx, handler=None):
     if role not in ROLES:
         raise ApiError("bad_request", "Field 'role' must be 'admin' or 'viewer'.")
     raw_password = ctx.body.get("password")
-    has_password = isinstance(raw_password, str) and bool(raw_password.strip())
-    if has_password:
+    if raw_password is not None and raw_password != "":
+        if not isinstance(raw_password, str):
+            raise ApiError("bad_request", "Field 'password' must be a string.")
+        has_password = True
         check_password_policy(raw_password)
+    else:
+        has_password = False
     pw_hash = hash_password(raw_password) if has_password else None
     existing_accounts = (ctx.app.settings.auth_state() or {}).get("accounts") or {}
     members = _norm_members(ctx.body, allow_wildcard=(role == "viewer" and not has_password),
@@ -268,6 +272,9 @@ def save_user(ctx, handler=None):
     explicit_members = [m for m in members if m != "*" and not m.startswith("*@")]
     caller_email = str(getattr(ctx.identity, "email", "") or "").strip().lower()
     rotated_self_ims = {"value": 0}
+    sign_in = getattr(ctx.app, "auth", None)
+    retire_initial_admin = bool(pw_hash and "admin" in id_or_pw_members and sign_in is not None and
+                                sign_in.default_admin_password_active())
     if id_or_pw_members or explicit_members:
         when = now_iso()
 
@@ -295,6 +302,9 @@ def save_user(ctx, handler=None):
                 cur["updatedAt"] = when
                 accts[member] = cur
         ctx.app.settings.mutate_auth(apply_accounts, ctx.identity.email)
+        if retire_initial_admin:
+            from . import system
+            system._retire_initial_admin_secret(ctx)
 
     for member in members:
         LOG.info("access granted member=%s role=%s pw=%s", uid_for(member), role, bool(pw_hash))

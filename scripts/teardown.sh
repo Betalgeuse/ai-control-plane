@@ -256,7 +256,7 @@ DENY_POLICY_ID="$(trim_ws "${DENY_POLICY_ID:-${SAVED_DENY_POLICY_ID:-ai-control-
 LINKED_TO_CLEAN=()
 if [[ -n "$SCAN_PROJECTS" ]]; then
   IFS=',' read -r -a raw_clean <<<"$SCAN_PROJECTS"
-  for raw_cp in "${raw_clean[@]}"; do
+  for raw_cp in ${raw_clean[@]+"${raw_clean[@]}"}; do
     cp_id="$(normalize_project_id "$raw_cp")"
     [[ -z "$cp_id" || "$cp_id" == "$PROJECT_ID" ]] && continue
     [[ " ${LINKED_TO_CLEAN[*]-} " == *" ${cp_id} "* ]] && continue
@@ -287,7 +287,9 @@ if [[ "$DRY_RUN" == "1" ]]; then
   info "[dry-run] scheduler jobs: ${SERVICE_NAME}-enforce, ${SERVICE_NAME}-maintenance, ${SERVICE_NAME}-pricing-sync, ${SERVICE_NAME}-enforcer (${ENFORCEMENT_JOB_REGION})"
   info "[dry-run] real-time usage events: Pub/Sub subscription ${USAGE_EVENTS_SUB_ID}, topic ${USAGE_EVENTS_TOPIC}, log sink ${USAGE_EVENTS_SINK} on ${PROJECT_ID}${SCAN_PROJECTS:+ and linked projects}"
   info "[dry-run] Cloud Run services: ${SERVICE_NAME}, ${BRIDGE_NAME}; Cloud Run job: ${ENFORCER_JOB} (${ENFORCEMENT_JOB_REGION})"
-  restore_capped_users "$PROJECT_ID" "$ACCESS_ROLE" "$RESTORE_BLOCKED" "$CAP_ROLE_IDS" "$ADMIN_MARKER_ID"
+  for _rc_proj in "$PROJECT_ID" ${LINKED_TO_CLEAN[@]+"${LINKED_TO_CLEAN[@]}"}; do
+    restore_capped_users "$_rc_proj" "$ACCESS_ROLE" "$RESTORE_BLOCKED" "$CAP_ROLE_IDS" "$ADMIN_MARKER_ID"
+  done
   info "[dry-run] managed deny policy ${DENY_POLICY_ID} on ${PROJECT_ID}${SCAN_PROJECTS:+ and linked projects} (iam_deny deployments: ends every suspension and block it lists): ${DENY_POINTS[*]}"
   info "[dry-run] telemetry route sinks (description \"AI Control Plane telemetry route\") on ${PROJECT_ID}${SCAN_PROJECTS:+ and linked projects}"
   info "[dry-run] IAM bindings on ${PROJECT_ID}${SCAN_PROJECTS:+ and linked projects (${SCAN_PROJECTS})} for ${SA_EMAIL} (and ${ENFORCER_SA}); dataset access on ${PROJECT_ID}:${AUDIT_DATASET}"
@@ -336,7 +338,9 @@ done
 
 # 2. Users suspended with the allow-policy method (marker roles) get their access role back.
 log "Antigravity suspensions"
-restore_capped_users "$PROJECT_ID" "$ACCESS_ROLE" "$RESTORE_BLOCKED" "$CAP_ROLE_IDS" "$ADMIN_MARKER_ID"
+for _rc_proj in "$PROJECT_ID" ${LINKED_TO_CLEAN[@]+"${LINKED_TO_CLEAN[@]}"}; do
+  restore_capped_users "$_rc_proj" "$ACCESS_ROLE" "$RESTORE_BLOCKED" "$CAP_ROLE_IDS" "$ADMIN_MARKER_ID"
+done
 
 # 3. iam_deny (README 8.9): deleting the managed deny policy ends every suspension and block it lists (no cap outlives
 # the control plane). Deny policies are touched only for deployments that used deny-policy enforcement.
@@ -347,14 +351,15 @@ if [[ "${ENFORCEMENT_BACKEND:-}" == "iam_deny" || "$SAVED_BACKEND" == "iam_deny"
   ENFORCER_FOUND=1
 fi
 remove_deny_policy() {  # remove_deny_policy RESOURCE (projects/ID, folders/ID or organizations/ID)
-  local point="cloudresourcemanager.googleapis.com/$1" err
-  if err="$(gcloud iam policies delete "$DENY_POLICY_ID" --attachment-point="$point" --kind=denypolicies --quiet 2>&1 >/dev/null)"; then
+  local point="cloudresourcemanager.googleapis.com/$1" encoded_point err
+  encoded_point="${point//\//%2F}"
+  if err="$(gcloud iam policies delete "$DENY_POLICY_ID" --attachment-point="$encoded_point" --kind=denypolicies --quiet 2>&1 >/dev/null)"; then
     info "deleted deny policy ${DENY_POLICY_ID} on ${1#projects/}"
     return 0
   fi
   case "$err" in
     *NOT_FOUND*|*"not found"*|*"does not exist"*) info "no deny policy ${DENY_POLICY_ID} on ${1#projects/}" ;;
-    *) info "could not delete deny policy ${DENY_POLICY_ID} on ${1#projects/} (needs Deny Admin on the organization); run: gcloud iam policies delete ${DENY_POLICY_ID} --attachment-point=${point} --kind=denypolicies" ;;
+    *) info "could not delete deny policy ${DENY_POLICY_ID} on ${1#projects/} (needs Deny Admin on the organization); run: gcloud iam policies delete ${DENY_POLICY_ID} --attachment-point=${encoded_point} --kind=denypolicies" ;;
   esac
   return 0
 }
@@ -364,7 +369,7 @@ if [[ "$ENFORCER_FOUND" == "1" ]]; then
   for deny_point in "${DENY_POINTS[@]}"; do
     remove_deny_policy "$deny_point"
   done
-  info "a deny policy on other projects the dashboard discovered, or on a scope configured nowhere above, is deleted there by a Deny Admin: gcloud iam policies delete ${DENY_POLICY_ID} --attachment-point=cloudresourcemanager.googleapis.com/folders/FOLDER_ID --kind=denypolicies (organization: .../organizations/${ORG_ID:-ORGANIZATION_ID})"
+  info "a deny policy on other projects the dashboard discovered, or on a scope configured nowhere above, is deleted there by a Deny Admin: gcloud iam policies delete ${DENY_POLICY_ID} --attachment-point=cloudresourcemanager.googleapis.com%2Ffolders%2FFOLDER_ID --kind=denypolicies (organization: ...%2Forganizations%2F${ORG_ID:-ORGANIZATION_ID})"
 fi
 
 # Telemetry routes created from the dashboard are Log Router sinks that keep exporting (and costing) once the control
@@ -521,7 +526,7 @@ if [[ "$DELETE_ROLES" == "1" ]]; then
     printf '%s\n' "$HOLDERS" | awk -v r="projects/${PROJECT_ID}/roles/${LICENSE_READER_ROLE_ID}" '$1 == r && $2 > 0 { f = 1 } END { exit !f }' \
       && OTHER_DEPLOYMENT="another AI Control Plane deployment in ${PROJECT_ID} still uses the marker roles"
     IFS=',' read -r -a marker_ids <<<"${CAP_ROLE_IDS},${ADMIN_MARKER_ID}"
-    for marker_id in "${marker_ids[@]}"; do
+    for marker_id in ${marker_ids[@]+"${marker_ids[@]}"}; do
       [[ -n "$marker_id" ]] && delete_unused_role "$PROJECT_ID" "$marker_id" "$HOLDERS" "$OTHER_DEPLOYMENT"
     done
     delete_unused_role "$PROJECT_ID" "$GATEWAY_MANAGER_ROLE_ID" "$HOLDERS" ""
