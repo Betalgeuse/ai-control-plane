@@ -186,7 +186,7 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(data["session"]["role"], "admin")  # loopback peer in local mode
         self.assertEqual(data["session"]["authMode"], "local")
         self.assertFalse(data["workspace"]["configured"])
-        self.assertEqual(len(data["modules"]), 14)
+        self.assertEqual(len(data["modules"]), 15)
         self.assertEqual(data["product"]["version"], __version__)
         self.assertEqual(payload["meta"]["warnings"], [])
         self.assertRegex(payload["meta"]["generatedAt"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
