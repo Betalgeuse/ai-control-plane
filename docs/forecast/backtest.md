@@ -15,14 +15,14 @@ Limit from all complete pools. Default mode.
 | Pool | Limit | Limit (M tokens) | Method | Accuracy | Brier | Misses | False alarms | Points | Weeks |
 |---|---|---:|---|---:|---:|---:|---:|---:|---:|
 | weekly (Mon 00 UTC) | median | 311.5 | baseline | 0.78 | 0.224 | 30 | 0 | 134 | 7 |
-| weekly (Mon 00 UTC) | median | 311.5 | montecarlo 7d | 0.80 | 0.175 | 27 | 0 | 134 | 7 |
+| weekly (Mon 00 UTC) | median | 311.5 | montecarlo 7d | 0.81 | 0.175 | 26 | 0 | 134 | 7 |
 | weekly (Mon 00 UTC) | median | 311.5 | montecarlo all history | 0.58 | 0.389 | 56 | 0 | 134 | 7 |
 | weekly (Mon 00 UTC) | p70 | 357.1 | baseline | 0.76 | 0.243 | 32 | 3 | 144 | 7 |
 | weekly (Mon 00 UTC) | p70 | 357.1 | montecarlo 7d | 0.76 | 0.208 | 28 | 6 | 144 | 7 |
 | weekly (Mon 00 UTC) | p70 | 357.1 | montecarlo all history | 0.65 | 0.315 | 50 | 0 | 144 | 7 |
-| weekly (Mon 00 UTC) | p85 | 361.3 | baseline | 0.83 | 0.174 | 15 | 10 | 144 | 7 |
-| weekly (Mon 00 UTC) | p85 | 361.3 | montecarlo 7d | 0.88 | 0.101 | 9 | 9 | 144 | 7 |
-| weekly (Mon 00 UTC) | p85 | 361.3 | montecarlo all history | 0.82 | 0.157 | 26 | 0 | 144 | 7 |
+| weekly (Mon 00 UTC) | p85 | 361.2 | baseline | 0.83 | 0.174 | 15 | 10 | 144 | 7 |
+| weekly (Mon 00 UTC) | p85 | 361.2 | montecarlo 7d | 0.88 | 0.101 | 9 | 9 | 144 | 7 |
+| weekly (Mon 00 UTC) | p85 | 361.2 | montecarlo all history | 0.82 | 0.157 | 26 | 0 | 144 | 7 |
 | rolling 5h | median | 6.5 | baseline | 0.83 | 0.171 | 5 | 8 | 76 | 8 |
 | rolling 5h | median | 6.5 | montecarlo 7d | 0.86 | 0.102 | 6 | 5 | 76 | 8 |
 | rolling 5h | median | 6.5 | montecarlo all history | 0.82 | 0.134 | 14 | 0 | 76 | 8 |
@@ -61,7 +61,7 @@ Calibration of the 7-day Monte Carlo (bucket, mean predicted, observed rate, cou
 | Bucket | Mean predicted | Observed | n |
 |---|---:|---:|---:|
 | 0.0-0.2 | 0.01 | 0.23 | 103 |
-| 0.2-0.4 | 0.33 | 1.00 | 3 |
+| 0.2-0.4 | 0.34 | 1.00 | 3 |
 | 0.4-0.6 | 0.48 | 0.67 | 3 |
 | 0.6-0.8 | 0.74 | 0.71 | 7 |
 | 0.8-1.0 | 0.98 | 0.86 | 28 |
@@ -116,11 +116,11 @@ Limit from the pools strictly before the scored pool; at least 3 required. A ran
 | weekly (Mon 00 UTC) | median | 36.0 to 85.6 | montecarlo 7d | 1.00 | 0.000 | 0 | 0 | 2 | 1 |
 | weekly (Mon 00 UTC) | median | 36.0 to 85.6 | montecarlo all history | 1.00 | 0.000 | 0 | 0 | 2 | 1 |
 | weekly (Mon 00 UTC) | p70 | 85.6 to 357.1 | baseline | 0.69 | 0.314 | 11 | 0 | 35 | 3 |
-| weekly (Mon 00 UTC) | p70 | 85.6 to 357.1 | montecarlo 7d | 0.83 | 0.119 | 6 | 0 | 35 | 3 |
+| weekly (Mon 00 UTC) | p70 | 85.6 to 357.1 | montecarlo 7d | 0.83 | 0.118 | 6 | 0 | 35 | 3 |
 | weekly (Mon 00 UTC) | p70 | 85.6 to 357.1 | montecarlo all history | 0.29 | 0.662 | 25 | 0 | 35 | 3 |
-| weekly (Mon 00 UTC) | p85 | 85.6 to 361.3 | baseline | 0.83 | 0.167 | 0 | 10 | 60 | 4 |
-| weekly (Mon 00 UTC) | p85 | 85.6 to 361.3 | montecarlo 7d | 0.85 | 0.114 | 0 | 9 | 60 | 4 |
-| weekly (Mon 00 UTC) | p85 | 85.6 to 361.3 | montecarlo all history | 0.97 | 0.031 | 2 | 0 | 60 | 4 |
+| weekly (Mon 00 UTC) | p85 | 85.6 to 361.2 | baseline | 0.83 | 0.167 | 0 | 10 | 60 | 4 |
+| weekly (Mon 00 UTC) | p85 | 85.6 to 361.2 | montecarlo 7d | 0.85 | 0.113 | 0 | 9 | 60 | 4 |
+| weekly (Mon 00 UTC) | p85 | 85.6 to 361.2 | montecarlo all history | 0.97 | 0.031 | 2 | 0 | 60 | 4 |
 | rolling 5h | median | 0.5 to 6.5 | baseline | 0.74 | 0.255 | 2 | 10 | 47 | 7 |
 | rolling 5h | median | 0.5 to 6.5 | montecarlo 7d | 0.77 | 0.171 | 5 | 6 | 47 | 7 |
 | rolling 5h | median | 0.5 to 6.5 | montecarlo all history | 0.77 | 0.169 | 9 | 2 | 47 | 7 |
@@ -136,7 +136,7 @@ Winner by Brier score:
 | Pool | Limit | Best method | Brier | Baseline Brier |
 |---|---|---|---:|---:|
 | weekly (Mon 00 UTC) | median | baseline | 0.000 | 0.000 |
-| weekly (Mon 00 UTC) | p70 | montecarlo 7d | 0.119 | 0.314 |
+| weekly (Mon 00 UTC) | p70 | montecarlo 7d | 0.118 | 0.314 |
 | weekly (Mon 00 UTC) | p85 | montecarlo all history | 0.031 | 0.167 |
 | rolling 5h | median | montecarlo all history | 0.169 | 0.255 |
 | rolling 5h | p70 | montecarlo 7d | 0.133 | 0.198 |
@@ -154,7 +154,7 @@ Calibration of the 7-day Monte Carlo (bucket, mean predicted, observed rate, cou
 
 | Bucket | Mean predicted | Observed | n |
 |---|---:|---:|---:|
-| 0.0-0.2 | 0.09 | 1.00 | 3 |
+| 0.0-0.2 | 0.08 | 1.00 | 3 |
 | 0.2-0.4 | 0.24 | 1.00 | 1 |
 | 0.4-0.6 | 0.49 | 1.00 | 3 |
 | 0.6-0.8 | 0.74 | 1.00 | 3 |
