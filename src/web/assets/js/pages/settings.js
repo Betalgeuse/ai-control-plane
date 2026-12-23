@@ -48,6 +48,7 @@ const MODULES = [
   ['chargeback', 'Chargeback', 'Usage cost by person, project and organization unit, with month close.'],
   ['telemetry', 'Telemetry Extensions', 'Auto-discovered telemetry sources and custom connectors.'],
   ['analyst', 'AI Analyst', 'Conversational analytics over governance datasets.'],
+  ['forecast', 'Quota Forecast', 'Probability of running out of quota before the next reset, scored against a straight-line baseline.'],
 ];
 
 function getPath(obj, path) {

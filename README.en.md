@@ -481,7 +481,7 @@ bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/i
 | `DEFAULT_LOCALE` | `ko` | Default language, `ko` or `en`. Users can change it in the UI. |
 | `WORKSPACE_TIMEZONE` | `Asia/Seoul` | Time zone for date display and daily totals. During deployment, a same-project Caps API (`CAPS_API_PROJECT == PROJECT_ID`) is automatically aligned to this value; when a remote Caps API differs, administrators get an auto-popup 1-click sync modal and a Data Source Health fix action ([8.6](#86-when-the-caps-api-is-not-configured-or-unreachable)). |
 | `PRODUCT_NAME` | Empty | Changes the product name (white label). If empty, `AI Control Plane` |
-| `DISABLED_MODULES` | Empty | Modules hidden at deploy time (comma separated). Settings > Modules can switch them back on. Module IDs: `overview`, `gemini_enterprise`, `notebooklm`, `model_usage`, `agent_gateway`, `agent_registry`, `agent_deployments`, `model_armor`, `users`, `antigravity`, `finops`, `chargeback`, `telemetry`, `analyst` |
+| `DISABLED_MODULES` | Empty | Modules hidden at deploy time (comma separated). Settings > Modules can switch them back on. Module IDs: `overview`, `gemini_enterprise`, `notebooklm`, `model_usage`, `agent_gateway`, `agent_registry`, `agent_deployments`, `model_armor`, `users`, `antigravity`, `finops`, `chargeback`, `telemetry`, `analyst`, `forecast` |
 
 ### 4.3 Sign-in method
 

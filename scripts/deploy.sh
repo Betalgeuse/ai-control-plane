@@ -816,7 +816,7 @@ fi
 
 # Keep this list in sync with MODULE_IDS in src/controlplane/config.py (checked by the unit tests).
 MODULE_IDS=(overview gemini_enterprise notebooklm model_usage agent_gateway agent_registry agent_deployments
-  model_armor users antigravity finops chargeback telemetry analyst)
+  model_armor users antigravity finops chargeback telemetry analyst forecast)
 DISABLED_MODULES="$(printf '%s' "${DISABLED_MODULES:-}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
 IFS=',' read -r -a disabled_list <<<"$DISABLED_MODULES"
 for module in ${disabled_list[@]+"${disabled_list[@]}"}; do

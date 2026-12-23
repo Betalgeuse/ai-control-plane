@@ -105,7 +105,8 @@ telemetry:
 ENDPOINTS = [
     "/api/v1/overview/summary", "/api/v1/overview/summary?granularity=week&start=2026-09-01&end=2026-10-19",
     "/api/v1/gemini-enterprise/summary", "/api/v1/gemini-enterprise/licenses",
-    "/api/v1/gemini-enterprise/file-uploads", "/api/v1/notebooklm/summary", "/api/v1/models/usage",
+    "/api/v1/gemini-enterprise/file-uploads", "/api/v1/notebooklm/summary", "/api/v1/forecast/exhaustion",
+    "/api/v1/forecast/scorecard", "/api/v1/forecast/caps", "/api/v1/forecast/outcomes", "/api/v1/models/usage",
     "/api/v1/models/detail?model=gemini-3.8-flash", "/api/v1/models/catalog", "/api/v1/system/available-months",
     "/api/v1/agent-platform/gateway", "/api/v1/agent-platform/gateways",
     "/api/v1/agent-platform/gateways/traffic", "/api/v1/agent-platform/registry",
@@ -301,6 +302,85 @@ class OfflineEndpointsTest(unittest.TestCase):
             status, payload = self.get("/api/v1/users/detail?uid=%s" % users[0]["uid"])
             self.assertEqual(status, 200, payload)
             self.assertFalse({w["code"] for w in payload["meta"]["warnings"]} & {"internal_error"})
+
+    def test_forecast_without_a_source_is_null_with_a_warning(self):
+        self.app.cache.clear_matching(lambda key: True)
+        self.assertNotIn("FORECAST_REPLAY_DIR", self.app.environ)
+        for path, field in (("exhaustion", "montecarlo"), ("scorecard", "rows"), ("caps", "cap"), ("outcomes", "weeks")):
+            status, payload = self.get("/api/v1/forecast/" + path)
+            self.assertEqual(status, 200, payload)
+            self.assertIsNone(payload["data"][field], path)
+            self.assertIn("forecast_no_source", {w["code"] for w in payload["meta"]["warnings"]}, path)
+
+    def test_forecast_from_a_replay_directory(self):
+        with tempfile.TemporaryDirectory() as replay:
+            hourly, day = {}, dt.datetime(2026, 3, 2)
+            for i in range(24 * 28):
+                t = day + dt.timedelta(hours=i)
+                if 8 <= t.hour < 20:
+                    hourly[t.strftime("%Y-%m-%dT%H")] = 1000 * (3 + (i * 7) % 11)
+            for name, data in (("usage_hourly.json", hourly),
+                               ("merged_prs.json", {"2026-03-03": 4, "2026-03-04": 2, "2026-03-17": 3}),
+                               ("user_totals.json", {"a@example.org": 10, "b@example.org": 20, "c@example.org": 5000})):
+                with open(os.path.join(replay, name), "w") as fh:
+                    json.dump(data, fh)
+            self.app.environ["FORECAST_REPLAY_DIR"] = replay
+            self.app.cache.clear_matching(lambda key: True)
+            try:
+                status, payload = self.get("/api/v1/forecast/exhaustion?now=2026-03-26T12:00:00Z")
+                self.assertEqual(status, 200, payload)
+                data = payload["data"]
+                self.assertEqual(data["baseline"]["label"], "baseline")
+                mc = data["montecarlo"]
+                self.assertEqual(mc["label"], "montecarlo")
+                self.assertIsInstance(mc["exhaustProbBeforeReset"], float)
+                for name, share in (("p50", 0.5), ("p85", 0.85), ("p95", 0.95)):
+                    if mc["exhaustAt"][name] is not None:
+                        self.assertGreaterEqual(mc["exhaustProbBeforeReset"], share)
+                self.assertIn(data["stability"]["label"], ("stable", "rising", "falling"))
+                self.assertEqual(data["limitBasis"], "p85 of past pool totals")
+                status, payload = self.get("/api/v1/forecast/exhaustion?now=2026-03-26T12:00:00Z&limit=1")
+                self.assertEqual(payload["data"]["montecarlo"]["exhaustProbBeforeReset"], 1.0)
+                self.assertEqual(payload["data"]["limitBasis"], "request")
+                status, payload = self.get("/api/v1/forecast/exhaustion?pool=daily")
+                self.assertEqual(status, 400)
+                status, payload = self.get("/api/v1/forecast/scorecard")
+                self.assertEqual(status, 200, payload)
+                rows = payload["data"]["rows"]
+                self.assertEqual(sorted({r["method"] for r in rows}),
+                                 ["baseline", "montecarlo 7d", "montecarlo all history"])
+                self.assertEqual(len(rows), 9)
+                status, payload = self.get("/api/v1/forecast/caps")
+                self.assertEqual(status, 200, payload)
+                caps = payload["data"]
+                self.assertEqual((caps["cap"], caps["users"]), (5000.0, 3))
+                self.assertEqual(caps["usersOverCap"], [])
+                self.assertAlmostEqual(caps["intervention"][1]["violationProbability"], 0.30)
+                status, payload = self.get("/api/v1/forecast/outcomes")
+                self.assertEqual(status, 200, payload)
+                weeks = {w["week"]: w for w in payload["data"]["weeks"]}
+                self.assertEqual(weeks["2026-03-02"]["merged"], 6)
+                self.assertIsNotNone(weeks["2026-03-02"]["tokensPerMerged"])
+                self.assertIsNone(weeks["2026-03-09"]["tokensPerMerged"])
+                self.assertEqual(payload["meta"]["warnings"], [])
+            finally:
+                del self.app.environ["FORECAST_REPLAY_DIR"]
+                self.app.cache.clear_matching(lambda key: True)
+
+    def test_forecast_reports_unreadable_replay_data(self):
+        with tempfile.TemporaryDirectory() as replay:
+            with open(os.path.join(replay, "usage_hourly.json"), "w") as fh:
+                fh.write("{not json")
+            self.app.environ["FORECAST_REPLAY_DIR"] = replay
+            self.app.cache.clear_matching(lambda key: True)
+            try:
+                status, payload = self.get("/api/v1/forecast/exhaustion")
+                self.assertEqual(status, 200, payload)
+                self.assertIsNone(payload["data"]["montecarlo"])
+                self.assertIn("forecast_replay_unreadable", {w["code"] for w in payload["meta"]["warnings"]})
+            finally:
+                del self.app.environ["FORECAST_REPLAY_DIR"]
+                self.app.cache.clear_matching(lambda key: True)
 
     def test_user_detail_in_two_parts(self):
         """The drawer asks for the core and the activity part at once, with the address of the opened row."""

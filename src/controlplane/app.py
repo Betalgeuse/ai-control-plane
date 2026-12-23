@@ -29,7 +29,7 @@ from .services import oauth_client
 from .services import agent_activity
 from .services import agent_detail
 from .services import agent_gateway
-from .services import (agents, analyst, finops, gateway, gemini_enterprise, governance, layouts, maintenance,
+from .services import (agents, analyst, finops, forecast, gateway, gemini_enterprise, governance, layouts, maintenance,
                        model_armor, models, notebooklm, overview, pricing_sync, system, telemetry, telemetry_routing,
                        users)
 from .services import chargeback, org_model, scope
@@ -49,6 +49,8 @@ _DEFAULT_CACHE_PARAMS = frozenset(("project",))
 # durable route snapshots (aux/rs_*.json).
 ROUTE_CACHE_PARAMS = {
     "/api/v1/models/detail": frozenset(("project", "model")),
+    "/api/v1/forecast/exhaustion": frozenset(("project", "pool", "limit", "now")),
+    "/api/v1/forecast/scorecard": frozenset(("project", "pool")),
     "/api/v1/agent-platform/gateway": frozenset(("project", "limit")),
     "/api/v1/agent-platform/gateways/traffic": frozenset(("project", "gateway")),
     "/api/v1/agent-platform/agent": frozenset(("project", "region", "engine")),
@@ -148,6 +150,10 @@ _route("POST", "/api/v1/gemini-enterprise/features/apply", ge_features.apply, mo
 _route("GET", "/api/v1/gemini-enterprise/dev-tools", ge_features.dev_tools_inventory, module="gemini_enterprise",
        cache=True, ttl=60, refreshable=True, viewer_view=ge_features.dev_tools_viewer_view)
 _route("GET", "/api/v1/notebooklm/summary", notebooklm.summary, module="notebooklm", range=True, cache=True)
+_route("GET", "/api/v1/forecast/exhaustion", forecast.exhaustion, module="forecast", range=True, cache=True)
+_route("GET", "/api/v1/forecast/scorecard", forecast.scorecard, module="forecast", range=True, cache=True)
+_route("GET", "/api/v1/forecast/caps", forecast.caps, module="forecast", range=True, cache=True)
+_route("GET", "/api/v1/forecast/outcomes", forecast.outcomes, module="forecast", range=True, cache=True)
 _route("GET", "/api/v1/models/usage", models.usage, module="model_usage", range=True, cache=True)
 _route("GET", "/api/v1/models/detail", models.detail, module="model_usage", range=True, cache=True)
 _route("GET", "/api/v1/models/catalog", models.catalog, module="model_usage", cache=True)

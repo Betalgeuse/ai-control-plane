@@ -488,7 +488,7 @@ bash <(curl -fsSL https://github.com/ldu1225/ai-control-plane/raw/main/scripts/i
 | `DEFAULT_LOCALE` | `ko` | 기본 언어 `ko` 또는 `en`. 사용자는 화면에서 바꿀 수 있습니다. |
 | `WORKSPACE_TIMEZONE` | `Asia/Seoul` | 날짜 표시와 일별 집계 시간대. 같은 프로젝트의 Caps API(`CAPS_API_PROJECT == PROJECT_ID`)는 배포 시 이 값으로 `WORKSPACE_TIMEZONE`을 자동 정렬하며, 다른 프로젝트의 Caps API와 다르면 관리자 화면에 시간대 불일치 안내 모달(1-클릭 동기화)과 데이터 소스 상태 경고를 표시합니다([8.6](#86-caps-api를-설정하지-않았거나-연결할-수-없을-때)). |
 | `PRODUCT_NAME` | 비어 있음 | 제품명 변경(화이트라벨). 비우면 `AI Control Plane` |
-| `DISABLED_MODULES` | 비어 있음 | 배포할 때 숨길 모듈(쉼표 구분). 설정 > 모듈에서 다시 켤 수 있습니다. 모듈 ID: `overview`, `gemini_enterprise`, `notebooklm`, `model_usage`, `agent_gateway`, `agent_registry`, `agent_deployments`, `model_armor`, `users`, `antigravity`, `finops`, `chargeback`, `telemetry`, `analyst` |
+| `DISABLED_MODULES` | 비어 있음 | 배포할 때 숨길 모듈(쉼표 구분). 설정 > 모듈에서 다시 켤 수 있습니다. 모듈 ID: `overview`, `gemini_enterprise`, `notebooklm`, `model_usage`, `agent_gateway`, `agent_registry`, `agent_deployments`, `model_armor`, `users`, `antigravity`, `finops`, `chargeback`, `telemetry`, `analyst`, `forecast` |
 
 ### 4.3 로그인 방식
 

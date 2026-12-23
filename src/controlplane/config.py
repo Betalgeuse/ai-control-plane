@@ -24,7 +24,7 @@ LOG = logging.getLogger("controlplane.config")
 MODULE_IDS = (
     "overview", "gemini_enterprise", "notebooklm", "model_usage", "agent_gateway",
     "agent_registry", "agent_deployments", "model_armor", "users", "antigravity",
-    "finops", "chargeback", "telemetry", "analyst",
+    "finops", "chargeback", "telemetry", "analyst", "forecast",
 )
 
 # Monthly Antigravity (AI developer tools) credit per licensed user, by Gemini Enterprise subscription tier, in USD.
