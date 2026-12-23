@@ -27,8 +27,10 @@ from __future__ import annotations
 import logging
 import math
 
+from .. import caps_client
 from ..caps_client import CapsApiError, CapsClient
 from ..httpkit import ApiError
+from ..settings_store import aux_docs
 from . import budgets, caps_governance, caps_identity, caps_policy, pricing_sync
 
 LOG = logging.getLogger("controlplane.caps_budgets")
@@ -211,8 +213,14 @@ def _call(fw, method, template, project, body=None, ok_statuses=(), *, invalidat
     path = _path(template, project)
     rec = {"method": method, "path": template, "target": project}
     body = fw.confirmed(body)
+    params = fw.write_params(method)
     try:
-        data, request_id = fw.client.write_ex(method, path, body, invalidate=invalidate)
+        kwargs = {}
+        if params:
+            kwargs["params"] = params
+        if not invalidate:
+            kwargs["invalidate"] = False
+        data, request_id = fw.client.write_ex(method, path, body, **kwargs)
     except CapsApiError as err:
         rec.update(status=err.status, code=err.code, requestId=err.request_id)
         fw.calls.append(rec)
@@ -285,6 +293,25 @@ def get_budgets(ctx):
     return out
 
 
+def budgets_viewer_view(data):
+    """GET /api/v1/budgets for viewers and guests: redacts project-ID lists in capsProjects."""
+    if not isinstance(data, dict):
+        return data
+    cp = data.get("capsProjects")
+    if not isinstance(cp, dict):
+        return data
+    out = dict(data)
+    out["capsProjects"] = {
+        "configured": cp.get("configured"),
+        "differ": [],
+        "onlyInCaps": [],
+        "differCount": len(cp.get("differ") or ()),
+        "onlyInCapsCount": len(cp.get("onlyInCaps") or ()),
+        "adminOnly": True,
+    }
+    return out
+
+
 def save_budgets(ctx):
     """POST /api/v1/budgets in Caps mode: validated like the local path; project nodes are synced to the Caps API
     first, then every node is saved in the aux document."""
@@ -314,6 +341,7 @@ def save_budgets(ctx):
         written_before = {p: {"amount": round(float(n["monthlyPaidUsd"]), 2), "action": caps_action(ctx, n)}
                           for p, n in previous.items() if caps_action(ctx, n)}
     written = {}
+    deleted_projects = set()
     fw = caps_governance.Forwarder(ctx)
     synced = {"put": 0, "deleted": 0, "unchanged": 0, "kept": []}
     planned_bodies = {}
@@ -356,8 +384,21 @@ def save_budgets(ctx):
                 synced["kept"].append(project)
                 continue
             _call(fw, "DELETE", PROJECT_PATH, project, ok_statuses=(404,))
+            deleted_projects.add(project)
             synced["deleted"] += 1
     except CapsApiError as err:
+        if synced["put"] or synced["deleted"]:
+            partial_written = {p: dict(v) for p, v in written_before.items()
+                               if p not in deleted_projects and isinstance(v, dict)}
+            partial_written.update({p: dict(v) for p, v in written.items()})
+            try:
+                def _persist_partial(doc):
+                    if isinstance(doc, dict):
+                        doc["capsWritten"] = partial_written
+                aux_docs(getattr(ctx, "app", None)).mutate(budgets.DOC, _persist_partial)
+            except Exception:  # pylint: disable=broad-except
+                LOG.warning("failed to persist partial capsWritten after budget sync error")
+            caps_governance.after_write(ctx)
         raise fw.fail("budgets_save", "budgets", err, {"synced": synced})
     out = budgets.save_budgets(ctx, caps_written=written)
     if fw.calls:
@@ -416,13 +457,16 @@ def spend_caps_status(ctx):
                              "reconciling": (deny or {}).get("enforcement_status") == "propagating"}
     for project, amount in sorted(desired.items()):
         cur = caps.get(project) or {}
-        cur_ccy = _rec_currency(cur)
-        expected = _convert_usd_to_ccy(ctx, amount, cur_ccy) if cur.get("amount") is not None else None
+        plan_ccy = (cur.get("currency") or currency) if cur else currency
+        cur_ccy = _rec_currency({"currency": plan_ccy})
+        expected = _convert_usd_to_ccy(ctx, amount, cur_ccy)
         op = "none" if (cur.get("amount") is not None and expected is not None and
                         round(float(cur["amount"]), 2) == round(expected, 2)) else ("update" if cur else "create")
-        plan.append({"project": project, "amount": amount, "current": cur.get("amount"),
-                     "currency": (cur.get("currency") or currency) if cur else currency,
-                     "state": cur.get("outputState"), "op": op, "blocked": None})
+        blocked = "fx_unavailable" if (cur_ccy != "USD" and expected is None) else None
+        plan.append({"project": project, "amount": amount, "amountCurrency": "USD",
+                     "amountInCurrency": expected, "current": cur.get("amount"),
+                     "currency": plan_ccy,
+                     "state": cur.get("outputState"), "op": op, "blocked": blocked})
     sync = data.get("billing_sync") if isinstance(data.get("billing_sync"), dict) else {}
     return {"enabled": budgets._spend_caps_on(ctx),
             "accountConfigured": bool(data.get("billing_account_configured")),
@@ -476,7 +520,12 @@ def apply_spend_caps(ctx):
         except CapsApiError as err:
             if err.unavailable and not results:
                 raise fw.fail("spend_caps_apply", "%d projects" % len(desired), err)
-            results.append({"project": project, "amount": amount, "status": "failed", "message": err.message})
+            unknown = err.code == "caps_api_timeout" or err.status == 504
+            entry = {"project": project, "amount": amount, "status": "failed",
+                     "message": caps_client.UNKNOWN_RESULT if unknown else err.message}
+            if unknown:
+                entry["resultUnknown"] = True
+            results.append(entry)
             continue
         res = (data or {}).get("apply_result") if isinstance((data or {}).get("apply_result"), dict) else {}
         results.append({"project": project, "amount": amount, "status": res.get("status") or

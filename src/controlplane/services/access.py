@@ -230,7 +230,6 @@ def save_user(ctx, handler=None):
         check_password_policy(raw_password)
     else:
         has_password = False
-    pw_hash = hash_password(raw_password) if has_password else None
     existing_accounts = (ctx.app.settings.auth_state() or {}).get("accounts") or {}
     members = _norm_members(ctx.body, allow_wildcard=(role == "viewer" and not has_password),
                             allow_account_id=has_password, existing_accounts=existing_accounts.keys())
@@ -273,8 +272,10 @@ def save_user(ctx, handler=None):
     caller_email = str(getattr(ctx.identity, "email", "") or "").strip().lower()
     rotated_self_ims = {"value": 0}
     sign_in = getattr(ctx.app, "auth", None)
-    retire_initial_admin = bool(pw_hash and "admin" in id_or_pw_members and sign_in is not None and
+    retire_initial_admin = bool(has_password and "admin" in id_or_pw_members and sign_in is not None and
                                 sign_in.default_admin_password_active())
+    pw_hashes = {m: hash_password(raw_password) for m in id_or_pw_members
+                 if has_password and m != "*" and not m.startswith("*@")}
     if id_or_pw_members or explicit_members:
         when = now_iso()
 
@@ -290,8 +291,9 @@ def save_user(ctx, handler=None):
                     continue
                 cur = dict(accts.get(member) or {})
                 cur["role"] = "admin" if member == "admin" else role
-                if pw_hash:
-                    cur["passwordHash"] = pw_hash
+                member_hash = pw_hashes.get(member)
+                if member_hash:
+                    cur["passwordHash"] = member_hash
                     prev_rev = int(revoked.get(member, 0))
                     if member == caller_email:
                         new_ims = max(now_ms + 1, prev_rev + 2)
@@ -307,7 +309,7 @@ def save_user(ctx, handler=None):
             system._retire_initial_admin_secret(ctx)
 
     for member in members:
-        LOG.info("access granted member=%s role=%s pw=%s", uid_for(member), role, bool(pw_hash))
+        LOG.info("access granted member=%s role=%s pw=%s", uid_for(member), role, has_password)
     out = summary(ctx)
     out["iapResults"] = iap_results
     if rotated_self_ims["value"] and handler is not None and getattr(ctx.app, "auth", None) is not None:

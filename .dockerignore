@@ -8,3 +8,9 @@
 **/__pycache__
 **/*.py[cod]
 **/.DS_Store
+**/client_secret*.json
+**/*.pem
+**/*.key
+**/config.local.yaml
+**/.env
+**/.env.*

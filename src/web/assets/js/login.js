@@ -14,6 +14,7 @@ import { h, s, mount } from './core/dom.js';
 import { t, setLocale, getLocale } from './core/i18n.js';
 import { icon } from './core/icons.js';
 import { api, setCsrfToken } from './core/api.js';
+import { errorText } from './core/messages.js';
 import { applyAccent, brandMark, accountAvatar } from './core/brand.js';
 
 const PREFS_KEY = 'cp.prefs';
@@ -312,6 +313,8 @@ function passwordFormView() {
         password,
         next: nextTarget(),
       });
+      const nextCsrf = (res && res.data && res.data.csrfToken) || (res && res.csrfToken) || null;
+      if (nextCsrf) setCsrfToken(nextCsrf);
       if (res && res.data && res.data.mustChangePassword) {
         state = {
           ...(state || {}),
@@ -336,7 +339,7 @@ function passwordFormView() {
       mount(errSlot, alertBox({
         tone: 'danger',
         title: t('Sign-in failed'),
-        text: (err && err.message) ? t(err.message) : t('Invalid account ID or password.'),
+        text: errorText(err) || t('Invalid account ID or password.'),
       }));
       passInput.select();
     }
@@ -522,12 +525,14 @@ function changePasswordView(user) {
         newPassword,
         next: nextTarget(),
       });
+      const nextCsrf = (res && res.data && res.data.csrfToken) || (res && res.csrfToken) || null;
+      if (nextCsrf) setCsrfToken(nextCsrf);
       const target = res && res.data && res.data.redirect;
       window.location.replace(isSameOriginPath(target) ? target : nextTarget());
     } catch (err) {
       submitBtn.disabled = false;
       submitBtn.classList.remove('is-busy');
-      const msg = (err && err.message) ? t(err.message) : t('The request could not be completed.');
+      const msg = errorText(err) || t('The request could not be completed.');
       const focusTarget = (err && typeof err.message === 'string' && err.message.toLowerCase().includes('current'))
         ? currentInput : newInput;
       showError(msg, focusTarget);

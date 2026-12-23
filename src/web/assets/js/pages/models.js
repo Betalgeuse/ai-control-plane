@@ -23,6 +23,7 @@ const sourceItems = () => [
   { key: 'billing', short: 'BIL', label: t('Billing') },
   { key: 'monitoring', short: 'MON', label: t('Monitoring') },
   { key: 'antigravity', short: 'AG', label: 'Antigravity' },
+  { key: 'logs', short: 'LOG', label: t('Usage logs (Caps API)') },
 ];
 const MEASURE_LABELS = {
   input_tokens: 'Input tokens', output_tokens: 'Output tokens', cached_tokens: 'Cached tokens', tokens: 'Tokens',
@@ -51,11 +52,11 @@ function modelQuotaSubtext(q, ccy) {
     const saved = isNum(q.includedWaivedCost) && q.includedWaivedCost > 0 ? q.includedWaivedCost : q.includedListValue;
     return isNum(saved) && saved > 0
       ? t('Regular {tok} \u00b7 ~{v} saved', { tok: fmt.compact(q.includedTokens), v: fmt.currency(saved, ccy, { precise: true }) })
-      : t('Regular {tok} \u00b7 $0 billed', { tok: fmt.compact(q.includedTokens) });
+      : t('Regular {tok} \u00b7 {zero} billed', { tok: fmt.compact(q.includedTokens), zero: fmt.currency(0, ccy) });
   }
   if (q.isWaivedMixed) {
     const parts = [];
-    if (q.includedTokens > 0 || q.includedRequests > 0) parts.push(t('Regular {tok} ($0)', { tok: fmt.compact(q.includedTokens) }));
+    if (q.includedTokens > 0 || q.includedRequests > 0) parts.push(t('Regular {tok} ({zero})', { tok: fmt.compact(q.includedTokens), zero: fmt.currency(0, ccy) }));
     if (q.overageTokens > 0 || q.overageRequests > 0 || (isNum(q.overageCost) && q.overageCost > 0)) {
       const ovDisp = isNum(q.overageCost) ? fmt.currency(q.overageCost, ccy, { precise: true }) : DASH;
       parts.push(t('Overage {tok} ({v})', { tok: fmt.compact(q.overageTokens), v: ovDisp }));
@@ -142,11 +143,11 @@ function renderPage(ctx, body, d) {
       if (mHasOv) {
         spendLine = saved > 0
           ? t('Included {tok} (~{saved} saved) \u00b7 Overage {ov}', { tok: fmt.compact(mIncTok), saved: fmt.currency(saved, ccy, { precise: true }), ov: fmt.currency(mOvCost, ccy, { precise: true }) })
-          : t('Included {tok} ($0) \u00b7 Overage {ov}', { tok: fmt.compact(mIncTok), ov: fmt.currency(mOvCost, ccy, { precise: true }) });
+          : t('Included {tok} ({zero}) \u00b7 Overage {ov}', { tok: fmt.compact(mIncTok), zero: fmt.currency(0, ccy), ov: fmt.currency(mOvCost, ccy, { precise: true }) });
       } else {
         spendLine = saved > 0
-          ? t('Regular {tok} ($0 · ~{v} saved)', { tok: fmt.compact(mIncTok), v: fmt.currency(saved, ccy, { precise: true }) })
-          : t('Regular {tok} ($0)', { tok: fmt.compact(mIncTok) });
+          ? t('Regular {tok} ({zero} · ~{v} saved)', { tok: fmt.compact(mIncTok), zero: fmt.currency(0, ccy), v: fmt.currency(saved, ccy, { precise: true }) })
+          : t('Regular {tok} ({zero})', { tok: fmt.compact(mIncTok), zero: fmt.currency(0, ccy) });
       }
     } else if (mHasOv) {
       spendLine = mHasIncBilled
@@ -361,13 +362,13 @@ function openModelDrawer(initialModel, { range } = {}) {
     if (mq && mq.hasSplit) {
       const savedVal = isNum(mq.includedWaivedCost) && mq.includedWaivedCost > 0 ? mq.includedWaivedCost : mq.includedListValue;
       const barSegs = [
-        { label: mq.excludeIncludedQuota ? t('Regular quota ($0)') : t('Regular quota'), value: mq.includedTokens, color: mq.excludeIncludedQuota ? TONES.success : TONES.info },
+        { label: mq.excludeIncludedQuota ? t('Regular quota ({zero})', { zero: fmt.currency(0, ccy) }) : t('Regular quota'), value: mq.includedTokens, color: mq.excludeIncludedQuota ? TONES.success : TONES.info },
         { label: mq.excludeIncludedQuota ? t('Billable overage') : t('Overage'), value: mq.overageTokens, color: TONES.warning },
       ];
       blocks.push(card({
         title: t('Regular Quota vs Overage'),
         subtitle: mq.excludeIncludedQuota
-          ? t('Overage-only mode: seat-included Regular Quota is waived ($0); only Overage is billed.')
+          ? t('Overage-only mode: seat-included Regular Quota is waived ({zero}); only Overage is billed.', { zero: fmt.currency(0, ccy) })
           : t('Bill-all mode: both Regular Quota and Overage are billed at list price.'),
         body: h('div', { class: 'stack' },
           proportionBar(barSegs),
@@ -375,7 +376,7 @@ function openModelDrawer(initialModel, { range } = {}) {
             m.costBasis ? [t('Cost basis'), costBasisBadge(m.costBasis, mq)] : null,
             mq.excludeIncludedQuota
               ? [
-                t('Included quota ($0)'),
+                t('Included quota ({zero})', { zero: fmt.currency(0, ccy) }),
                 isNum(savedVal) && savedVal > 0
                   ? t('{tok} tokens ({reqs} requests) \u00b7 ~{v} list value saved', { tok: fmt.compact(mq.includedTokens), reqs: fmt.int(mq.includedRequests), v: fmt.currency(savedVal, ccy, { precise: true }) })
                   : t('{tok} tokens ({reqs} requests)', { tok: fmt.compact(mq.includedTokens), reqs: fmt.int(mq.includedRequests) }),
@@ -474,7 +475,7 @@ function openModelDrawer(initialModel, { range } = {}) {
           source: tokenSourceLabel(d.tokenSource),
           body: chartHost,
         }));
-        requestAnimationFrame(drawChart);
+        requestAnimationFrame(() => { if (chartHost.isConnected) drawChart(); });
       }
 
       if (m.otherUsage && m.otherUsage.length) {

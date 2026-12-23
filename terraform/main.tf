@@ -67,10 +67,22 @@ data "google_project" "this" {
 }
 
 locals {
-  sa_member       = "serviceAccount:${google_service_account.dashboard_sa.email}"
-  billing_project = var.billing_project_id != "" ? var.billing_project_id : var.project_id
-  quota_project   = var.quota_project_id != "" ? var.quota_project_id : var.project_id
-  settings_bucket = var.settings_bucket_name != "" ? var.settings_bucket_name : "${var.project_id}-control-plane-settings"
+  sa_member            = "serviceAccount:${google_service_account.dashboard_sa.email}"
+  billing_project      = var.billing_project_id != "" ? var.billing_project_id : var.project_id
+  quota_project        = var.quota_project_id != "" ? var.quota_project_id : var.project_id
+  bucket_project_slug  = trim(replace(lower(var.project_id), "/[^a-z0-9-]+/", "-"), "-")
+  bucket_service_slug  = trim(replace(lower(var.service_name), "/[^a-z0-9-]+/", "-"), "-")
+  bucket_prefix_max    = 63 - length("-settings")
+  bucket_raw_prefix    = "${local.bucket_project_slug}-${local.bucket_service_slug}"
+  bucket_short_svc_len = max(0, local.bucket_prefix_max - length(local.bucket_project_slug) - 1)
+  bucket_default = length(local.bucket_raw_prefix) <= local.bucket_prefix_max ? (
+    "${local.bucket_raw_prefix}-settings"
+    ) : (
+    local.bucket_short_svc_len > 0 && trim(substr(local.bucket_service_slug, 0, local.bucket_short_svc_len), "-") != ""
+    ? "${local.bucket_project_slug}-${trim(substr(local.bucket_service_slug, 0, local.bucket_short_svc_len), "-")}-settings"
+    : "${trim(substr(local.bucket_project_slug, 0, local.bucket_prefix_max), "-")}-settings"
+  )
+  settings_bucket = var.settings_bucket_name != "" ? var.settings_bucket_name : local.bucket_default
 
   # Signed-header audience for IAP on Cloud Run (built from variables to avoid a dependency cycle).
   iap_audience = var.iap_audience != "" ? var.iap_audience : (
@@ -81,6 +93,7 @@ locals {
   read_roles = [
     "roles/bigquery.dataViewer",               # audit/telemetry datasets and the billing export
     "roles/bigquery.jobUser",                  # run parameterized queries
+    "roles/bigquery.user",                     # create telemetry routing datasets from the UI
     "roles/aiplatform.user",                   # Gemini (AI analyst, spike analysis), Agent Engine listing
     "roles/discoveryengine.viewer",            # licenses, engines, assistants, agents
     "roles/monitoring.viewer",                 # per-model token and invocation metrics, log activity
@@ -88,6 +101,7 @@ locals {
     "roles/iam.securityReviewer",              # project IAM policy (Antigravity 6-state classification)
     "roles/serviceusage.serviceUsageConsumer", # required because every call sends x-goog-user-project
     "roles/logging.logWriter",                 # governance audit entries (always, with or without IAM write roles)
+    "roles/logging.configWriter",              # one-click telemetry routing Log Router sinks from the UI
     "roles/logging.privateLogViewer",          # Data Access audit logs of the AI services
     "roles/cloudtrace.user",                   # agent detail page: traces of Agent Engine deployments
     "roles/modelarmor.viewer",                 # Model Armor templates and floor settings
@@ -120,7 +134,7 @@ locals {
     "cloudbilling.googleapis.com",
     "serviceusage.googleapis.com",
     "secretmanager.googleapis.com",
-  ], var.enable_iap ? ["iap.googleapis.com"] : [], local.optional_apis)
+  ], var.enable_iap ? ["iap.googleapis.com"] : [], var.vpc_network != "" ? ["compute.googleapis.com"] : [], local.optional_apis)
 
   # Project IAM Admin is opt-in (var.grant_project_iam_admin, default false; the same default as scripts/deploy.sh,
   # GRANT_PROJECT_IAM_ADMIN). The dashboard uses it only to release the marker roles the retired local enforcement
@@ -143,7 +157,10 @@ locals {
     HOST                       = "0.0.0.0"
     PROJECT_ID                 = var.project_id
     QUOTA_PROJECT_ID           = var.quota_project_id
+    AUDIT_PROJECT              = var.audit_project_id != "" ? var.audit_project_id : var.project_id
     AUDIT_DATASET_ID           = var.audit_dataset_id
+    SCAN_PROJECTS              = join(",", var.scan_projects)
+    SCAN_ALL_PROJECTS          = var.scan_all_projects == null ? "" : tostring(var.scan_all_projects)
     BILLING_PROJECT_ID         = var.billing_project_id
     BILLING_DATASET_ID         = var.billing_dataset_id
     BILLING_TABLE_ID           = var.billing_table_id
@@ -151,15 +168,30 @@ locals {
     WORKSPACE_TIMEZONE         = var.workspace_timezone
     ORGANIZATION_NAME          = var.organization_name
     PRODUCT_NAME               = var.product_name
+    DISABLED_MODULES           = join(",", var.disabled_modules)
     DEFAULT_LOCALE             = var.default_locale
     DISCOVERY_ENGINE_LOCATIONS = join(",", var.discovery_engine_locations)
     AGENT_ENGINE_REGIONS       = join(",", var.agent_engine_regions)
     AUTH_MODE                  = var.auth_mode
     IAP_AUDIENCE               = local.iap_audience
+    IAP_ORG_DOMAIN             = var.iap_org_domain
     ADMIN_EMAILS               = join(",", var.admin_emails)
+    ALLOWED_USERS              = join(",", var.allowed_users)
     SETTINGS_BUCKET            = google_storage_bucket.settings.name
+    RUNTIME_SERVICE_ACCOUNT    = google_service_account.dashboard_sa.email
     AI_DEFAULT_MODEL           = var.ai_default_model
     AI_LOCATION                = var.ai_location
+    CAPS_API_PROJECT           = var.caps_api_project_id
+    PRICING_SYNC_TIME          = var.pricing_sync_time
+    PRICING_CURRENCY           = var.pricing_currency
+    TELEMETRY_AI_MODEL         = var.telemetry_ai_model
+    TELEMETRY_DATASET          = var.telemetry_dataset
+    TELEMETRY_DATASET_LOCATION = var.telemetry_dataset_location
+    GOOGLE_OAUTH_CLIENT_ID     = var.google_oauth_client_id
+    GOOGLE_OAUTH_REDIRECT_URI  = var.google_oauth_redirect_uri
+    GOOGLE_OAUTH_START_URL     = var.google_oauth_start_url
+    GUEST_ACCESS               = var.guest_access ? "true" : ""
+    GUEST_REDACT_TERMS         = join(",", var.guest_redact_terms)
     # Caps API (usage, caps and enforcement); its key is the CAPS_API_KEY secret mount below.
     CAPS_API_BASE_URL = trimsuffix(var.caps_api_base_url, "/")
     # Scheduled calls are accepted only with a token for this URL (security.public_base_url).
@@ -187,7 +219,7 @@ resource "google_project_iam_member" "read" {
 
 # Billing export in a different project: read access on that dataset only.
 resource "google_bigquery_dataset_iam_member" "billing_reader" {
-  count      = local.billing_project != var.project_id ? 1 : 0
+  count      = local.billing_project != var.project_id && var.billing_table_id != "" && var.billing_dataset_id != "" ? 1 : 0
   project    = local.billing_project
   dataset_id = var.billing_dataset_id
   role       = "roles/bigquery.dataViewer"
@@ -242,6 +274,13 @@ resource "google_storage_bucket" "settings" {
     enabled = true
   }
 
+  dynamic "encryption" {
+    for_each = var.kms_key_name != "" ? [1] : []
+    content {
+      default_kms_key_name = var.kms_key_name
+    }
+  }
+
   lifecycle_rule {
     condition {
       num_newer_versions = 50
@@ -271,19 +310,50 @@ resource "google_project_service" "apis" {
 
 # 6. Cloud Run v2 service (not public: there is no allUsers invoker binding).
 resource "google_cloud_run_v2_service" "dashboard" {
-  name                = var.service_name
-  location            = var.region
-  project             = var.project_id
-  ingress             = var.ingress
-  iap_enabled         = var.enable_iap
-  deletion_protection = var.deletion_protection
+  name                 = var.service_name
+  location             = var.region
+  project              = var.project_id
+  ingress              = var.ingress
+  iap_enabled          = var.enable_iap
+  invoker_iam_disabled = var.no_invoker_iam_check
+  deletion_protection  = var.deletion_protection
+
+  lifecycle {
+    precondition {
+      condition     = (var.vpc_network == "") == (var.vpc_subnet == "")
+      error_message = "vpc_network and vpc_subnet must either both be set or both be empty."
+    }
+    precondition {
+      condition     = !(var.enable_iap && var.no_invoker_iam_check)
+      error_message = "no_invoker_iam_check cannot be true when enable_iap is true."
+    }
+  }
+
+  dynamic "binary_authorization" {
+    for_each = var.binary_authorization_policy != "" ? [1] : []
+    content {
+      policy = var.binary_authorization_policy
+    }
+  }
 
   template {
     service_account = google_service_account.dashboard_sa.email
+    encryption_key  = var.kms_key_name != "" ? var.kms_key_name : null
 
     scaling {
       min_instance_count = var.min_instances
       max_instance_count = var.max_instances
+    }
+
+    dynamic "vpc_access" {
+      for_each = var.vpc_network != "" ? [1] : []
+      content {
+        egress = var.vpc_egress == "private-ranges-only" ? "PRIVATE_RANGES_ONLY" : "ALL_TRAFFIC"
+        network_interfaces {
+          network    = var.vpc_network
+          subnetwork = var.vpc_subnet
+        }
+      }
     }
 
     containers {
@@ -378,6 +448,17 @@ resource "google_iap_web_cloud_run_service_iam_member" "access" {
   cloud_run_service_name = google_cloud_run_v2_service.dashboard.name
   role                   = "roles/iap.httpsResourceAccessor"
   member                 = each.value
+  depends_on             = [google_project_service.apis, google_project_service_identity.iap]
+}
+
+# Service-scoped IAP Admin (not project-wide) so the dashboard manages IAP access for this Cloud Run service only.
+resource "google_iap_web_cloud_run_service_iam_member" "iap_admin" {
+  count                  = var.enable_iap ? 1 : 0
+  project                = var.project_id
+  location               = var.region
+  cloud_run_service_name = google_cloud_run_v2_service.dashboard.name
+  role                   = "roles/iap.admin"
+  member                 = local.sa_member
   depends_on             = [google_project_service.apis, google_project_service_identity.iap]
 }
 

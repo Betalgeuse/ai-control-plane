@@ -69,8 +69,10 @@ def sql_parameter_names(sql):
         ch = sql[i]
         nxt = sql[i + 1] if i + 1 < n else ""
         if ch == "#" or (ch == "-" and nxt == "-"):
-            end = sql.find("\n", i)
-            i = n if end == -1 else end + 1
+            end_n = sql.find("\n", i)
+            end_r = sql.find("\r", i)
+            ends = [p for p in (end_n, end_r) if p != -1]
+            i = n if not ends else min(ends) + 1
             continue
         if ch == "/" and nxt == "*":
             end = sql.find("*/", i + 2)

@@ -283,14 +283,15 @@ class CapRequestsTest(Base):
         self.act(caps_requests.reject, note="not now")
         for fn in (caps_requests.approve, caps_requests.reject, caps_requests.cancel):
             err = self.refused("conflict", lambda fn=fn: self.act(fn))
-            self.assertEqual((err.message, err.details), (caps_requests.DECIDED, {"reload": True}))
+            self.assertEqual((err.message, err.details),
+                             (caps_requests.DECIDED, {"reload": True, "code": "cap_request_already_decided"}))
         self.assertNotIn(ALICE, self.state.rules)
         self.assertEqual(self.audit[-1]["result"], "failed")
 
     def test_approving_never_lifts_a_block_and_says_so(self):
         self.state.rules[ALICE] = {"type": "block", "note": "left the project"}
         err = self.refused("conflict", lambda: self.act(caps_requests.approve))
-        self.assertEqual((err.message, err.details), (caps_requests.BLOCKED, None))
+        self.assertEqual((err.message, err.details), (caps_requests.BLOCKED, {"code": "user_block_rule_active"}))
         self.assertEqual(self.state.rules[ALICE]["type"], "block")
         self.assertIn("user_block_rule_active", contract_text())
 
@@ -760,7 +761,7 @@ class UsageSourceTest(Base):
         ctx = self.ctx()
         caps_usage.note_warnings(ctx, "/v1/usage/users", {"warnings": [
             {"code": "logging_mode_scale_limit", "message": "m"}, {"code": "other", "message": "n"}, "x"]})
-        self.assertEqual([w["code"] for w in ctx.warnings], ["logging_mode_scale_limit"])
+        self.assertEqual([w["code"] for w in ctx.warnings], ["logging_mode_scale_limit", "other"])
 
 
 # ---------------------------------------------------------------------------------------------------------------

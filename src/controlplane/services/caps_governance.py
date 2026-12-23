@@ -40,6 +40,7 @@ import contextvars
 import copy
 import datetime as dt
 import logging
+import math
 import re
 import shlex
 import threading
@@ -215,11 +216,15 @@ def caps_api_status(ctx, probe=True, fresh=False, probe_usage_tz=True):
             if isinstance(raw_mp, list) else None
         scan_all = bool(data["scan_all_projects"]) if isinstance(data.get("scan_all_projects"), bool) else None
         ap = _str_or_none(data.get("audit_project"))
-        if ap and config.valid_project(ap):
-            try:
+        usrc = _str_or_none(data.get("usage_source"))
+        try:
+            client.usage_source = usrc
+            if usrc == "logging":
+                client.audit_project = ""
+            elif ap and config.valid_project(ap):
                 client.audit_project = ap
-            except Exception:  # pylint: disable=broad-except
-                pass
+        except Exception:  # pylint: disable=broad-except
+            pass
         return {"reachable": ok, "version": version if isinstance(version, str) else None,
                 "error": None if ok else "caps_api_unavailable",
                 "managedProjects": managed, "scanAllProjects": scan_all,
@@ -231,6 +236,7 @@ def caps_api_status(ctx, probe=True, fresh=False, probe_usage_tz=True):
                 "enforcerServiceAccount": _str_or_none(data.get("enforcer_service_account")),
                 "auditProject": ap,
                 "auditDataset": _str_or_none(data.get("audit_dataset")),
+                "usageSource": usrc,
                 "denyAttachment": _str_or_none((data.get("enforcement") or {}).get("deny_attachment")
                                                if isinstance(data.get("enforcement"), dict) else None),
                 "denyPolicyId": _str_or_none((data.get("enforcement") or {}).get("deny_policy_id")
@@ -375,20 +381,36 @@ class Forwarder:
         self.client = _require_client(ctx)
         self.calls = []
 
+    def _sa_confirmed(self):
+        given = self.ctx.body if isinstance(getattr(self.ctx, "body", None), dict) else {}
+        return given.get("confirmServiceAccountImpact") is True
+
     def confirmed(self, body):
         """The write body, with the confirmation the Caps API asks for (HTTP 409 service_account_confirmation_required)
         before it lets a service account be blocked, once the administrator gave it in this request."""
-        given = self.ctx.body if isinstance(getattr(self.ctx, "body", None), dict) else {}
-        if given.get("confirmServiceAccountImpact") is True and (body is None or isinstance(body, dict)):
-            return dict(body or {}, confirm_service_account_impact=True)   # a DELETE carries it in a body as well
+        if self._sa_confirmed() and (body is None or isinstance(body, dict)):
+            return dict(body or {}, confirm_service_account_impact=True)
         return body
 
-    def call(self, method, template, email=None, body=None, ok_statuses=()):
+    def write_params(self, method):
+        """For DELETE calls, also pass confirm_service_account_impact=true as a query parameter so proxies/WAFs/IAP
+        that strip DELETE request bodies can never cause an infinite 409 loop."""
+        if str(method).upper() == "DELETE" and self._sa_confirmed():
+            return {"confirm_service_account_impact": True}
+        return None
+
+    def call(self, method, template, email=None, body=None, ok_statuses=(), *, invalidate=True):
         body = self.confirmed(body)
+        params = self.write_params(method)
         path = template.replace("{email}", CapsClient.quote(email)) if email is not None else template
         rec = {"method": method, "path": template, "target": email}
         try:
-            data, request_id = self.client.write_ex(method, path, body)
+            kwargs = {}
+            if params:
+                kwargs["params"] = params
+            if not invalidate:
+                kwargs["invalidate"] = False
+            data, request_id = self.client.write_ex(method, path, body, **kwargs)
         except CapsApiError as err:
             rec.update(status=err.status, code=err.code, requestId=err.request_id)
             self.calls.append(rec)
@@ -573,7 +595,7 @@ def external_deny_changes(audit_data, now=None):
         began = parse_rfc3339(found.get("first_seen_at")) or seen
         first, last = min(first or began, began), max(last or seen, seen)
     return {"people": len(people), "attachments": sorted(points), "firstSeenAt": iso(first),
-            "lastSeenAt": iso(last)} if last else None
+            "lastSeenAt": iso(last)} if (last and (people or points)) else None
 
 
 def _extract_last_runs(audit_data):
@@ -704,7 +726,7 @@ def _usd_rate(pricing):
         rate = float(fx.get("rate"))
     except (TypeError, ValueError):
         return None
-    return rate if rate > 0 else None
+    return rate if (math.isfinite(rate) and rate > 0) else None
 
 
 def _agy_models(row):
@@ -1944,15 +1966,35 @@ def derive_policy_source_meta(row, groups_by_id=None, policy=None, exc=None, sta
     }
 
 
+def _pick_num(cast, *values, default):
+    for v in values:
+        if v is not None and not isinstance(v, bool):
+            try:
+                num = cast(v)
+                if isinstance(num, float) and not math.isfinite(num):
+                    continue
+                return num
+            except (TypeError, ValueError):
+                continue
+    return default
+
+
 def _strictest_group_caps(member_groups, groups_by_id, base, credit):
     """_effective_group_caps with group_resolution=strictest: a block of any group wins; else each limit is the lowest
     positive one of all groups, and the default where no group sets one. An allow rule counts only when no other group
     sets a limit."""
-    rules = [(mg["id"], (groups_by_id.get(mg["id"]) or {}).get("capRule")) for mg in member_groups or ()]
-    rules = [(gid, r) for gid, r in rules if isinstance(r, dict) and r.get("pool") != "shared"]
-    blocked = next((gid for gid, r in rules if r.get("type") == "block"), None)
+    blocked = next((
+        mg["id"] for mg in member_groups or ()
+        if isinstance(groups_by_id.get(mg["id"]), dict)
+        and (bool(groups_by_id[mg["id"]].get("block"))
+             or (isinstance(groups_by_id[mg["id"]].get("capRule"), dict)
+                 and groups_by_id[mg["id"]]["capRule"].get("pool") != "shared"
+                 and groups_by_id[mg["id"]]["capRule"].get("type") == "block"))
+    ), None)
     if blocked:
         return base + ("group:%s" % blocked,)
+    rules = [(mg["id"], (groups_by_id.get(mg["id"]) or {}).get("capRule")) for mg in member_groups or ()]
+    rules = [(gid, r) for gid, r in rules if isinstance(r, dict) and r.get("pool") != "shared"]
     out, used = [], set()
     for name, default in zip(("tokenCap", "requestCap", "costCap"), base):
         values = [] if (credit and name == "costCap") else [
@@ -1973,7 +2015,11 @@ def _effective_group_caps(member_groups, groups_by_id, base_tcap, base_rcap, bas
         return _strictest_group_caps(member_groups, groups_by_id, (base_tcap, base_rcap, base_ccap), credit)
     for mg in member_groups or ():
         g = groups_by_id.get(mg["id"])
-        rule = (g or {}).get("capRule")
+        if not isinstance(g, dict):
+            continue
+        if g.get("block"):
+            return base_tcap, base_rcap, base_ccap, "group:%s" % mg["id"]
+        rule = g.get("capRule")
         if not isinstance(rule, dict):
             continue
         if rule.get("type") == "limit" and rule.get("pool") != "shared":
@@ -2491,8 +2537,8 @@ def compute_status(ctx, mode=None, now=None, fresh=None):
         )
     deny = {"attachments": cap_attachments, "unreadable": 0, "foreign": 0,
             "current": sum(1 for u in users if u["state"] in (CAPPED, BLOCKED)),
-            "surgeMin": to_int(p.get("surge_guard_min")) or to_int(ag.get("surge_guard_min")) or 10,
-            "surgeRatio": float(p.get("surge_guard_ratio") or ag.get("surge_guard_ratio") or 0.5)}
+            "surgeMin": _pick_num(int, p.get("surge_guard_min"), ag.get("surge_guard_min"), default=10),
+            "surgeRatio": _pick_num(float, p.get("surge_guard_ratio"), ag.get("surge_guard_ratio"), default=0.5)}
     if cap_limit is not None:
         deny["limit"] = cap_limit
         deny["warnAt"] = max(1, int(cap_limit * 0.8)) if cap_limit > 0 else 0
@@ -2900,22 +2946,12 @@ def historical_usage(ctx):
     project = getattr(ctx, "selected_project", "all")
     proj_arg = None if not project or project == "all" else project
 
-    start_iso, end_iso = caps_usage.utc_day_window(start_date, end_date, zone)
-    facts_params = {
-        "start_time": start_iso,
-        "end_time": end_iso,
-        "granularity": "day",
-        "group_by": "user,project,model",
-        "surface": SURFACE,
-        "include": "none",
-        "limit": caps_usage.FACTS_PAGE,
-    }
-    if proj_arg:
-        facts_params["project"] = proj_arg
+    facts_rng = timeutil.DateRange(start_date, end_date, "day", tz_name)
 
     data_res = client.run_parallel({
         "usage": lambda: _usage_rows(client, start_date, end_date, project=proj_arg),
-        "facts": lambda: client.get_all(caps_usage.FACTS_PATH, facts_params, max_pages=10),
+        "facts": lambda: caps_usage.facts(ctx, facts_rng, "user,project,model", surface=SURFACE, max_pages=10,
+                                          project=proj_arg, warn_not_found=False),
     })
     ok_u, u_val = data_res["usage"]
     if not ok_u:
@@ -2924,10 +2960,9 @@ def historical_usage(ctx):
     reply, raw_rows = u_val
     _note(ctx, USAGE_USERS_PATH, reply)
     facts_rows = []
-    ok_f, f_reply = data_res.get("facts", (False, None))
-    if ok_f and isinstance(getattr(f_reply, "data", None), dict):
-        _note(ctx, caps_usage.FACTS_PATH, f_reply)
-        facts_rows = f_reply.data.get("data") or []
+    ok_f, f_res = data_res.get("facts", (False, None))
+    if ok_f and isinstance(f_res, dict):
+        facts_rows = [item for _, item in (f_res.get("rows") or ()) if isinstance(item, dict)]
 
     data = reply.data if isinstance(reply.data, dict) else {}
     currency = str(data.get("currency") or policy.get("currency") or ag.get("currency") or "USD").upper()
@@ -3489,7 +3524,7 @@ def map_enforce_result(data, trigger, audit_logged):
 def caps_enforce(ctx, dry_run, trigger="admin", fw=None):
     """POST /v1/caps/enforce with an explicit dryRun (the Caps API defaults to a dry run). Returns the raw result."""
     fw = fw or Forwarder(ctx)
-    return fw.call("POST", ENFORCE_PATH, body={"dryRun": bool(dry_run)}), fw
+    return fw.call("POST", ENFORCE_PATH, body={"dryRun": bool(dry_run)}, invalidate=not bool(dry_run)), fw
 
 
 def credit_run(ctx, dry_run=False, trigger="admin"):
@@ -3587,15 +3622,30 @@ def request_enforcement(ctx, trigger="admin"):
             out["error"] = err.code
             return out
 
+    def _fresh_ctx():
+        app = getattr(ctx, "app", None)
+        mgr = getattr(app, "settings", None)
+        if mgr is not None and hasattr(mgr, "snapshot"):
+            settings, version = mgr.snapshot()
+            return _base.Ctx(app, settings, version, ctx.identity, params={}, body={})
+        cloned = copy.copy(ctx)
+        for attr, empty in (("warnings", []), ("sources", set()), ("params", {}), ("body", {}),
+                            ("_dataset_failed", {})):
+            if hasattr(cloned, attr):
+                setattr(cloned, attr, empty)
+        return cloned
+
     def worker():
+        run_ctx = ctx
         while True:
             try:
-                run_now(ctx, dry_run=False, trigger=trigger)
+                run_now(run_ctx, dry_run=False, trigger=trigger)
             except Exception as err:  # pylint: disable=broad-except
                 LOG.warning("background enforcement run failed: %s", getattr(err, "code", type(err).__name__))
             with _AUTO_RUN_LOCK:
                 if _AUTO_RUN_STATE["again"]:
                     _AUTO_RUN_STATE["again"] = False
+                    run_ctx = _fresh_ctx()
                     continue
                 _AUTO_RUN_STATE["running"] = False
                 return
@@ -4264,8 +4314,8 @@ def enforcement_status(ctx):
            "agentPlatform": "gemini_platform" in services, "services": services,
            "meteredSurfaces": list(p.get("metered_surfaces") or []),
            "capScope": cap_scope, "projectCoverage": None,
-           "surgeGuard": {"min": to_int(p.get("surge_guard_min")) or 10,
-                          "ratio": float(p.get("surge_guard_ratio") or 0.5)},
+           "surgeGuard": {"min": _pick_num(int, p.get("surge_guard_min"), default=10),
+                          "ratio": _pick_num(float, p.get("surge_guard_ratio"), default=0.5)},
            "job": {"configured": None, "job": None, "error": None, "latest": None},
            "realtime": {"configured": None, "lastEventAt": None, "lastTriggerAt": None, "lastTriggerVia": None,
                         "triggers": 0},
@@ -4379,6 +4429,57 @@ def clear_legacy_deny_record(ctx, recorded):
 
 SPEND_CAP_VIEWER_KEYS = ("enabled", "accountConfigured", "error")
 COVERAGE_VIEWER_KEYS = ("capScope", "coveredCount", "uncoveredCount", "unknownCount", "totalProjects", "allCovered")
+
+
+_LEGACY_POLICY_WARN_RE = re.compile(r"\bThe deny policy \S+ that\b")
+
+
+def redact_legacy_deny_warning(message):
+    """Omits the legacy IAM deny policy identifier from cached warning text returned to viewers/guests."""
+    if not isinstance(message, str) or not message:
+        return message
+    return _LEGACY_POLICY_WARN_RE.sub("A legacy deny policy that", message)
+
+
+def status_viewer_view(data):
+    """GET .../status for viewers and guests: redacts projectCoverage to summary counts without mutating cache."""
+    if not isinstance(data, dict):
+        return data
+    cov = data.get("projectCoverage")
+    if not isinstance(cov, dict):
+        return data
+    out = dict(data)
+    out["projectCoverage"] = dict({key: cov.get(key) for key in COVERAGE_VIEWER_KEYS}, adminOnly=True)
+    return out
+
+
+def audit_log_viewer_view(data):
+    """GET /api/v1/governance/audit-log viewer redaction: strips details (external_deny_changes, people, notes,
+    capsCalls) and resource/playground target paths."""
+    if not isinstance(data, dict):
+        return data
+    items = data.get("items")
+    if not isinstance(items, list):
+        return data
+    redacted = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        action = str(item.get("action") or "")
+        target = item.get("target")
+        if ("playground" in action.lower() or
+                (isinstance(target, str) and target.startswith(("projects/", "folders/", "organizations/")))):
+            target = None
+        redacted.append({
+            "time": item.get("time"),
+            "actor": item.get("actor"),
+            "action": item.get("action"),
+            "target": target,
+            "result": item.get("result"),
+            "tool": item.get("tool"),
+            "details": {},
+        })
+    return {"items": redacted}
 
 
 def enforcement_viewer_view(data):
@@ -4517,6 +4618,9 @@ def policy_body(ag, workspace_tz="UTC"):
             body.update(window="calendar", wtu_anchor_project=str(ag.get("wtu_anchor_project") or ""),
                         wtu_edition=ag.get("wtu_edition") if ag.get("wtu_edition") in ("auto", "plus", "standard")
                         else "auto")
+            wtu_loc = str(ag.get("wtu_location") or "").strip()
+            if wtu_loc:
+                body["wtu_location"] = wtu_loc
         if body["period"] == "custom":
             # Custom periods need their length and first day. The Caps API accepts both on PUT /v1/caps/policy
             # (services/caps.py update_policy), although the CapPolicyUpdate schema of its OpenAPI document omits them.
@@ -4580,7 +4684,7 @@ def overlay_settings(ctx, effective):
     for name in ("token_cap", "request_cap", "reset_timezone", "reset_time", "reset_weekday", "reset_day",
                  "cycle_days", "cycle_start", "enforcement_mode", "enforcement_backend", "change_budget_min",
                  "change_budget_ratio", "surge_guard_min", "surge_guard_ratio", "currency", "cap_scope",
-                 "exclude_included_quota", "wtu_anchor_project", "wtu_edition", "service_account_caps",
+                 "exclude_included_quota", "wtu_anchor_project", "wtu_edition", "wtu_location", "service_account_caps",
                  "group_resolution", "user_warning_thresholds"):
         if p.get(name) is not None:
             ag[name] = p[name]
@@ -4671,14 +4775,19 @@ def policy_update(ag, keys, workspace_tz="UTC"):
     full = policy_body(ag, workspace_tz)
     full.setdefault("user_warning_thresholds", [])   # asked for by its key: back to the default of the Caps API
     fields = set()
-    for key in keys or ():
-        fields.update(_POLICY_FIELDS.get(str(key), ()))
+    key_set = {str(key) for key in (keys or ())}
+    for key in key_set:
+        fields.update(_POLICY_FIELDS.get(key, ()))
+    if "wtu_location" in key_set and "wtu_location" in full:
+        fields.add("wtu_location")
     if governance.credit_mode(ag) and fields & {"period", "window", "cost_cap"}:
         fields.update({"period", "window", "cost_cap"})
     elif full.get("period") == "custom" and fields & {"period", "cycle_days", "cycle_start"}:
         fields.update({"period", "cycle_days", "cycle_start"})
-    elif full.get("period") == "wtu_cycle" and fields & {"period", "wtu_anchor_project", "wtu_edition"}:
+    elif full.get("period") == "wtu_cycle" and fields & {"period", "wtu_anchor_project", "wtu_edition", "wtu_location"}:
         fields.update({"period", "window", "wtu_anchor_project", "wtu_edition"})
+        if "wtu_location" in full:
+            fields.add("wtu_location")
     return {name: full[name] for name in sorted(fields) if name in full}
 
 
@@ -4706,7 +4815,9 @@ def sync_policy(ctx, ag, workspace_tz, keys=None, token=None):
         if err.status == 409 and err.code == "policy_revision_mismatch":
             fw.fail("caps_policy_sync", "global", err, {"keys": sorted(keys or [])[:50]})
             raise ApiError("preview_stale", caps_policy.MESSAGES["preview_stale"])
-        if err.status == 400 and "exclude_included_quota" in body:
+        msg_l = (err.message or "").lower()
+        if err.status == 400 and "exclude_included_quota" in body and (
+                "exclude_included_quota" in msg_l or "unknown field" in msg_l or "unexpected field" in msg_l):
             stripped = {k: v for k, v in body.items() if k != "exclude_included_quota"}
             stripped_quota_toggle = True
             ctx.warn(
@@ -4835,6 +4946,20 @@ def sync_caps_timezone(ctx, body=None):
         if health_confirmed_runtime_tz
         else {"workspace_timezone": target_tz}
     )
+    from . import caps_policy as _caps_policy
+    auth_body = dict(put_body)
+    try:
+        allowed = _caps_policy.authorize(ctx, auth_body, token=payload.get("previewToken"))
+    except ApiError as err:
+        if err.code in ("preview_required", "preview_stale"):
+            prev = _caps_policy.preview(ctx, auth_body)
+            if prev.get("blockers"):
+                b0 = prev["blockers"][0]
+                raise ApiError(b0["code"], b0["message"], details={"preview": prev})
+            raise ApiError(err.code, err.message, details={"preview": prev})
+        raise
+    if policy_rev is None and allowed["revision"] is not None:
+        policy_rev = allowed["revision"]
     if policy_rev is not None:
         put_body["if_policy_revision"] = policy_rev
     try:

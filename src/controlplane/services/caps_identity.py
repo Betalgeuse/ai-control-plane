@@ -72,19 +72,25 @@ def features(ctx, fresh=False):
     """{"known", "capabilities": set, "subjects": bool|None}. known is False when the health answer could not be read:
     callers must then refuse what depends on it instead of assuming an older or newer Caps API."""
     if fresh:   # before a write: the live answer, not the probe of up to 30 seconds ago
+        client = caps_client.client_for(ctx)
+        if client is None:
+            return {"known": False, "capabilities": set(), "subjects": None, "usageSource": None}
         try:
-            reply = caps_client.client_for(ctx).get("/v1/health", fresh=True)
+            reply = client.get("/v1/health", fresh=True)
         except CapsApiError:
             reply = None
         data = reply.data if (reply is not None and not reply.stale and isinstance(reply.data, dict)) else None
         subjects = (data or {}).get("service_account_subjects")
+        usage_src = (data or {}).get("usage_source")
         return {"known": data is not None, "capabilities": set(health_capabilities(data) or ()),
-                "subjects": subjects if isinstance(subjects, bool) else None}
+                "subjects": subjects if isinstance(subjects, bool) else None,
+                "usageSource": usage_src if isinstance(usage_src, str) else None}
     from . import caps_governance
     status = caps_governance.caps_api_status(ctx, probe=True, probe_usage_tz=False)
     caps = status.get("capabilities")
     return {"known": bool(status.get("reachable")), "capabilities": set(caps or ()),
-            "subjects": status.get("serviceAccountSubjects")}
+            "subjects": status.get("serviceAccountSubjects"),
+            "usageSource": status.get("usageSource")}
 
 
 def public_features(feats):
@@ -181,7 +187,7 @@ def protected_accounts(ctx):
     client = caps_client.client_for(ctx)
     if client is not None and PROTECTED_ACCOUNTS in features(ctx)["capabilities"]:
         try:
-            data = client.get(PROTECTED_PATH).data
+            data = client.get_all(PROTECTED_PATH, {"limit": 500}).data
         except CapsApiError:
             data = None
         for entry in (data if isinstance(data, dict) else {}).get("data") or ():

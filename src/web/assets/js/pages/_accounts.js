@@ -118,7 +118,7 @@ const UNMETERED_HELP = 'Google Cloud logs these calls without a token count, so 
 /** Badge for an amount that leaves calls out, and the text that explains it. */
 function incompleteBadge(row) {
   const text = unmeteredText(row);
-  return text ? h('span', { class: 'badge sm warning', title: `${text}. ${t(UNMETERED_HELP)}`, 'data-testid': 'amount-incomplete' }, t('Amount incomplete')) : null;
+  return text ? h('span', { class: 'badge badge-warning sm', title: `${text}. ${t(UNMETERED_HELP)}`, 'data-testid': 'amount-incomplete' }, t('Amount incomplete')) : null;
 }
 
 export function unmeteredNote(row) {
@@ -135,7 +135,7 @@ export function identityBadges(row) {
   return [
     incompleteBadge(row),
     badge(t('Service account'), 'info', { size: 'sm' }),
-    row.protected ? h('span', { class: 'badge sm neutral', title: protectedReason(row.protectedReason), 'data-testid': 'protected-badge' },
+    row.protected ? h('span', { class: 'badge badge-neutral sm', title: protectedReason(row.protectedReason), 'data-testid': 'protected-badge' },
       icon('lock', { size: 11 }), t('Protected')) : null,
     row.onLimit && !row.protected ? badge(t(ON_LIMIT_LABELS[row.onLimit] || String(row.onLimit)), row.onLimit === 'block' ? 'warning' : 'neutral', { size: 'sm', title: ON_LIMIT_HELP[row.onLimit] ? t(ON_LIMIT_HELP[row.onLimit]) : null }) : null,
   ].filter(Boolean);
@@ -234,9 +234,10 @@ export function impactView(p, intro = null) {
 }
 
 /** Whether the listed impact includes service accounts, so confirming it takes more than one click. */
-function blocksAccounts(p) {
+export function blocksAccounts(p) {
+  if (!p || typeof p !== 'object') return false;
   const n = (rows) => (rows || []).some(isAccount);
-  return p.futureAccounts || Boolean(p.confirmation) || ((p.counts && p.counts.suspend) || {}).service_account > 0 || n(p.wouldExtend) || n(p.pending);
+  return Boolean(p.futureAccounts) || Boolean(p.confirmation) || ((p.counts && p.counts.suspend) || {}).service_account > 0 || n(p.wouldExtend) || n(p.pending);
 }
 
 /** Shows the impact and resolves to true when the administrator confirms it. */
@@ -400,6 +401,7 @@ async function sendConfirmed(path, body) {
 
 /** Asks for the impact of a cap that a new group was saved without. Resolves to true when it is to be saved. */
 export function confirmPending(pending) {
+  if (!pending || !pending.preview) return Promise.resolve(false);
   return confirmImpact(pending.preview, { title: t('The group is saved, its cap is not'), intro: t('Confirm the impact to turn the cap on. If you close this, the group stays without a cap.') });
 }
 

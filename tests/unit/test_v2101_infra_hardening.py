@@ -882,7 +882,9 @@ class HeredocInsideCommandSubstitutionTest(unittest.TestCase):
             if not os.path.exists(path):
                 continue
             opened = None                                                 # indentation of the line that opened "$("
-            for no, line in enumerate(open(path, encoding="utf-8").read().split("\n"), 1):
+            with open(path, encoding="utf-8") as fh:
+                lines = fh.read().split("\n")
+            for no, line in enumerate(lines, 1):
                 if opened is None and re.search(r'\$\($', line.rstrip()):
                     opened = len(line) - len(line.lstrip())
                 elif opened is not None and re.match(r"^ {%d}\)" % opened, line):

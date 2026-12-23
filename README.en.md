@@ -9,7 +9,7 @@ A governance console for generative AI usage, cost, security and access control 
 Gemini Enterprise · Gemini Platform · Gemini Notebook · Antigravity · Model Armor · FinOps
 
 [![CI Tests](https://github.com/ldu1225/ai-control-plane/actions/workflows/tests.yml/badge.svg)](https://github.com/ldu1225/ai-control-plane/actions/workflows/tests.yml)
-[![Release](https://img.shields.io/badge/release-v2.11.0-18181B?style=flat-square)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v2.11.1-18181B?style=flat-square)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-Apache%202.0-18181B?style=flat-square)](LICENSE)
 [![Cloud Run](https://img.shields.io/badge/Google%20Cloud-Cloud%20Run-18181B?style=flat-square&logo=googlecloud&logoColor=white)](#3-quick-start-deploy-with-one-command)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-18181B?style=flat-square&logo=python&logoColor=white)](#2-architecture)
@@ -1110,6 +1110,8 @@ A cost cap is therefore not a ceiling for all AI spend. When calls without a tok
 
 **Caps API installed without BigQuery**: the pages say that Gemini Enterprise request counts are unavailable and that history is limited to the log retention.
 
+**Production hardening (v2.11.1, Caps API 1.10.1 recommended)**: policy preview saves work cleanly on Cloud Logging hubs and projects without Gemini Enterprise, `scripts/deploy.sh` pins automatic hub upgrades to `Caps API 1.10.1`, and time zone sync (`POST /api/v1/system/caps-timezone`) uses the policy impact preview flow on Caps API 1.9.0 and newer.
+
 ---
 
 ## 9. Configuration structure (config.yaml, environment variables, UI settings)
@@ -1217,7 +1219,7 @@ If `workspace.project_id` is empty or starts with `your-`, the data APIs return 
 # 1. build the image
 gcloud artifacts repositories create ai-control-plane --repository-format=docker --location=REGION --project=PROJECT_ID
 gcloud builds submit --project=PROJECT_ID --region=REGION \
-  --tag REGION-docker.pkg.dev/PROJECT_ID/ai-control-plane/ai-control-plane:2.11.0 .
+  --tag REGION-docker.pkg.dev/PROJECT_ID/ai-control-plane/ai-control-plane:2.11.1 .
 
 # 2. write the variables file, then apply (terraform.tfvars is excluded from Git)
 cd terraform
@@ -1614,7 +1616,8 @@ It scans the files Git would publish and fails on secrets (private keys, API key
 | `POST /api/v1/users/access-action` | Admin | Block and restore all AI access (Caps API block and unblock) |
 | `GET /api/v1/governance/antigravity/status`, `/billing-report`, `/enforcement`, `/period-preview` | Signed in | Antigravity cap status (review queue, suspensions, exception rules), monthly usage report (Caps API billing ledger), enforcement card (Caps API policy, project caps), settlement period preview |
 | `GET /api/v1/governance/antigravity/usage` | Signed in | Past Antigravity usage (read-only, Caps API `GET /v1/usage/users?surface=antigravity`). One of: `month=YYYY-MM` (last 24 months), `start` and `end=YYYY-MM-DD` (at most 366 days), `days=N` (1-365, default 30). Future dates answer `400 bad_request`. Response: `period`, `start`, `end`, `timezone`, `currency`, `usageSource`, `totals`, `users[]` (with `byModel` per person) |
-| `GET /api/v1/governance/audit-log`, `GET /api/v1/governance/antigravity/agent-activity` | Signed in | Audit log, agent activity in your cloud |
+| `GET /api/v1/governance/audit-log` | Admin | Audit log |
+| `GET /api/v1/governance/antigravity/agent-activity` | Signed in | Agent activity in your cloud |
 | `POST /api/v1/governance/antigravity/user-action`, `/review`, `/exceptions`, `/exceptions/delete` | Admin | Individual allow and disallow, review decisions, exception rules (all through the Caps API) |
 | `POST /api/v1/governance/antigravity/enforce` | Admin | Run enforcement now (Caps API `POST /v1/caps/enforce`, `dryRun: false`). Scheduler OIDC calls get `410 Gone` |
 | `POST /api/v1/governance/antigravity/cap`, `/setup`, `/usage-event` | - | Removed features (bulk suspension, marker role setup, Pub/Sub usage events): `410 Gone` |
@@ -1627,7 +1630,8 @@ It scans the files Git would publish and fails on secrets (private keys, API key
 | `GET /api/v1/budgets/spend-caps`, `POST /api/v1/budgets/spend-caps/apply`, `POST /api/v1/budgets/spend-caps/lift` | Admin | Project hard caps: read, apply, lift (Caps API `/v1/caps/projects`) |
 | `GET /api/v1/scope/projects` | Signed in | Projects of the workspace scope |
 | `GET /api/v1/scope/candidates` | Admin | Search of projects, folders and organizations for the scope picker |
-| `GET /api/v1/telemetry/discover`, `/connectors`, `/connectors/data`, `/routing` | Signed in | Telemetry Extensions source discovery, dashboards, data, routing status |
+| `GET /api/v1/telemetry/discover`, `/routing` | Admin | Telemetry Extensions source discovery, routing status |
+| `GET /api/v1/telemetry/connectors`, `/connectors/data` | Signed in | Telemetry Extensions dashboards, data |
 | `POST /api/v1/telemetry/connectors`, `/connectors/delete`, `/sources/override`, `/profiles/refresh`, `/groups/dashboard`, `/sinks`, `/routing/estimate`, `/routing/routes`, `/routing/routes/action` | Admin | Managing dashboards and sources, refreshing the Gemini analysis, routing cost estimates and creating or changing routes |
 | `POST /api/v1/telemetry/routing/enforce` | Admin or OIDC | Daily budget guard of the routes |
 | `POST /api/v1/system/maintenance` | Admin or OIDC | Maintenance run |

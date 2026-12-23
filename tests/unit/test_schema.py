@@ -98,11 +98,17 @@ class SourceCteTest(unittest.TestCase):
     def test_ingestion_partitioned_table_adds_partition_filter(self):
         src = Source("demo-project", "billing", "export", "table", "export", audit_schema(ingestion_partitioned=True))
         cte = src.cte("bil")
-        self.assertIn("_PARTITIONTIME >= TIMESTAMP_SUB(@start_ts, INTERVAL 3 DAY)", cte)
-        self.assertIn("_PARTITIONTIME < TIMESTAMP_ADD(@end_ts, INTERVAL 3 DAY)", cte)
+        self.assertIn(
+            "(_PARTITIONTIME IS NULL OR (_PARTITIONTIME >= TIMESTAMP_SUB(TIMESTAMP_TRUNC(@start_ts, DAY), INTERVAL 1 DAY) "
+            "AND _PARTITIONTIME < TIMESTAMP_ADD(@end_ts, INTERVAL 3 DAY)))",
+            cte,
+        )
         custom = src.cte("bil", start="w_start", end="w_end")
-        self.assertIn("_PARTITIONTIME >= TIMESTAMP_SUB(@w_start, INTERVAL 3 DAY)", custom)
-        self.assertIn("_PARTITIONTIME < TIMESTAMP_ADD(@w_end, INTERVAL 3 DAY)", custom)
+        self.assertIn(
+            "(_PARTITIONTIME IS NULL OR (_PARTITIONTIME >= TIMESTAMP_SUB(TIMESTAMP_TRUNC(@w_start, DAY), INTERVAL 1 DAY) "
+            "AND _PARTITIONTIME < TIMESTAMP_ADD(@w_end, INTERVAL 3 DAY)))",
+            custom,
+        )
 
     def test_insert_id_dedup_qualify_in_source_and_union_ctes(self):
         fields_with_recv = [

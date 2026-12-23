@@ -56,7 +56,7 @@ guide__scan_flags() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --report-format)
-        if [[ $# -ge 2 ]]; then
+        if [[ $# -ge 2 && "${2:0:2}" != "--" ]]; then
           INSTALL_GUIDE_FORMAT="$2"
           shift 2
         else
@@ -65,7 +65,7 @@ guide__scan_flags() {
         ;;
       --report-format=*) INSTALL_GUIDE_FORMAT="${1#*=}"; shift ;;
       --lang)
-        if [[ $# -ge 2 ]]; then
+        if [[ $# -ge 2 && "${2:0:2}" != "--" ]]; then
           INSTALL_GUIDE_LANG="$2"
           shift 2
         else

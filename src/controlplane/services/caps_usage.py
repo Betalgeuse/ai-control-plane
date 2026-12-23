@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
+import math
 
 from .. import caps_client, identity
 from ..caps_client import CapsApiError, CapsClient
@@ -408,10 +409,14 @@ def sum_metering(rows):
 
 
 def note_warnings(ctx, path, data):
-    """Shows the notice of a Caps API that reads Cloud Logging for more projects than its read quota allows."""
+    """Forwards structured warnings reported by the Caps API (sanitized) into ctx.warnings."""
     for item in (data.get("warnings") if isinstance(data, dict) else None) or ():
-        if isinstance(item, dict) and item.get("code") == "logging_mode_scale_limit":
-            ctx.warn(source_label(path), "logging_mode_scale_limit", caps_client.sanitize_message(item.get("message")))
+        if isinstance(item, dict):
+            code = str(item.get("code") or "").strip()[:64]
+            if not code:
+                continue
+            msg = caps_client.sanitize_message(item.get("message") or code)
+            ctx.warn(source_label(path), code, msg)
 
 
 def cost_basis(caps_basis):
@@ -437,7 +442,10 @@ def usage_bases(raw_rows):
 
 
 def _num_or_none(value):
-    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        f = float(value)
+        return f if math.isfinite(f) else None
+    return None
 
 
 def price_index(pricing_payload):
@@ -1041,13 +1049,18 @@ def usage_object(ctx, rng, surface="antigravity"):
         return usage
     usage.ok = True
     for email, row in caps["rows"].items():
-        if "@" not in email and not email.startswith("principal://agents."):   # an agent's own identity has none
+        low_email = email.lower()
+        parsed_id = identity.parse(email)
+        is_person = identity.is_person_key(email) or identity.is_person_key(low_email) or bool(
+            parsed_id is not None and parsed_id.is_person
+        )
+        if "@" not in email and not low_email.startswith("principal://agents.") and not is_person:
             continue
         counts = surface_counts(row, surface)
         if not counts["requests"] and not counts["tokens"]:
             continue
         rec = usage.user(email)
-        rec["person"] = identity.is_person_key(email)   # a service account's tokens count, but it is not a user
+        rec["person"] = is_person   # a service account's tokens count, but it is not a user
         rec["requests"] += counts["requests"]
         rec["tokens"] += counts["tokens"]
         rec["promptTokens"] += counts["promptTokens"]
@@ -1231,12 +1244,17 @@ def aggregate_project_drilldown(facts_rows=None, usage_rows=None, cap_rows=None,
                 pid = str(pr.get("project") or "").strip().lower()
                 if not pid:
                     continue
-                pr_models = [m for m in (pr.get("models") or pr.get("by_model") or ()) if isinstance(m, dict)]
-                if pr_models:
+                raw_pr_models = [m for m in (pr.get("models") or pr.get("by_model") or ()) if isinstance(m, dict)]
+                if raw_pr_models:
+                    pr_models = [
+                        m for m in raw_pr_models
+                        if not surf_filter or str(m.get("surface") or "antigravity").strip().lower() == surf_filter
+                    ]
                     for m in pr_models:
                         mname = str(m.get("model") or "").strip()
                         mcost = _num_or_none(m.get("estimated_cost")) or 0.0
-                        _add_slice(pid, email, mname, to_int(m.get("requests")), to_int(m.get("total_tokens")), mcost)
+                        _add_slice(pid, email, mname, to_int(m.get("requests")), to_int(m.get("total_tokens")), mcost,
+                                   metering(m))
                     continue
                 ptoks = to_int(pr.get("total_tokens"))
                 preqs = to_int(pr.get("requests"))
@@ -1285,42 +1303,59 @@ def fact_windows(rng):
             out.append((_local_midnight(cur, rng), _local_midnight(last + dt.timedelta(days=1), rng), "hour"))
             cur = last + dt.timedelta(days=1)
         return out
-    return [(rng.start_ts(), rng.end_ts(), "day")]
+    return [(dt.datetime.combine(rng.start, dt.time.min, tzinfo=UTC),
+             dt.datetime.combine(rng.end + dt.timedelta(days=1), dt.time.min, tzinfo=UTC), "day")]
 
 
 def _local_midnight(day, rng):
     return dt.datetime.combine(day, dt.time.min, tzinfo=rng.tz).astimezone(UTC)
 
 
-def facts(ctx, rng, group_by, email=None, surface=None):
-    """{"rows": [(local date of the bucket, fact)], "tokenSources": {surface: logs|requests_only|unavailable}} for the
-    range, or None after a warning when the Caps API cannot be read."""
+_UNSET = object()
+
+
+def facts(ctx, rng, group_by, email=None, surface=None, *, fresh=False, max_pages=None, project=_UNSET,
+          warn_not_found=True):
+    """{"rows": [(date of the bucket, fact)], "tokenSources": {surface: logs|requests_only|unavailable},
+    "currency": str|None, "truncated": bool, "granularity": "hour"|"day", "hasData": bool} for the range,
+    or None after a warning when the Caps API cannot be read."""
     client = caps_client.client_for(ctx)
     if client is None:
         return None
     windows = fact_windows(rng)
-    if windows[0][2] == "day":
+    granularity = windows[0][2]
+    if granularity == "day":
         ctx.warn(source_label(FACTS_PATH), "caps_api_utc_days",
                  "Ranges longer than %d days are read from the Caps API by UTC day, so daily values follow UTC days."
                  % (HOURLY_DAYS * HOURLY_MAX_CHUNKS))
 
+    sel_project = ctx.selected_project if project is _UNSET else project
+    pages = FACTS_MAX_PAGES if max_pages is None else int(max_pages)
+
     def read(window):
-        start, end, granularity = window
-        params = {"start_time": _iso_z(start), "end_time": _iso_z(end), "granularity": granularity,
+        start, end, win_gran = window
+        params = {"start_time": _iso_z(start), "end_time": _iso_z(end), "granularity": win_gran,
                   "group_by": group_by, "include": "none", "limit": FACTS_PAGE}
         if email:
             params["email"] = email
         if surface:
             params["surface"] = surface
-        if ctx.selected_project != "all":
-            params["project"] = ctx.selected_project
-        return client.get_all(FACTS_PATH, params, max_pages=FACTS_MAX_PAGES)
+        if sel_project and sel_project != "all":
+            params["project"] = sel_project
+        kwargs = {"max_pages": pages}
+        if fresh:
+            kwargs["fresh"] = True
+        return client.get_all(FACTS_PATH, params, **kwargs)
+
+    def _note_fail(err):
+        if warn_not_found or not (isinstance(err, CapsApiError) and err.status == 404):
+            _failed(ctx, FACTS_PATH, err)
 
     if len(windows) == 1:
         try:
             replies = [read(windows[0])]
         except CapsApiError as err:
-            _failed(ctx, FACTS_PATH, err)
+            _note_fail(err)
             return None
     else:
         res = client.run_parallel({i: (lambda w=w: read(w)) for i, w in enumerate(windows)})
@@ -1329,29 +1364,39 @@ def facts(ctx, rng, group_by, email=None, surface=None):
             ok, value = res[i]
             if not ok:
                 if isinstance(value, CapsApiError):
-                    _failed(ctx, FACTS_PATH, value)
+                    _note_fail(value)
                     return None
                 raise value
             replies.append(value)
     rows = []
     token_sources = {}
     currency = None
-    for reply in replies:
+    truncated = False
+    has_data = False
+    for window, reply in zip(windows, replies):
         _note(ctx, FACTS_PATH, reply)
-        data = reply.data
+        data = reply.data if isinstance(reply.data, dict) else {}
+        if "data" in data:
+            has_data = True
+        if data.get("truncated") or ((data.get("telemetry") or {}).get("truncated")):
+            truncated = True
         if currency is None and isinstance(data.get("currency"), str) and data["currency"].strip():
             currency = data["currency"].strip().upper()
         token_sources.update((data.get("telemetry") or {}).get("token_sources") or {})
+        win_gran = window[2]
         for item in data.get("data") or []:
             if not isinstance(item, dict):
                 continue
             ts = parse_rfc3339(item.get("bucket_start"))
             if ts is None:
                 continue
-            day = ts.astimezone(rng.tz).date()
+            # Day-granularity buckets are aligned to UTC days by the Caps API; shifting them to a negative UTC offset
+            # would move every bucket back by one day.
+            day = ts.astimezone(UTC).date() if win_gran == "day" else ts.astimezone(rng.tz).date()
             if rng.contains(day):
                 rows.append((day, item))
-    return {"rows": rows, "tokenSources": token_sources, "currency": currency}
+    return {"rows": rows, "tokenSources": token_sources, "currency": currency,
+            "truncated": truncated, "granularity": granularity, "hasData": has_data}
 
 
 def client_facts(ctx, rng, email):
@@ -1429,7 +1474,8 @@ def price_rows(ctx, display_rate):
             rate = float(fx.get("rate"))
         except (TypeError, ValueError):
             rate = 0.0
-        if not rate > 0:
+        if not (math.isfinite(rate) and rate > 0):
+            rate = 0.0
             ctx.warn(source_label(PRICING_PATH), "fx_unavailable",
                      "The Caps API price table is in %s without an exchange rate, so USD prices are not shown."
                      % currency[:3])

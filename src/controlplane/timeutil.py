@@ -263,9 +263,9 @@ def cycle_start_date(value):
 
 
 def _month_start(year, month, day, hour, minute, tzinfo):
-    """`day` of the month at hour:minute (wall clock in tzinfo); the month's last day when it is shorter."""
+    """`day` of the month at hour:minute (wall clock in tzinfo, fold=0); the month's last day when shorter."""
     last = _calendar.monthrange(year, month)[1]
-    return dt.datetime(year, month, min(day, last), hour, minute, tzinfo=tzinfo)
+    return dt.datetime(year, month, min(day, last), hour, minute, tzinfo=tzinfo, fold=0)
 
 
 def _shift_month(year, month, delta):
@@ -277,41 +277,58 @@ def _calendar_start(period, local_now, weekday=0, at="00:00", day=1, cycle_days=
                     cycle_start=""):
     """Start of the calendar period containing local_now (wall clock in its own zone).
 
-    Periods begin at the reset time `at` (HH:MM, default midnight): daily every day, weekly on `weekday` (0 = Monday
-    ... 6 = Sunday, default Monday), monthly on day `day` of the month (default the 1st; the last day in months without
-    that day) and custom every `cycle_days` days counted from `cycle_start` (YYYY-MM-DD, also before that date)."""
+    Periods begin at the reset time `at` (HH:MM, default midnight, fold=0): daily every day, weekly on `weekday`
+    (0 = Monday ... 6 = Sunday, default Monday), monthly on day `day` of the month (default the 1st; the last day in
+    months without that day) and custom every `cycle_days` days counted from `cycle_start` (YYYY-MM-DD, also before
+    that date). Boundaries are compared in UTC so PEP 495 same-zone comparisons do not regress across DST fall-back."""
     period = "weekly" if period == WTU_CYCLE else period
     hour, minute = reset_hour_minute(at)
-    boundary = local_now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    tz = local_now.tzinfo
+    now_utc = local_now.astimezone(dt.timezone.utc) if tz is not None else local_now.replace(tzinfo=dt.timezone.utc)
+
+    def _to_utc(value):
+        return value.astimezone(dt.timezone.utc) if tz is not None else value.replace(tzinfo=dt.timezone.utc)
+
+    boundary = dt.datetime.combine(local_now.date(), dt.time(hour, minute), tzinfo=tz).replace(fold=0)
     if period == "daily":
-        return boundary if local_now >= boundary else boundary - dt.timedelta(days=1)
+        if now_utc < _to_utc(boundary):
+            return dt.datetime.combine(local_now.date() - dt.timedelta(days=1), dt.time(hour, minute), tzinfo=tz).replace(fold=0)
+        return boundary
     if period == "weekly":
-        start = boundary - dt.timedelta(days=(local_now.weekday() - _reset_weekday(weekday)) % 7)
-        return start if local_now >= start else start - dt.timedelta(days=7)
+        delta = (local_now.weekday() - _reset_weekday(weekday)) % 7
+        anchor_day = local_now.date() - dt.timedelta(days=delta)
+        start = dt.datetime.combine(anchor_day, dt.time(hour, minute), tzinfo=tz).replace(fold=0)
+        if now_utc < _to_utc(start):
+            return dt.datetime.combine(anchor_day - dt.timedelta(days=7), dt.time(hour, minute), tzinfo=tz).replace(fold=0)
+        return start
     if period == "custom":
-        span = dt.timedelta(days=cycle_length(cycle_days))
-        anchor = dt.datetime.combine(cycle_start_date(cycle_start), dt.time(hour, minute), tzinfo=local_now.tzinfo)
-        # Whole cycles between the anchor and now on the wall clock (negative before the start date).
-        steps = (local_now.replace(tzinfo=None) - anchor.replace(tzinfo=None)) // span
-        return anchor + span * steps
+        length = cycle_length(cycle_days)
+        origin = cycle_start_date(cycle_start)
+        steps = (local_now.date() - origin).days // length
+        anchor_day = origin + dt.timedelta(days=steps * length)
+        start = dt.datetime.combine(anchor_day, dt.time(hour, minute), tzinfo=tz).replace(fold=0)
+        if now_utc < _to_utc(start):
+            return dt.datetime.combine(anchor_day - dt.timedelta(days=length), dt.time(hour, minute), tzinfo=tz).replace(fold=0)
+        return start
     dom = reset_day_of_month(day)
-    start = _month_start(local_now.year, local_now.month, dom, hour, minute, local_now.tzinfo)
-    if local_now >= start:
+    start = _month_start(local_now.year, local_now.month, dom, hour, minute, tz)
+    if now_utc >= _to_utc(start):
         return start
     year, month = _shift_month(local_now.year, local_now.month, -1)
-    return _month_start(year, month, dom, hour, minute, local_now.tzinfo)
+    return _month_start(year, month, dom, hour, minute, tz)
 
 
 def _next_start(period, start, day=1, cycle_days=CYCLE_DAYS_DEFAULT):
-    """The period start after `start` (local wall clock). Aware-datetime arithmetic with zoneinfo is wall-clock based,
-    so the next start keeps its local reset time across daylight-saving changes."""
+    """The period start after `start` (local wall clock, fold=0). Uses wall-clock date arithmetic so the next start
+    keeps its local reset time across daylight-saving changes without inheriting fold=1."""
     period = "weekly" if period == WTU_CYCLE else period
     if period == "daily":
-        return start + dt.timedelta(days=1)
+        return dt.datetime.combine(start.date() + dt.timedelta(days=1), start.time(), tzinfo=start.tzinfo).replace(fold=0)
     if period == "weekly":
-        return start + dt.timedelta(days=7)
+        return dt.datetime.combine(start.date() + dt.timedelta(days=7), start.time(), tzinfo=start.tzinfo).replace(fold=0)
     if period == "custom":
-        return start + dt.timedelta(days=cycle_length(cycle_days))
+        return dt.datetime.combine(start.date() + dt.timedelta(days=cycle_length(cycle_days)), start.time(),
+                                   tzinfo=start.tzinfo).replace(fold=0)
     year, month = _shift_month(start.year, start.month, 1)
     return _month_start(year, month, reset_day_of_month(day), start.hour, start.minute, start.tzinfo)
 

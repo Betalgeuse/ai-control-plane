@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import copy
 import datetime as dt
+import ipaddress
 import logging
 import os
 import re
+import socket
 import urllib.parse
 
 from .httpkit import ApiError
@@ -794,6 +796,96 @@ def _model_overrides(value):
     return out
 
 
+_NON_PUBLIC_V4_NETS = (
+    ipaddress.ip_network("100.64.0.0/10"),   # CGNAT / Shared Address Space (RFC 6598)
+)
+_NON_PUBLIC_V6_NETS = (
+    ipaddress.ip_network("64:ff9b::/96"),    # NAT64 well-known prefix (RFC 6052)
+    ipaddress.ip_network("64:ff9b:1::/48"),  # NAT64 local-use prefix (RFC 8215)
+    ipaddress.ip_network("fec0::/10"),       # Deprecated site-local (RFC 3879)
+    ipaddress.ip_network("2001:20::/28"),    # ORCHIDv2 (RFC 7343)
+    ipaddress.ip_network("2002::/16"),       # 6to4 (RFC 3056)
+    ipaddress.ip_network("2001::/32"),       # Teredo (RFC 4380)
+)
+
+
+def _is_global_unicast(addr):
+    nets = _NON_PUBLIC_V4_NETS if addr.version == 4 else _NON_PUBLIC_V6_NETS
+    if any(addr in net for net in nets):
+        return False
+    if not getattr(addr, "is_global", False):
+        return False
+    if (addr.is_private or addr.is_loopback or addr.is_link_local or addr.is_reserved
+            or addr.is_multicast or addr.is_unspecified or getattr(addr, "is_site_local", False)):
+        return False
+    return True
+
+
+def is_public_address(ip):
+    """True only when `ip` (and any unwrapped embedded IPv4 address) is a globally routable public unicast IP."""
+    if isinstance(ip, str):
+        try:
+            ip = ipaddress.ip_address(ip.split("%", 1)[0].strip("[]"))
+        except ValueError:
+            return False
+    if not isinstance(ip, (ipaddress.IPv4Address, ipaddress.IPv6Address)):
+        return False
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            return _is_global_unicast(ip.ipv4_mapped)
+        if ip.sixtofour is not None or ip.teredo is not None:
+            return False
+    return _is_global_unicast(ip)
+
+
+def resolve_public_ips(host, port=443):
+    """Resolves `host` once and returns deduplicated public IP strings, or [] if resolution fails or any IP is
+    non-public (fail-closed SSRF guard)."""
+    clean = str(host or "").strip().strip("[]").rstrip(".")
+    if not clean:
+        return []
+    try:
+        literal = ipaddress.ip_address(clean.split("%", 1)[0])
+        return [str(literal)] if is_public_address(literal) else []
+    except ValueError:
+        pass
+    try:
+        infos = socket.getaddrinfo(clean, int(port or 443), proto=socket.IPPROTO_TCP)
+    except (OSError, ValueError):
+        return []
+    if not infos:
+        return []
+    out = []
+    seen = set()
+    for info in infos:
+        raw = str(info[4][0]).split("%", 1)[0]
+        if not is_public_address(raw):
+            return []
+        if raw not in seen:
+            seen.add(raw)
+            out.append(raw)
+    return out
+
+
+def redact_url(url):
+    """Returns `url` without query string, fragment or embedded userinfo (safe for logs and status payloads)."""
+    if not isinstance(url, str) or not url:
+        return ""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        host = parts.hostname or ""
+        if ":" in host and not host.startswith("["):
+            host = "[%s]" % host
+        try:
+            port = parts.port
+        except ValueError:
+            port = None
+        netloc = ("%s:%d" % (host, port)) if (host and port) else host
+        return urllib.parse.urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+    except ValueError:
+        return url.split("?", 1)[0].split("#", 1)[0]
+
+
 def public_https_host(url):
     """Host of an https URL on a public DNS name (no IP literal, credentials, ports or internal names)."""
     if not isinstance(url, str) or len(url) > 500 or CONTROL_RE.search(url):
@@ -803,7 +895,7 @@ def public_https_host(url):
         port = parts.port
     except ValueError:
         return None
-    host = (parts.hostname or "").lower()
+    host = (parts.hostname or "").lower().rstrip(".")
     if parts.scheme != "https" or not host or "." not in host or parts.username or parts.password:
         return None
     if port not in (None, 443) or re.match(r"^[0-9.]+\Z", host) or ":" in host:

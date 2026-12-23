@@ -46,14 +46,19 @@ def generation():
         return _STATE["gen"]
 
 
-def _shared_gen(app):
+def _shared_gen(app, fresh=False):
     try:
-        doc, _ = aux_docs(app).load(GEN_DOC)
+        doc, _ = aux_docs(app).load(GEN_DOC, fresh=fresh)
         value = (doc or {}).get("gen")
         return int(value) if isinstance(value, (int, float)) else 0
     except Exception as err:  # pylint: disable=broad-except
         LOG.debug("route snapshot generation unavailable: %s", type(err).__name__)
         return None
+
+
+def shared_generation(app):
+    """Cross-instance snapshot generation, read fresh before compute() so a concurrent purge rejects stale writes."""
+    return _shared_gen(app, fresh=True)
 
 
 def mark_seen(key):
@@ -73,11 +78,11 @@ def load(app, key):
     with _LOCK:
         if sig in _STATE["seen"]:
             return None
-    shared = _shared_gen(app)
+    shared = _shared_gen(app, fresh=True)
     if shared is None:
         return None
     try:
-        doc, _ = aux_docs(app).load(DOC_PREFIX + sig)
+        doc, _ = aux_docs(app).load(DOC_PREFIX + sig, cache=False)
     except Exception as err:  # pylint: disable=broad-except
         LOG.debug("route snapshot load failed: %s", type(err).__name__)
         return None
@@ -101,7 +106,7 @@ def load(app, key):
     return result
 
 
-def _save(app, key, result, gen):
+def _save(app, key, result, gen, shared_gen=None):
     name = _doc_name(key)
     now = time.time()
     with _LOCK:
@@ -119,28 +124,45 @@ def _save(app, key, result, gen):
         safe_result = json.loads(encoded)
     except (TypeError, ValueError):
         return False
-    shared = _shared_gen(app)
-    if shared is None:
+    expected_shared = _shared_gen(app, fresh=True) if shared_gen is None else shared_gen
+    if expected_shared is None:
         return False
+    if shared_gen is not None:
+        current_shared = _shared_gen(app, fresh=True)
+        if current_shared != shared_gen:
+            with _LOCK:
+                if _STATE["saved"].get(name) == now:
+                    _STATE["saved"].pop(name, None)
+            return False
+
+    aborted = {"flag": False}
 
     def apply(doc):
         with _LOCK:
             if gen != _STATE["gen"]:
+                aborted["flag"] = True
                 return False
         doc.clear()
-        doc.update({"gen": shared, "ts": now, "result": safe_result})
+        doc.update({"gen": expected_shared, "ts": now, "result": safe_result})
         return True
 
     try:
-        return bool(aux_docs(app).mutate(name, apply))
+        if shared_gen is not None and _shared_gen(app, fresh=True) != shared_gen:
+            with _LOCK:
+                if _STATE["saved"].get(name) == now:
+                    _STATE["saved"].pop(name, None)
+            return False
+        saved = bool(aux_docs(app).mutate(name, apply, cache=False))
+        return saved and not aborted["flag"]
     except Exception as err:  # pylint: disable=broad-except
         LOG.debug("route snapshot save failed: %s", type(err).__name__)
         return False
 
 
-def save_async(app, key, result, gen=None):
+def save_async(app, key, result, gen=None, shared_gen=None):
     gen = generation() if gen is None else gen
-    threading.Thread(target=_save, args=(app, key, result, gen), name="cp-route-snapshot", daemon=True).start()
+    threading.Thread(target=_save, args=(app, key, result, gen, shared_gen), name="cp-route-snapshot",
+                     daemon=True).start()
 
 
 def refresh_async(app, key, ttl, compute, cacheable):
@@ -154,10 +176,11 @@ def refresh_async(app, key, ttl, compute, cacheable):
 
     def run():
         try:
+            shared_gen = _shared_gen(app, fresh=True)
             result, cached = app.cache.get_or_compute(key, ttl, compute, cacheable=cacheable)
             mark_seen(key)
             if not cached and cacheable(result):
-                _save(app, key, result, gen)
+                _save(app, key, result, gen, shared_gen=shared_gen)
         except Exception as err:  # pylint: disable=broad-except
             LOG.debug("route snapshot refresh failed: %s", type(err).__name__)
         finally:

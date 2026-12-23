@@ -530,8 +530,8 @@ CAPS_API_SERVICE="$(trim_ws "${CAPS_API_SERVICE:-gcp-ai-usage-caps-api}")"
 AUTO_UPGRADE_CAPS_API="$(trim_ws "${AUTO_UPGRADE_CAPS_API:-true}" | tr '[:upper:]' '[:lower:]')"
 # The Caps API release the hub auto-upgrade (maybe_upgrade_hub_caps_api) builds: a release tag AND the commit that tag
 # must be. Both are fixed in this file on purpose (no environment override): updating them is a reviewed change.
-readonly CAPS_UPGRADE_TAG="v1.10.0"
-readonly CAPS_UPGRADE_COMMIT="bcf4fed7a96e1951261376abb55f358267d82f4b"
+readonly CAPS_UPGRADE_TAG="v1.10.1"
+readonly CAPS_UPGRADE_COMMIT="172ac0df67ea0a1d759c7f9c1dc1864edad622c6"
 case "$(trim_ws "${ROTATE_CAPS_API_KEY:-0}" | tr '[:upper:]' '[:lower:]')" in
   1|true|yes) ROTATE_CAPS_API_KEY=1 ;;
   *) ROTATE_CAPS_API_KEY=0 ;;
@@ -908,24 +908,75 @@ _retry_sleep() {
   [[ "$secs" == "0" ]] || sleep "$secs"
 }
 
+# _caps_id_token_fetch [force]: acquires a Google OIDC ID token for CAPS_API_BASE_URL (https only) and writes it
+# to $CAPS_KEY_DIR/id.tok (mode 0600, never argv/env/output). Tries --audiences=<origin> first (service accounts),
+# then falls back to `gcloud auth print-identity-token` without --audiences (user accounts, accepted by Cloud Run IAM).
+_caps_id_token_fetch() {
+  [[ "$CAPS_API_BASE_URL" == https://* ]] || return 1
+  local tok_file="${CAPS_KEY_DIR}/id.tok" force="${1:-0}" aud tok=""
+  if [[ "$force" != "1" && -s "$tok_file" ]]; then
+    return 0
+  fi
+  aud="$(printf '%s' "$CAPS_API_BASE_URL" | sed -E 's#^(https://[^/]+).*#\1#')"
+  tok="$(gcloud auth print-identity-token --audiences="$aud" 2>/dev/null | tail -n 1 | tr -d '\r\n' || true)"
+  if [[ ! "$tok" =~ ^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$ ]]; then
+    tok="$(gcloud auth print-identity-token 2>/dev/null | tail -n 1 | tr -d '\r\n' || true)"
+  fi
+  [[ "$tok" =~ ^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$ ]] || return 1
+  (umask 077; printf '%s' "$tok" >"$tok_file")
+  return 0
+}
+
+# _is_caps_json_error FILE: true when FILE holds a JSON {"error": ...} body from the Caps API itself (as opposed to
+# an HTML/text 401/403 rejected by the Cloud Run IAM invoker layer before reaching the container).
+_is_caps_json_error() {
+  [[ -s "${1:-}" ]] || return 1
+  grep -Eq '^[[:space:]]*\{.*"error"[[:space:]]*:' "$1" 2>/dev/null
+}
+
 # caps_api_get PATH [auth [PUT JSON]]: GET (or PUT) CAPS_API_BASE_URL/PATH with curl, no redirects, https only (loopback http only in
 # offline tests). Retries transient 000/502/503/504 responses (Direct VPC cold starts can take 20-60s). Prints the HTTP
 # status (000 when unreachable) and leaves the body in $CAPS_KEY_DIR/body. With auth the key goes in a header file read
-# by curl (-H @file): never on a command line, in the environment or in the output.
+# by curl (-H @file): never on a command line, in the environment or in the output. When Cloud Run invoker IAM is
+# enforced (ORGPOL_REQUIRE_INVOKER_IAM=1, or detected on a non-JSON 401/403), sends the caller's Google ID token in
+# X-Serverless-Authorization so Cloud Run verifies IAM while forwarding the Authorization header to Caps API.
 caps_api_get() {
-  local hdr="${CAPS_KEY_DIR}/auth.hdr" code attempt wait_s
-  local -a args=(-sS -o "${CAPS_KEY_DIR}/body" -w '%{http_code}' --max-time 30 --connect-timeout 10 --max-redirs 0
+  local hdr="${CAPS_KEY_DIR}/auth.hdr" tok_file="${CAPS_KEY_DIR}/id.tok" flag_file="${CAPS_KEY_DIR}/use_id_token"
+  local code attempt wait_s use_id=0 id_tried=0
+  local -a base_args=(-sS -o "${CAPS_KEY_DIR}/body" -w '%{http_code}' --max-time 30 --connect-timeout 10 --max-redirs 0
     -H 'Accept: application/json')
-  local -a waits=(5 10 15)
-  [[ "$CAPS_API_BASE_URL" == https://* ]] && args+=(--proto '=https')
-  if [[ "${2:-}" == "auth" ]]; then
-    (umask 077; { printf 'Authorization: Bearer '; tr -d '\r\n' <"$CAPS_KEY_FILE"; printf '\n'; } >"$hdr")
-    args+=(-H "@${hdr}")
+  local -a args=() waits=(5 10 15)
+  [[ "$CAPS_API_BASE_URL" == https://* ]] && base_args+=(--proto '=https')
+  [[ "${3:-}" == "PUT" ]] && base_args+=(-X PUT -H 'Content-Type: application/json' --data "$4")
+  if [[ "$CAPS_API_BASE_URL" == https://* ]] && [[ "${ORGPOL_REQUIRE_INVOKER_IAM-0}" == "1" || -f "$flag_file" ]]; then
+    if _caps_id_token_fetch; then
+      use_id=1
+      id_tried=1
+    fi
   fi
-  [[ "${3:-}" == "PUT" ]] && args+=(-X PUT -H 'Content-Type: application/json' --data "$4")
   for attempt in 1 2 3 4; do
+    args=("${base_args[@]}")
+    if [[ "${2:-}" == "auth" || "$use_id" == "1" ]]; then
+      (umask 077; {
+        if [[ "$use_id" == "1" && -s "$tok_file" ]]; then
+          printf 'X-Serverless-Authorization: Bearer '; tr -d '\r\n' <"$tok_file"; printf '\n'
+        fi
+        if [[ "${2:-}" == "auth" ]]; then
+          printf 'Authorization: Bearer '; tr -d '\r\n' <"$CAPS_KEY_FILE"; printf '\n'
+        fi
+      } >"$hdr")
+      args+=(-H "@${hdr}")
+    fi
     code="$(curl "${args[@]}" "${CAPS_API_BASE_URL}$1" 2>"${CAPS_KEY_DIR}/curl.err" || true)"
     [[ "$code" =~ ^[0-9]{3}$ ]] || code="000"
+    if [[ "$code" == "401" || "$code" == "403" ]] && [[ "$id_tried" == "0" && "$CAPS_API_BASE_URL" == https://* ]] \
+        && ! _is_caps_json_error "${CAPS_KEY_DIR}/body"; then
+      id_tried=1
+      if _caps_id_token_fetch 1; then
+        use_id=1
+        continue
+      fi
+    fi
     case "$code" in
       000|502|503|504)
         if [[ $attempt -lt 4 ]]; then
@@ -937,6 +988,9 @@ caps_api_get() {
     esac
     break
   done
+  if [[ "$use_id" == "1" && "$code" != "401" && "$code" != "403" && "$code" != "000" ]]; then
+    (umask 077; : >"$flag_file") 2>/dev/null || true
+  fi
   rm -f "$hdr"
   printf '%s' "$code"
 }
@@ -1212,14 +1266,25 @@ else
   Grant the deploying account access to that secret once (or export CAPS_API_KEY with a key you already have):
     gcloud secrets add-iam-policy-binding ${CAPS_BOOTSTRAP_SECRET} --project ${CAPS_API_PROJECT} --member=\"${CALLER_MEMBER}\" --role=\"roles/secretmanager.secretAccessor\""
       fi
-      # The bootstrap key is read from its file inside Python and sent in a request header; the new key is written to
-      # the private key file (mode 0600). Neither is printed or passed as an argument.
-      if ! python3 - "$CAPS_BOOT_FILE" "$CAPS_KEY_FILE" "$CAPS_API_BASE_URL" "$CAPS_KEY_NAME" $CAPS_KEY_SCOPES <<'PYISSUE'
+      # The bootstrap key (and optional Cloud Run IAM ID token for X-Serverless-Authorization) are read from
+      # private 0600 files inside Python and sent in request headers; the new key is written to the private key file
+      # (mode 0600). None of them is printed or passed as an argument.
+      CAPS_ID_TOK_FILE="${CAPS_KEY_DIR}/id.tok"
+      if [[ "$CAPS_API_BASE_URL" == https://* ]] && [[ "${ORGPOL_REQUIRE_INVOKER_IAM-0}" == "1" || -f "${CAPS_KEY_DIR}/use_id_token" ]]; then
+        _caps_id_token_fetch || true
+      fi
+      _caps_issue_key() {
+        local id_path="${1:-}"
+        python3 - "$CAPS_BOOT_FILE" "$CAPS_KEY_FILE" "$CAPS_API_BASE_URL" "$CAPS_KEY_NAME" "$id_path" $CAPS_KEY_SCOPES <<'PYISSUE'
 import json, os, re, sys, time, urllib.error, urllib.request
-boot_path, out_path, base, name = sys.argv[1:5]
-scopes = sys.argv[5:]
+boot_path, out_path, base, name, id_path = sys.argv[1:6]
+scopes = sys.argv[6:]
 with open(boot_path, encoding="utf-8") as fh:
     boot = fh.read().strip()
+id_tok = ""
+if id_path and os.path.isfile(id_path):
+    with open(id_path, encoding="utf-8") as fh:
+        id_tok = fh.read().strip()
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -1246,16 +1311,25 @@ def sanitize_body(raw):
     text = " ".join(text.split())
     return text[:200]
 
+def is_caps_json_error(raw):
+    try:
+        parsed = json.loads(raw.decode("utf-8", errors="replace"))
+        return isinstance(parsed, dict) and "error" in parsed
+    except Exception:  # pylint: disable=broad-except
+        return False
+
 def sleep_wait(secs):
     override = os.environ.get("ACP_RETRY_SLEEP")
     delay = float(override) if override is not None and override != "" else float(secs)
     if delay > 0:
         time.sleep(delay)
 
+hdrs = {"Authorization": "Bearer " + boot, "Content-Type": "application/json", "Accept": "application/json"}
+if id_tok:
+    hdrs["X-Serverless-Authorization"] = "Bearer " + id_tok
 req = urllib.request.Request(base + "/v1/admin/api-keys", method="POST",
                              data=json.dumps({"name": name[:120], "scopes": scopes}).encode("utf-8"),
-                             headers={"Authorization": "Bearer " + boot, "Content-Type": "application/json",
-                                      "Accept": "application/json"})
+                             headers=hdrs)
 waits = (5, 10, 15)
 doc = None
 for attempt in range(4):
@@ -1264,11 +1338,14 @@ for attempt in range(4):
             doc = json.load(resp)
         break
     except urllib.error.HTTPError as err:
-        detail = ""
+        raw_err = b""
         try:
-            detail = sanitize_body(err.read(512))
+            raw_err = err.read(512)
         except Exception:  # pylint: disable=broad-except
             pass
+        detail = sanitize_body(raw_err)
+        if err.code in (401, 403) and not id_tok and base.startswith("https://") and not is_caps_json_error(raw_err):
+            sys.exit(42)
         if err.code in (502, 503, 504) and attempt < 3:
             print("    warning: POST /v1/admin/api-keys returned HTTP %d (attempt %d/4); retrying in %ds..."
                   % (err.code, attempt + 1, waits[attempt]), file=sys.stderr)
@@ -1276,7 +1353,9 @@ for attempt in range(4):
             continue
         if err.code in (401, 403):
             extra = (": " + detail) if detail else ""
-            sys.exit("POST /v1/admin/api-keys returned HTTP %d (the bootstrap key needs the admin scope)%s" % (err.code, extra))
+            sys.exit("POST /v1/admin/api-keys returned HTTP %d (the bootstrap key needs the admin scope%s)%s"
+                     % (err.code, ", and the caller needs roles/run.invoker if Cloud Run invoker IAM is enforced"
+                        if id_tok else "", extra))
         extra = (": " + detail) if detail else ""
         sys.exit("POST /v1/admin/api-keys returned HTTP %d%s" % (err.code, extra))
     except Exception as err:  # pylint: disable=broad-except
@@ -1293,7 +1372,24 @@ fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
 with os.fdopen(fd, "w", encoding="utf-8") as fh:
     fh.write(key)
 PYISSUE
-      then
+      }
+      _issue_id_arg=""
+      if [[ "$CAPS_API_BASE_URL" == https://* && -s "$CAPS_ID_TOK_FILE" ]] \
+          && [[ "${ORGPOL_REQUIRE_INVOKER_IAM-0}" == "1" || -f "${CAPS_KEY_DIR}/use_id_token" ]]; then
+        _issue_id_arg="$CAPS_ID_TOK_FILE"
+      fi
+      _issue_rc=0
+      _caps_issue_key "$_issue_id_arg" || _issue_rc=$?
+      if [[ "$_issue_rc" == "42" ]]; then
+        if _caps_id_token_fetch 1; then
+          _issue_rc=0
+          _caps_issue_key "$CAPS_ID_TOK_FILE" || _issue_rc=$?
+          if [[ "$_issue_rc" == "0" ]]; then
+            (umask 077; : >"${CAPS_KEY_DIR}/use_id_token") 2>/dev/null || true
+          fi
+        fi
+      fi
+      if [[ "$_issue_rc" != "0" ]]; then
         rm -f "$CAPS_BOOT_FILE"
         die "could not issue a Caps API key at ${CAPS_API_BASE_URL} (see the reason above)"
       fi
@@ -1631,6 +1727,42 @@ write_build_config() {
   } >"$1"
 }
 
+BUILD_UPLOADED=0
+BUILD_BUCKET_GRANTED=0
+CAPS_BUILD_STAGED=0
+BUILD_CLEANUP_REGISTERED=0
+CB_DIR=""
+CAPS_BUILD_TMP=""
+
+cleanup_build_staging() {
+  if [[ "${BUILD_UPLOADED-0}" == "1" && -n "${SETTINGS_BUCKET-}" && -n "${PROJECT_ID-}" ]]; then
+    gcloud storage rm --recursive "gs://${SETTINGS_BUCKET}/_build/**" --project "$PROJECT_ID" >/dev/null 2>&1 || true
+    BUILD_UPLOADED=0
+  fi
+  if [[ "${CAPS_BUILD_STAGED-0}" == "1" && -n "${SETTINGS_BUCKET-}" && -n "${PROJECT_ID-}" ]]; then
+    gcloud storage rm --recursive "gs://${SETTINGS_BUCKET}/_build/caps-source" --project "$PROJECT_ID" >/dev/null 2>&1 || true
+    CAPS_BUILD_STAGED=0
+  fi
+  if [[ "${BUILD_BUCKET_GRANTED-0}" == "1" && -n "${SETTINGS_BUCKET-}" && -n "${BUILD_SA-}" ]]; then
+    gcloud storage buckets remove-iam-policy-binding "gs://${SETTINGS_BUCKET}" \
+      --member "serviceAccount:${BUILD_SA}" --role roles/storage.objectAdmin >/dev/null 2>&1 || true
+    BUILD_BUCKET_GRANTED=0
+  fi
+}
+
+cleanup_build_on_exit() {
+  cleanup_build_staging
+  if [[ -n "${CB_DIR-}" && -d "$CB_DIR" ]]; then rm -rf "$CB_DIR" 2>/dev/null || true; CB_DIR=""; fi
+  if [[ -n "${CAPS_BUILD_TMP-}" && -d "$CAPS_BUILD_TMP" ]]; then rm -rf "$CAPS_BUILD_TMP" 2>/dev/null || true; CAPS_BUILD_TMP=""; fi
+}
+
+register_build_cleanup() {
+  if [[ "$BUILD_CLEANUP_REGISTERED" != "1" ]]; then
+    guide_add_cleanup 'cleanup_build_on_exit'
+    BUILD_CLEANUP_REGISTERED=1
+  fi
+}
+
 # cloud_build SOURCE SCOPE: one Cloud Build run of the image (SOURCE git | upload; SCOPE regional | global | pool). Its
 # output goes to the terminal and to $BUILD_LOG. IAM/API propagation errors of fresh projects are retried; a VPC Service
 # Controls denial is not (the perimeter answers the same way every time) and sets BUILD_VPCSC=1.
@@ -1643,9 +1775,14 @@ cloud_build() {
   else
     args=("$ROOT" --gcs-source-staging-dir "gs://${SETTINGS_BUCKET}/_build/source")
     if [[ "$BUILD_UPLOADED" != "1" ]]; then
-      # The build service account reads the uploaded archive: bucket access only while builds run (removed below).
-      retry gcloud storage buckets add-iam-policy-binding "gs://${SETTINGS_BUCKET}" \
-        --member "serviceAccount:${BUILD_SA}" --role roles/storage.objectAdmin >/dev/null || true
+      register_build_cleanup
+      # The build service account reads the uploaded archive: bucket access only while builds run (removed below and on exit).
+      if retry gcloud storage buckets add-iam-policy-binding "gs://${SETTINGS_BUCKET}" \
+          --member "serviceAccount:${BUILD_SA}" --role roles/storage.objectAdmin >/dev/null; then
+        BUILD_BUCKET_GRANTED=1
+      else
+        warn "could not grant temporary roles/storage.objectAdmin on gs://${SETTINGS_BUCKET} to ${BUILD_SA}; Cloud Build upload may fail unless ${BUILD_SA} already has bucket access"
+      fi
       BUILD_UPLOADED=1
     fi
   fi
@@ -1806,10 +1943,8 @@ if [[ -z "$IMAGE" ]]; then
       fi
     fi
 
-    if [[ "$BUILD_UPLOADED" == "1" ]]; then
-      gcloud storage rm --recursive "gs://${SETTINGS_BUCKET}/_build/**" --project "$PROJECT_ID" >/dev/null 2>&1 || true
-      gcloud storage buckets remove-iam-policy-binding "gs://${SETTINGS_BUCKET}" \
-        --member "serviceAccount:${BUILD_SA}" --role roles/storage.objectAdmin >/dev/null 2>&1 || true
+    if [[ "$BUILD_UPLOADED" == "1" || "$BUILD_BUCKET_GRANTED" == "1" ]]; then
+      cleanup_build_staging
     fi
 
     # Tier 3 fallback: Cloud Shell and workstations with Docker build & push directly to Artifact Registry.
@@ -1882,7 +2017,8 @@ PYVER
   [[ "$need_upgrade" == "1" ]] || return 0
 
   local caps_region="" caps_img="" caps_tmp="" caps_cfg="" caps_src="" caps_repo="https://github.com/ldu1225/gcp-ai-usage-caps-api"
-  local caps_uploaded="0" build_ok="0" org_id="" caps_env="" new_code="" new_ver=""
+  local build_ok="0" org_id="" caps_env="" job_env="" new_code="" new_ver=""
+  local caps_svc_json="" cur_deny_attach="" job_json="" job_deny_attach="" deny_note=""
   # Supply chain: the upgrade builds ONE verified Caps API release, never a moving branch. The release tag and the
   # commit it must resolve to are pinned here (CAPS_UPGRADE_TAG / CAPS_UPGRADE_COMMIT at the top of this file); a tag
   # that was moved to another commit fails the build instead of deploying unreviewed code.
@@ -1899,11 +2035,39 @@ PYVER
       --format='value(region)' --limit=1 2>/dev/null | head -n 1 | tr -d '[:space:]' || true)"
   fi
   [[ -n "$caps_region" ]] || caps_region="$REGION"
-  if ! gcloud run services describe "$CAPS_API_SERVICE" --project "$PROJECT_ID" --region "$caps_region" >/dev/null 2>&1; then
+  if ! caps_svc_json="$(gcloud run services describe "$CAPS_API_SERVICE" --project "$PROJECT_ID" --region "$caps_region" --format=json 2>/dev/null)"; then
     return 0
   fi
+  _read_run_env_key() {
+    python3 -c '
+import json, sys
+target = sys.argv[1]
+try:
+    doc = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+if not isinstance(doc, dict):
+    sys.exit(0)
+tmpl = (doc.get("spec") or {}).get("template") or {}
+inner = (tmpl.get("spec") or {}).get("template")
+containers = ((inner if isinstance(inner, dict) else tmpl).get("spec") or {}).get("containers") or []
+if containers and isinstance(containers[0], dict):
+    for item in containers[0].get("env") or []:
+        if isinstance(item, dict) and item.get("name") == target:
+            val = str(item.get("value") or "").strip()
+            if val:
+                print(val)
+            break
+' "$1" 2>/dev/null || true
+  }
+  cur_deny_attach="$(_read_run_env_key DENY_ATTACHMENT <<<"$caps_svc_json")"
+  if [[ -n "$cur_deny_attach" ]]; then
+    deny_note="keeping DENY_ATTACHMENT=${cur_deny_attach}"
+  else
+    deny_note="DENY_ATTACHMENT=auto"
+  fi
 
-  info "Caps API ${CAPS_API_SERVICE} is running v${CAPS_HEALTH_VERSION} (< v${min_ver}); upgrading hub service & enforcer to release ${caps_tag} (org-scale protection + DENY_ATTACHMENT=auto + ${WORKSPACE_TIMEZONE})..."
+  info "Caps API ${CAPS_API_SERVICE} is running v${CAPS_HEALTH_VERSION} (< v${min_ver}); upgrading hub service & enforcer to release ${caps_tag} (org-scale protection + ${deny_note} + ${WORKSPACE_TIMEZONE})..."
   info "[한국어 안내] 허브의 Caps API(${CAPS_API_SERVICE})가 구버전(v${CAPS_HEALTH_VERSION})입니다. 대규모 조직(50~500개 프로젝트) 보호 및 한국시간(${WORKSPACE_TIMEZONE}) 적용을 위해 검증된 릴리스 ${caps_tag} 로 자동 업그레이드합니다."
   info "Caps API source: ${caps_repo} tag ${caps_tag}, commit ${caps_commit} (pinned; verified before the image is built) [한국어] 받는 소스: 릴리스 태그 ${caps_tag} (커밋 ${caps_commit:0:12}). 태그가 이 커밋이 아니면 빌드하지 않습니다. 끄려면 AUTO_UPGRADE_CAPS_API=false"
 
@@ -1912,24 +2076,55 @@ PYVER
     warn "could not create build service account ${BUILD_SA} for Caps API auto-upgrade; leaving existing ${CAPS_API_SERVICE} v${CAPS_HEALTH_VERSION} unchanged"
     return 1
   fi
-  gcloud iam service-accounts add-iam-policy-binding "$BUILD_SA" --project "$PROJECT_ID" \
-    --member "$CALLER_MEMBER" --role roles/iam.serviceAccountUser --condition=None --quiet >/dev/null 2>&1 || true
-  gcloud iam service-accounts add-iam-policy-binding "$BUILD_SA" --project "$PROJECT_ID" \
+  wait_for_sa "$BUILD_SA" "$PROJECT_ID"
+  retry_quiet gcloud iam service-accounts add-iam-policy-binding "$BUILD_SA" --project "$PROJECT_ID" \
+    --member "$CALLER_MEMBER" --role roles/iam.serviceAccountUser --condition=None --quiet >/dev/null \
+    || warn "could not grant roles/iam.serviceAccountUser on ${BUILD_SA} to ${CALLER_MEMBER} for Caps API auto-upgrade"
+  retry_quiet gcloud iam service-accounts add-iam-policy-binding "$BUILD_SA" --project "$PROJECT_ID" \
     --member "serviceAccount:${CB_SERVICE_AGENT}" --role roles/iam.serviceAccountTokenCreator \
-    --condition=None --quiet >/dev/null 2>&1 || true
+    --condition=None --quiet >/dev/null \
+    || warn "could not grant roles/iam.serviceAccountTokenCreator on ${BUILD_SA} to ${CB_SERVICE_AGENT} for Caps API auto-upgrade"
   if ! gcloud artifacts repositories describe "$AR_REPOSITORY" --location "$REGION" --project "$PROJECT_ID" >/dev/null 2>&1; then
     gcloud artifacts repositories create "$AR_REPOSITORY" --repository-format=docker --location "$REGION" \
-      --project "$PROJECT_ID" --description "AI Control Plane images" --quiet >/dev/null 2>&1 || true
+      --project "$PROJECT_ID" --description "AI Control Plane images" --quiet >/dev/null \
+      || warn "could not create Artifact Registry repository ${AR_REPOSITORY} in ${REGION} for Caps API auto-upgrade"
   fi
-  gcloud artifacts repositories add-iam-policy-binding "$AR_REPOSITORY" --location "$REGION" --project "$PROJECT_ID" \
-    --member "serviceAccount:${RUN_SERVICE_AGENT}" --role roles/artifactregistry.reader --quiet >/dev/null 2>&1 || true
-  gcloud artifacts repositories add-iam-policy-binding "$AR_REPOSITORY" --location "$REGION" --project "$PROJECT_ID" \
-    --member "serviceAccount:${BUILD_SA}" --role roles/artifactregistry.writer --quiet >/dev/null 2>&1 || true
-  grant_member "$PROJECT_ID" "serviceAccount:${BUILD_SA}" "roles/logging.logWriter" >/dev/null 2>&1 || true
+  retry_quiet gcloud artifacts repositories add-iam-policy-binding "$AR_REPOSITORY" --location "$REGION" --project "$PROJECT_ID" \
+    --member "serviceAccount:${RUN_SERVICE_AGENT}" --role roles/artifactregistry.reader --quiet >/dev/null \
+    || warn "could not grant roles/artifactregistry.reader on ${AR_REPOSITORY} to ${RUN_SERVICE_AGENT} for Caps API auto-upgrade"
+  retry_quiet gcloud artifacts repositories add-iam-policy-binding "$AR_REPOSITORY" --location "$REGION" --project "$PROJECT_ID" \
+    --member "serviceAccount:${BUILD_SA}" --role roles/artifactregistry.writer --quiet >/dev/null \
+    || _bind_project_role_retry "$PROJECT_ID" "serviceAccount:${BUILD_SA}" "roles/artifactregistry.writer" \
+    || warn "could not grant roles/artifactregistry.writer on ${AR_REPOSITORY} to ${BUILD_SA} for Caps API auto-upgrade"
+  _bind_project_role_retry "$PROJECT_ID" "serviceAccount:${BUILD_SA}" "roles/logging.logWriter" \
+    || warn "could not grant roles/logging.logWriter on ${PROJECT_ID} to ${BUILD_SA} for Caps API auto-upgrade"
 
   caps_img="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPOSITORY}/${CAPS_API_SERVICE}:${caps_tag}-$(date -u +%Y%m%d-%H%M%S)"
   caps_tmp="$(mktemp -d)"
+  CAPS_BUILD_TMP="$caps_tmp"
+  register_build_cleanup
   caps_cfg="${caps_tmp}/cloudbuild-caps.yaml"
+
+  _caps_builds_submit() {
+    local out="${caps_tmp}/attempt.log" attempt wait_s
+    local -a waits=(15 20 30)
+    for attempt in 1 2 3 4; do
+      if gcloud builds submit "$@" 2>&1 | tee "$out"; then
+        return 0
+      fi
+      if is_vpcsc_denial "$out"; then
+        return 1
+      fi
+      if [[ $attempt -lt 4 ]] && grep -Eiq 'PERMISSION_DENIED|AccessDenied|denied|unauthorized|403|NOT_FOUND|does not exist|serviceAccount|actAs|propagation|UNAVAILABLE|DEADLINE_EXCEEDED' "$out"; then
+        wait_s="${waits[$((attempt - 1))]}"
+        warn "Caps API Cloud Build attempt ${attempt}/4 hit IAM/API propagation; retrying in ${wait_s}s..."
+        _retry_sleep "$wait_s"
+      else
+        return 1
+      fi
+    done
+    return 1
+  }
 
   if [[ -n "$CLOUD_BUILD_WORKER_POOL" ]]; then
     # Private pool inside VPC-SC: download source in Cloud Shell and stage in the hub settings bucket.
@@ -1954,14 +2149,22 @@ serviceAccount: 'projects/${PROJECT_ID}/serviceAccounts/${BUILD_SA}'
 options:
   logging: CLOUD_LOGGING_ONLY
 YAML
-      retry gcloud storage buckets add-iam-policy-binding "gs://${SETTINGS_BUCKET}" \
-        --member "serviceAccount:${BUILD_SA}" --role roles/storage.objectAdmin >/dev/null 2>&1 || true
-      caps_uploaded="1"
-      if gcloud builds submit "$caps_src" --project "$PROJECT_ID" --region "$POOL_REGION" \
-          --worker-pool "$CLOUD_BUILD_WORKER_POOL" \
-          --gcs-source-staging-dir "gs://${SETTINGS_BUCKET}/_build/caps-source" \
-          --config "$caps_cfg" --quiet; then
-        build_ok="1"
+      register_build_cleanup
+      if retry gcloud storage buckets add-iam-policy-binding "gs://${SETTINGS_BUCKET}" \
+          --member "serviceAccount:${BUILD_SA}" --role roles/storage.objectAdmin >/dev/null; then
+        BUILD_BUCKET_GRANTED=1
+      else
+        warn "could not grant temporary roles/storage.objectAdmin on gs://${SETTINGS_BUCKET} to ${BUILD_SA} for Caps API auto-upgrade; trying Git-source build instead"
+        caps_src=""
+      fi
+      if [[ -n "$caps_src" ]]; then
+        CAPS_BUILD_STAGED=1
+        if _caps_builds_submit "$caps_src" --project "$PROJECT_ID" --region "$POOL_REGION" \
+            --worker-pool "$CLOUD_BUILD_WORKER_POOL" \
+            --gcs-source-staging-dir "gs://${SETTINGS_BUCKET}/_build/caps-source" \
+            --config "$caps_cfg" --quiet; then
+          build_ok="1"
+        fi
       fi
     fi
   fi
@@ -1990,16 +2193,14 @@ YAML
     else
       git_args+=(--region "$REGION")
     fi
-    if gcloud builds submit "${git_args[@]}"; then
+    if _caps_builds_submit "${git_args[@]}"; then
       build_ok="1"
     fi
   fi
 
-  if [[ "$caps_uploaded" == "1" ]]; then
-    gcloud storage buckets remove-iam-policy-binding "gs://${SETTINGS_BUCKET}" \
-      --member "serviceAccount:${BUILD_SA}" --role roles/storage.objectAdmin >/dev/null 2>&1 || true
-  fi
+  cleanup_build_staging
   rm -rf "$caps_tmp"
+  CAPS_BUILD_TMP=""
 
   if [[ "$build_ok" != "1" ]]; then
     warn "could not build the Caps API ${caps_tag} image; leaving existing ${CAPS_API_SERVICE} v${CAPS_HEALTH_VERSION} unchanged [한국어] Caps API ${caps_tag} 이미지를 빌드하지 못해 기존 버전을 그대로 둡니다. 직접 올리려면 Caps API 저장소의 설치 명령을 CAPS_API_REF=${caps_tag} 로 다시 실행하세요."
@@ -2008,7 +2209,15 @@ YAML
 
   org_id="$(gcloud projects get-ancestors "$PROJECT_ID" --format='value(id,type)' 2>/dev/null \
     | awk '$2=="organization"{print $1; exit}' | tr -d '[:space:]' || true)"
-  caps_env="^|^DENY_ATTACHMENT=auto|WORKSPACE_TIMEZONE=${WORKSPACE_TIMEZONE}"
+  [[ "$WORKSPACE_TIMEZONE" =~ ^[A-Za-z_]+(/[A-Za-z0-9_+-]+)*$ ]] || {
+    warn "invalid WORKSPACE_TIMEZONE for Caps API auto-upgrade; leaving existing ${CAPS_API_SERVICE} v${CAPS_HEALTH_VERSION} unchanged"
+    return 1
+  }
+  if [[ -z "$cur_deny_attach" ]]; then
+    caps_env="^|^DENY_ATTACHMENT=auto|WORKSPACE_TIMEZONE=${WORKSPACE_TIMEZONE}"
+  else
+    caps_env="^|^WORKSPACE_TIMEZONE=${WORKSPACE_TIMEZONE}"
+  fi
   [[ "$org_id" =~ ^[0-9]+$ ]] && caps_env="${caps_env}|ORG_ID=${org_id}"
 
   if ! gcloud run services update "$CAPS_API_SERVICE" --project "$PROJECT_ID" --region "$caps_region" \
@@ -2016,9 +2225,16 @@ YAML
     warn "failed to update Cloud Run service ${CAPS_API_SERVICE} to ${caps_img}"
     return 1
   fi
-  if gcloud run jobs describe "${CAPS_API_SERVICE}-enforcer" --project "$PROJECT_ID" --region "$caps_region" >/dev/null 2>&1; then
+  if job_json="$(gcloud run jobs describe "${CAPS_API_SERVICE}-enforcer" --project "$PROJECT_ID" --region "$caps_region" --format=json 2>/dev/null)"; then
+    job_deny_attach="$(_read_run_env_key DENY_ATTACHMENT <<<"$job_json")"
+    if [[ -z "$job_deny_attach" ]]; then
+      job_env="^|^DENY_ATTACHMENT=auto|WORKSPACE_TIMEZONE=${WORKSPACE_TIMEZONE}"
+    else
+      job_env="^|^WORKSPACE_TIMEZONE=${WORKSPACE_TIMEZONE}"
+    fi
+    [[ "$org_id" =~ ^[0-9]+$ ]] && job_env="${job_env}|ORG_ID=${org_id}"
     gcloud run jobs update "${CAPS_API_SERVICE}-enforcer" --project "$PROJECT_ID" --region "$caps_region" \
-      --image "$caps_img" --update-env-vars "$caps_env" --quiet \
+      --image "$caps_img" --update-env-vars "$job_env" --quiet \
       || warn "failed to update Cloud Run job ${CAPS_API_SERVICE}-enforcer to ${caps_img}"
   fi
 
@@ -2036,7 +2252,7 @@ PYVER2
     CAPS_HEALTH_VERSION="${new_ver:-$caps_ver}"
     CAPS_HEALTH_TIMEZONE="$WORKSPACE_TIMEZONE"
     CAPS_UPGRADED_THIS_RUN=1
-    info "Caps API upgraded automatically: ${CAPS_API_SERVICE} v${CAPS_HEALTH_VERSION} (DENY_ATTACHMENT=auto, WORKSPACE_TIMEZONE=${WORKSPACE_TIMEZONE}${org_id:+, ORG_ID=${org_id}})"
+    info "Caps API upgraded automatically: ${CAPS_API_SERVICE} v${CAPS_HEALTH_VERSION} (${deny_note}, WORKSPACE_TIMEZONE=${WORKSPACE_TIMEZONE}${org_id:+, ORG_ID=${org_id}})"
   else
     warn "Caps API upgrade finished but GET /v1/health returned HTTP ${new_code}; continuing dashboard deployment"
   fi
@@ -2368,11 +2584,39 @@ fi
 # ------------------------------------------------------------------------------- 7. deploy
 log "7/8 Deploying Cloud Run"
 DEPLOY_START_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-ENV_VARS="^##^PROJECT_ID=${PROJECT_ID}##AUDIT_PROJECT=${AUDIT_PROJECT:-$PROJECT_ID}##AUDIT_DATASET_ID=${AUDIT_DATASET}##WORKSPACE_TIMEZONE=${WORKSPACE_TIMEZONE}"
-ENV_VARS+="##ORGANIZATION_NAME=${ORGANIZATION_NAME}##DEFAULT_LOCALE=${DEFAULT_LOCALE}##ADMIN_EMAILS=${ADMIN_EMAILS}"
-ENV_VARS+="##SETTINGS_BUCKET=${SETTINGS_BUCKET}##DISCOVERY_ENGINE_LOCATIONS=${DISCOVERY_ENGINE_LOCATIONS}"
-ENV_VARS+="##AGENT_ENGINE_REGIONS=${AGENT_ENGINE_REGIONS}"
-add_env() { [[ -n "$2" ]] && ENV_VARS+="##$1=$2"; return 0; }
+# validate_env_kv KEY VALUE: rejects the ^##^ --set-env-vars delimiter, CR/LF newlines, and invalid variable names
+# (never prints VALUE so secret-bearing fields such as OAUTH_CONNECT_SECRET cannot leak).
+validate_env_kv() {
+  local key="$1" val="${2-}"
+  [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || die "invalid environment variable name: ${key}"
+  [[ "$key" != *"##"* && "$val" != *"##"* ]] \
+    || die "environment variable ${key} contains '##', which conflicts with the Cloud Run --set-env-vars delimiter (^##^)"
+  [[ "$key" != *$'\n'* && "$key" != *$'\r'* && "$val" != *$'\n'* && "$val" != *$'\r'* ]] \
+    || die "environment variable ${key} contains a newline, which is not supported in --set-env-vars"
+}
+ENV_VARS="^##^"
+_ENV_FIRST=1
+add_env_required() {
+  validate_env_kv "$1" "${2-}"
+  if [[ "$_ENV_FIRST" == "1" ]]; then ENV_VARS+="$1=${2-}"; _ENV_FIRST=0; else ENV_VARS+="##$1=${2-}"; fi
+  return 0
+}
+add_env() {
+  validate_env_kv "$1" "${2-}"
+  [[ -n "${2-}" ]] || return 0
+  if [[ "$_ENV_FIRST" == "1" ]]; then ENV_VARS+="$1=$2"; _ENV_FIRST=0; else ENV_VARS+="##$1=$2"; fi
+  return 0
+}
+add_env_required PROJECT_ID "$PROJECT_ID"
+add_env_required AUDIT_PROJECT "${AUDIT_PROJECT:-$PROJECT_ID}"
+add_env_required AUDIT_DATASET_ID "$AUDIT_DATASET"
+add_env_required WORKSPACE_TIMEZONE "$WORKSPACE_TIMEZONE"
+add_env_required ORGANIZATION_NAME "$ORGANIZATION_NAME"
+add_env_required DEFAULT_LOCALE "$DEFAULT_LOCALE"
+add_env_required ADMIN_EMAILS "$ADMIN_EMAILS"
+add_env_required SETTINGS_BUCKET "$SETTINGS_BUCKET"
+add_env_required DISCOVERY_ENGINE_LOCATIONS "$DISCOVERY_ENGINE_LOCATIONS"
+add_env_required AGENT_ENGINE_REGIONS "$AGENT_ENGINE_REGIONS"
 add_env PRODUCT_NAME "$PRODUCT_NAME"
 add_env DISABLED_MODULES "$DISABLED_MODULES"
 add_env SCAN_PROJECTS "$NORMALIZED_SCAN_PROJECTS"
@@ -2418,7 +2662,7 @@ if [[ "$EXISTING_IN_REGION" == "1" ]]; then
   _kept=()
   _dropped=()
   for _pair in ${EXISTING_EXTRA_ENV[@]+"${EXISTING_EXTRA_ENV[@]}"}; do
-    if [[ "$_pair" == *"##"* ]]; then
+    if [[ "$_pair" == *"##"* || "$_pair" == *$'\n'* || "$_pair" == *$'\r'* ]]; then
       _dropped+=("${_pair%%=*}")
     else
       ENV_VARS+="##${_pair}"
@@ -2612,8 +2856,29 @@ deploy_main_resilient() {
   [[ "$iap_ok" == "1" ]] || die "Cloud Run deployment failed under all access modes for ${PROJECT_ID}"
   retry gcloud run services add-iam-policy-binding "$SERVICE_NAME" --project "$PROJECT_ID" --region "$REGION" \
     --member "serviceAccount:${IAP_AGENT}" --role roles/run.invoker --condition=None >/dev/null
+  local _fb_custom_ok=0
+  if [[ -n "$IAP_OAUTH_CLIENT_JSON" ]]; then
+    if configure_iap_custom_oauth "$PROJECT_ID" "$REGION" "$SERVICE_NAME" "$IAP_OAUTH_CLIENT_JSON"; then
+      _fb_custom_ok=1
+    fi
+  fi
   configure_iap_access "$PROJECT_ID" "$PROJECT_NUMBER" "$REGION" "$SERVICE_NAME" gate "$IAP_MEMBERS"
+  if [[ "$_fb_custom_ok" == "1" ]]; then
+    IAP_OAUTH_CLIENT="custom"
+    run gcloud run services update "$SERVICE_NAME" --project "$PROJECT_ID" --region "$REGION" \
+      --update-env-vars "IAP_OAUTH_CLIENT=custom" --quiet \
+      || warn "could not set IAP_OAUTH_CLIENT=custom on ${SERVICE_NAME}; run: gcloud run services update ${SERVICE_NAME} --project ${PROJECT_ID} --region ${REGION} --update-env-vars IAP_OAUTH_CLIENT=custom"
+  fi
   grant_iap_admin_on_service "$SERVICE_NAME"
+  if [[ "${BRIDGE_READY-0}" == "1" ]] \
+      || { [[ "$ACCESS_MODE" == "google" ]] && gcloud run services describe "$BRIDGE_NAME" --project "$PROJECT_ID" --region "$REGION" >/dev/null 2>&1; }; then
+    if gcloud run services delete "$BRIDGE_NAME" --project "$PROJECT_ID" --region "$REGION" --quiet >/dev/null 2>&1; then
+      info "removed orphaned sign-in bridge ${BRIDGE_NAME} (dashboard now runs directly behind IAP)"
+    else
+      warn "could not remove unused sign-in bridge ${BRIDGE_NAME}; delete it manually: gcloud run services delete ${BRIDGE_NAME} --project ${PROJECT_ID} --region ${REGION} --quiet"
+    fi
+    BRIDGE_READY=0
+  fi
   EFFECTIVE_ACCESS_MODE="iap"
   IAP_FALLBACK=1
 }
@@ -2622,10 +2887,14 @@ BRIDGE_READY=0
 case "$ACCESS_MODE" in
   google)
     info "sign-in bridge ${BRIDGE_NAME} (IAP signs users in with Google; the dashboard approves accounts)"
+    validate_env_kv IAP_AUDIENCE "/projects/${PROJECT_NUMBER}/locations/${REGION}/services/${BRIDGE_NAME}"
+    validate_env_kv BRIDGE_RETURN_URL "$BASE_URL"
+    validate_env_kv ORGANIZATION_NAME "$ORGANIZATION_NAME"
+    BRIDGE_ENV="^##^AUTH_MODE=iap##IAP_AUDIENCE=/projects/${PROJECT_NUMBER}/locations/${REGION}/services/${BRIDGE_NAME}##BRIDGE_RETURN_URL=${BASE_URL}##ORGANIZATION_NAME=${ORGANIZATION_NAME}"
     if [[ "$DRY_RUN" == "1" ]]; then
       run gcloud run deploy "$BRIDGE_NAME" "${COMMON[@]}" ${BRIDGE_NET_ARGS[@]+"${BRIDGE_NET_ARGS[@]}"} --service-account "$BRIDGE_SA" --no-allow-unauthenticated --iap \
         --memory 512Mi --cpu 1 --max-instances 3 --timeout 60 \
-        --set-env-vars "^##^AUTH_MODE=iap##IAP_AUDIENCE=/projects/${PROJECT_NUMBER}/locations/${REGION}/services/${BRIDGE_NAME}##BRIDGE_RETURN_URL=${BASE_URL}##ORGANIZATION_NAME=${ORGANIZATION_NAME}" \
+        --set-env-vars "$BRIDGE_ENV" \
         --set-secrets "$SECRETS"
       BRIDGE_READY=1
     else
@@ -2633,7 +2902,7 @@ case "$ACCESS_MODE" in
       for bridge_attempt in 1 2 3; do
         if run_gcloud_deploy_with_nic_retry "$BRIDGE_LOG" "$BRIDGE_NAME" "${COMMON[@]}" ${BRIDGE_NET_ARGS[@]+"${BRIDGE_NET_ARGS[@]}"} --service-account "$BRIDGE_SA" --no-allow-unauthenticated --iap \
             --memory 512Mi --cpu 1 --max-instances 3 --timeout 60 \
-            --set-env-vars "^##^AUTH_MODE=iap##IAP_AUDIENCE=/projects/${PROJECT_NUMBER}/locations/${REGION}/services/${BRIDGE_NAME}##BRIDGE_RETURN_URL=${BASE_URL}##ORGANIZATION_NAME=${ORGANIZATION_NAME}" \
+            --set-env-vars "$BRIDGE_ENV" \
             --set-secrets "$SECRETS"; then
           BRIDGE_READY=1
           break
@@ -2761,7 +3030,7 @@ if [[ "$MAINTENANCE_SCHEDULE" != "off" && "$EFFECTIVE_ACCESS_MODE" != "iap" ]]; 
     MAINT_ARGS=(--project "$PROJECT_ID" --location "$REGION" --schedule "$MAINTENANCE_SCHEDULE"
       --time-zone "Etc/UTC" --uri "$MAINT_URL" --http-method POST --message-body '{}'
       --oidc-service-account-email "$SA_EMAIL" --oidc-token-audience "$MAINT_URL"
-      --attempt-deadline 600s --max-retry-attempts 1 --quiet)
+      --attempt-deadline 300s --max-retry-attempts 1 --quiet)
     gcloud run services add-iam-policy-binding "$SERVICE_NAME" --project "$PROJECT_ID" --region "$REGION" \
       --member "serviceAccount:${SA_EMAIL}" --role roles/run.invoker --condition=None --quiet >/dev/null 2>&1 || true
     if gcloud scheduler jobs describe "$MAINT_JOB" --project "$PROJECT_ID" --location "$REGION" >/dev/null 2>&1; then

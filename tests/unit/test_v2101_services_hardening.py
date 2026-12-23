@@ -383,10 +383,13 @@ class ModelsHardeningTest(unittest.TestCase):
             with mock.patch.object(mgr, "record_models", side_effect=AssertionError("must not mutate")):
                 enabled, _ = models.model_flags(ctx, ["gemini-2.5-flash"])
             self.assertEqual(enabled, {"gemini-2.5-flash": True})
-        # Admin can record.
+        # Admin GET (default record=False) must NOT mutate settings (DEF-F-05).
         admin_ctx = support.FakeCtx(settings=mgr.snapshot()[0], role="admin")
         admin_ctx.app.settings = mgr
-        models.model_flags(admin_ctx, ["gemini-2.5-flash"])
+        with mock.patch.object(mgr, "record_models", side_effect=AssertionError("must not mutate on GET")):
+            models.model_flags(admin_ctx, ["gemini-2.5-flash"])
+        # Explicit record=True allows admin (still blocked for viewer/guest above).
+        models.model_flags(admin_ctx, ["gemini-2.5-flash"], record=True)
         known = mgr.snapshot()[0]["model_catalog"]["known_models"]
         self.assertTrue(any(e.get("key") == "gemini-2.5-flash" for e in known))
 

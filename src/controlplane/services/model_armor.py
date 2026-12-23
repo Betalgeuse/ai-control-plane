@@ -11,8 +11,8 @@ from ..gcp import GcpError
 from ..httpkit import ApiError
 from ..schema import expr, quote_ident
 from ..security import uid_for
-from .base import (ARMOR_OPS, GE_ACTIVITY, bucket_or_sentinel, bucket_values, iso, period_sql, range_params,
-                   ratio, split_rollup, to_int)
+from .base import (ARMOR_OPS, GE_ACTIVITY, bucket_or_sentinel, bucket_values, human_sql, iso, period_sql,
+                   range_params, ratio, split_rollup, to_int)
 from .gemini_enterprise import act_ctes
 
 E = "jsonpayload_v1_sanitizeoperationlogentry"
@@ -185,8 +185,9 @@ def summary(ctx):
         # People only: blocks in automatic runs (session summaries, scheduled runs) are reported separately.
         ctes, _ = armor_ctes(src, start_param="start_ts")
         sql = ("WITH %s\nSELECT email, COUNT(*) AS blocked, MAX(ts) AS last_blocked FROM ops_attr "
-               "WHERE blocked AND origin = 'user' AND email IS NOT NULL GROUP BY email "
-               "ORDER BY blocked DESC, email LIMIT 15" % ",\n".join(ctes + attr + [attributed_ops_cte()]))
+               "WHERE blocked AND origin = 'user' AND email IS NOT NULL AND %s GROUP BY email "
+               "ORDER BY blocked DESC, email LIMIT 15"
+               % (",\n".join(ctes + attr + [attributed_ops_cte()]), human_sql("email")))
         return ctx.query(sql, armor_params(rng, with_prev=False), "model_armor")
 
     def by_origin():
@@ -217,11 +218,14 @@ def summary(ctx):
             "searchResultBlocks": to_int(cur.get("search_result_blocks")) if kpi["caps"]["verdict"] else None,
             "blockedByOrigin": None,
         }
-        allowed = [o - b for o, b in zip(bucket_values(rng, kpi["buckets"], "ops"),
-                                         bucket_values(rng, kpi["buckets"], "blocked"))]
-        out["trend"] = timeutil.timeline(rng, [
-            timeutil.series("allowed", "Allowed", allowed),
-            timeutil.series("blocked", "Blocked", bucket_values(rng, kpi["buckets"], "blocked"))])
+        if kpi["caps"]["verdict"]:
+            allowed = [o - b for o, b in zip(bucket_values(rng, kpi["buckets"], "ops"),
+                                             bucket_values(rng, kpi["buckets"], "blocked"))]
+            out["trend"] = timeutil.timeline(rng, [
+                timeutil.series("allowed", "Allowed", allowed),
+                timeutil.series("blocked", "Blocked", bucket_values(rng, kpi["buckets"], "blocked"))])
+        else:
+            out["trend"] = None
         out["filters"] = [{"key": k, "name": n, "matches": to_int(cur.get("f_%s" % k))} for k, n, _ in FILTERS]
     else:
         ctx.warn_error(src.label, kpi, "Model Armor logs")

@@ -36,11 +36,11 @@ export INSTALL_GUIDE_REPORT_DIR="${INSTALL_GUIDE_REPORT_DIR:-$PWD}"
 
 REPO_URL="${ACP_REPO_URL:-https://github.com/ldu1225/ai-control-plane.git}"
 INSTALL_DIR="${ACP_INSTALL_DIR:-$HOME/ai-control-plane}"
-# Branch or release tag to install. Production installs pin a release, for example ACP_REF=v2.7.4 (the install report
+# Branch or release tag to install. Production installs pin a release, for example ACP_REF=v2.11.1 (the install report
 # prints its follow-up commands with the release of the checkout it ran from). Default: main.
 REPO_REF="${ACP_REF:-main}"
 [[ "$REPO_REF" =~ ^[A-Za-z0-9._/-]{1,80}$ && "$REPO_REF" != -* ]] || {
-  echo "error: ACP_REF must be a branch or tag name such as v2.7.4 (got '${REPO_REF}') [한국어] ACP_REF 는 브랜치나 릴리스 태그 이름이어야 합니다(예: v2.7.4)." >&2
+  echo "error: ACP_REF must be a branch or tag name such as v2.11.1 (got '${REPO_REF}') [한국어] ACP_REF 는 브랜치나 릴리스 태그 이름이어야 합니다(예: v2.11.1)." >&2
   exit 1
 }
 export ACP_REF="$REPO_REF"

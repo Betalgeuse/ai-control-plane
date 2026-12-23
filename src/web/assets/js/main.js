@@ -18,6 +18,7 @@ import { applyAccent, brandMark as brandMarkFor, accountAvatar } from './core/br
 import { widgetBoard } from './core/widgets.js';
 import './core/motion.js';
 import { openAccessDrawer, openChangePasswordDialog } from './pages/settings.js';
+import { postConfirmed } from './pages/_accounts.js';
 
 export const ROUTES = [
   { path: 'overview', label: 'Overview', icon: 'grid', module: 'overview', group: null, range: true, load: () => import('./pages/overview.js') },
@@ -228,7 +229,7 @@ function buildShell() {
         icon('search', { size: 14 }), h('span', null, `${t('Search')}\u2026`), h('kbd', null, mac ? '\u2318K' : 'Ctrl K')),
       searchBtn,
       shell.healthBtn,
-      h('button', { type: 'button', class: 'avatar-btn', onclick: (e) => openUserMenu(e.currentTarget), 'aria-label': t('Account menu'), 'aria-haspopup': 'dialog' },
+      shell.avatarBtn = h('button', { type: 'button', class: 'avatar-btn', onclick: (e) => openUserMenu(e.currentTarget), 'aria-label': t('Account menu'), 'aria-haspopup': 'dialog' },
         accountAvatar(displaySession()))));
   shell.banners = h('div', { class: 'banner-region' });
   shell.content = h('main', { class: 'content', id: 'main', tabindex: '-1' });
@@ -718,7 +719,8 @@ function openCapsTimezoneModal({ auto = false } = {}) {
     setBusy(syncBtn, true, t('Syncing'));
     wsBtn.disabled = true;
     try {
-      const res = await api.post('/api/v1/system/caps-timezone', { timezone: wsTz });
+      const res = await postConfirmed('/api/v1/system/caps-timezone', { timezone: wsTz });
+      if (!res) return;
       const data = (res && res.data) || {};
       if (data.capsApi && store.boot) store.boot.capsApi = data.capsApi;
       if (data.synced) {
@@ -736,6 +738,18 @@ function openCapsTimezoneModal({ auto = false } = {}) {
         renderFallback(data.command || '');
       }
     } catch (err) {
+      if (err && err.details && err.details.code === 'policy_revision_mismatch') {
+        toast({
+          title: t('Policy changed during sync'),
+          text: errorText(err),
+          tone: 'warning',
+          timeout: 12000,
+        });
+        modal.close('stale');
+        await reloadBootstrap().catch(() => {});
+        renderBanners();
+        return;
+      }
       toast({ title: t('Update failed'), text: errorText(err), tone: 'danger' });
     } finally {
       setBusy(syncBtn, false);
@@ -1193,21 +1207,36 @@ function applyBootPatch(patch) {
   if (patch.branding) applyAccent(patch.branding.accentColor);
   if (patch.workspace && patch.workspace.timezone) setTimezone(patch.workspace.timezone);
   if (patch.workspace && patch.workspace.today) syncRangeToToday();
-  buildShell();
-  renderNav();
-  if (current.route) { renderCrumbs(current.route); updateRangeControl(); }
+  if (!shell.main || !shell.content || !shell.topbar || !shell.sidebar) {
+    buildShell();
+  } else {
+    // Update shell chrome in place so existing page content, scroll offset and open modals stay intact.
+    app.className = ['app', store.sidebarCollapsed ? 'sidebar-collapsed' : '', app.classList.contains('mobile-nav-open') ? 'mobile-nav-open' : ''].filter(Boolean).join(' ');
+    renderWorkspaceChip();
+    renderNav();
+    renderBanners();
+    updateHealthButton();
+    if (shell.avatarBtn) mount(shell.avatarBtn, accountAvatar(displaySession()));
+  }
+  if (current.route) {
+    renderCrumbs(current.route);
+    updateRangeControl();
+    document.title = `${t(current.route.label)} \u00b7 ${productName()}`;
+  }
 }
 
 export function reloadBootstrap() {
   return api.get('/api/v1/bootstrap').then((res) => {
-    if (res && res.data && res.data.session && res.data.session.mustChangePassword) {
+    const data = res && res.data;
+    if (!data) return null;
+    if (data.session && data.session.mustChangePassword) {
       goToPasswordChange();
-      return res.data;
+      return data;
     }
-    setCsrfToken(res.data.session && res.data.session.csrfToken);
-    store.boot = res.data;
-    applyBootPatch(res.data);
-    return res.data;
+    setCsrfToken(data.session && data.session.csrfToken);
+    store.boot = data;
+    applyBootPatch(data);
+    return data;
   });
 }
 

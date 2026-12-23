@@ -23,7 +23,8 @@ Idempotent: a call whose result is already in place is skipped. The default is a
 
 Usage:
   scripts/migrate_acp_to_caps.py --settings gs://BUCKET/control-plane/settings.json [--budgets PATH|gs://...]
-                                 [--apply] [--apply-policy] [--cost-fx RATE] [--json]
+                                 [--apply] [--apply-policy] [--confirm-service-account-impact]
+                                 [--cost-fx RATE] [--json]
 Exit codes: 0 = done (or planned), 1 = a Caps call failed, 2 = invalid input.
 """
 
@@ -158,7 +159,7 @@ def _same_rule(rule, body):
 
 
 def build_plan(settings_doc, budgets_doc, caps_policy, caps_rows, caps_projects, *, apply_policy=False,
-               cost_fx=None, now=None):
+               cost_fx=None, confirm_service_account_impact=False, now=None):
     """The migration plan: {"steps": [...], "skipped": [...], "notes": [...], "policy": {...}}. caps_rows is
     {email: Caps UserCap row}; caps_projects {project: configured record}."""
     now = now or dt.datetime.now(dt.timezone.utc)
@@ -217,13 +218,24 @@ def build_plan(settings_doc, budgets_doc, caps_policy, caps_rows, caps_projects,
                 if item.get("requestCap") is not None:
                     body["request_cap"] = int(item["requestCap"])
                 if item.get("costCap") is not None:
+                    if isinstance(item["costCap"], bool):
+                        raise InputError("costCap for %s must be a finite non-negative number." % email)
+                    try:
+                        raw_cost = float(item["costCap"])
+                    except (TypeError, ValueError):
+                        raise InputError("costCap for %s must be a finite non-negative number." % email)
+                    if not math.isfinite(raw_cost) or raw_cost < 0:
+                        raise InputError("costCap for %s must be a finite non-negative number." % email)
                     if not acp_currency or acp_currency == caps_currency:
-                        body["cost_cap"] = float(item["costCap"])
+                        body["cost_cap"] = raw_cost
                     elif cost_fx is not None:
                         fx = float(cost_fx)
                         if not math.isfinite(fx) or fx <= 0:
                             raise InputError("--cost-fx must be a finite positive number.")
-                        body["cost_cap"] = round(float(item["costCap"]) / fx, 6)
+                        converted = round(raw_cost / fx, 6)
+                        if not math.isfinite(converted):
+                            raise InputError("Converted costCap for %s must be finite." % email)
+                        body["cost_cap"] = converted
                     else:
                         warning = ("cost cap %s %s left out: the Caps currency is %s; pass --cost-fx (%s per %s)"
                                    % (item["costCap"], acp_currency, caps_currency, acp_currency, caps_currency))
@@ -308,6 +320,10 @@ def build_plan(settings_doc, budgets_doc, caps_policy, caps_rows, caps_projects,
         notes.append("the control plane's deny policy %s is recorded at %d attachment point(s): remove it with "
                      "scripts/acp_freeze_enforcement.sh --delete after the blocks above exist in the Caps API"
                      % (deny.get("policyId") or "ai-control-plane-caps", len(attachments)))
+    if confirm_service_account_impact:
+        for step in steps:
+            if isinstance(step.get("body"), dict):
+                step["body"] = dict(step["body"], confirm_service_account_impact=True)
     return {"steps": steps, "skipped": skipped, "notes": notes,
             "policy": {"acpCurrency": acp_currency or None, "capsCurrency": caps_currency, "differs": sorted(diff)}}
 
@@ -337,15 +353,35 @@ def caps_state(client):
     return policy, rows, projects
 
 
-def apply_plan(client, plan, out=sys.stdout):
+def apply_plan(client, plan, out=sys.stdout, *, confirm_service_account_impact=False):
     """Sends every step (in order; stops at the first failure). Returns the number of failed steps (0 or 1)."""
     for i, step in enumerate(plan["steps"], 1):
+        body = step.get("body")
+        if confirm_service_account_impact and isinstance(body, dict) and not body.get("confirm_service_account_impact"):
+            body = dict(body, confirm_service_account_impact=True)
         try:
-            _, request_id = client.write_ex(step["method"], step["path"], step["body"])
+            _, request_id = client.write_ex(step["method"], step["path"], body)
         except CapsApiError as err:
-            print("FAILED %d/%d %s %s: HTTP %s %s (request %s)" % (i, len(plan["steps"]), step["method"],
-                                                                    step["path"], err.status, err.message,
-                                                                    err.request_id or "-"), file=out)
+            if (err.status == 409 and err.code == "service_account_confirmation_required"
+                    and confirm_service_account_impact
+                    and not (isinstance(body, dict) and body.get("confirm_service_account_impact") is True)):
+                retry_body = dict(body, confirm_service_account_impact=True) if isinstance(body, dict) else {
+                    "confirm_service_account_impact": True
+                }
+                try:
+                    _, request_id = client.write_ex(step["method"], step["path"], retry_body)
+                except CapsApiError as retry_err:
+                    err = retry_err
+                else:
+                    print("applied %d/%d %s %s (request %s)" % (i, len(plan["steps"]), step["method"], step["path"],
+                                                               request_id or "-"), file=out)
+                    continue
+            hint = ""
+            if err.status == 409 and err.code == "service_account_confirmation_required" and not confirm_service_account_impact:
+                hint = " (re-run with --confirm-service-account-impact after verifying affected service accounts)"
+            print("FAILED %d/%d %s %s: HTTP %s %s (request %s)%s" % (i, len(plan["steps"]), step["method"],
+                                                                      step["path"], err.status, err.message,
+                                                                      err.request_id or "-", hint), file=out)
             return 1
         print("applied %d/%d %s %s (request %s)" % (i, len(plan["steps"]), step["method"], step["path"],
                                                    request_id or "-"), file=out)
@@ -374,6 +410,9 @@ def main(argv=None, environ=None, gcs_reader=None, client_factory=None, out=sys.
     mode.add_argument("--dry-run", action="store_true", help="print the plan only (the default)")
     mode.add_argument("--apply", action="store_true", help="send the plan to the Caps API")
     parser.add_argument("--apply-policy", action="store_true", help="also overwrite the Caps policy")
+    parser.add_argument("--confirm-service-account-impact", action="store_true",
+                        help="send confirm_service_account_impact=true for rules/blocks that can affect service "
+                             "accounts (resolves HTTP 409 service_account_confirmation_required)")
     parser.add_argument("--cost-fx", type=float, help="control plane currency units per Caps currency unit")
     parser.add_argument("--json", action="store_true", help="print the plan as JSON")
     args = parser.parse_args(argv)
@@ -403,8 +442,13 @@ def main(argv=None, environ=None, gcs_reader=None, client_factory=None, out=sys.
     except CapsApiError as err:
         print("error: the Caps API could not be read: HTTP %s %s" % (err.status, err.message), file=sys.stderr)
         return 1
-    plan = build_plan(settings_doc, budgets_doc, policy, rows, projects, apply_policy=args.apply_policy,
-                      cost_fx=args.cost_fx)
+    try:
+        plan = build_plan(settings_doc, budgets_doc, policy, rows, projects, apply_policy=args.apply_policy,
+                          cost_fx=args.cost_fx,
+                          confirm_service_account_impact=args.confirm_service_account_impact)
+    except InputError as err:
+        print("error: %s" % err, file=sys.stderr)
+        return 2
     if args.json:
         print(json.dumps(plan, indent=2, sort_keys=True), file=out)
     else:
@@ -412,7 +456,7 @@ def main(argv=None, environ=None, gcs_reader=None, client_factory=None, out=sys.
     if not args.apply:
         print("dry run: nothing was sent (pass --apply to send the plan)", file=out)
         return 0
-    return apply_plan(client, plan, out)
+    return apply_plan(client, plan, out, confirm_service_account_impact=args.confirm_service_account_impact)
 
 
 if __name__ == "__main__":

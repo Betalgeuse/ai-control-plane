@@ -503,9 +503,11 @@ def _referenced(ctx, gateway, project, location, name):
     ApiError when they are not."""
     tasks = {}
     ws_candidates = _workspace_projects(ctx)
-    bounded_candidates, _total, _trunc = _base.rest_fanout_projects(
+    bounded_candidates, _total, trunc = _base.rest_fanout_projects(
         ctx, limit=MAX_GATEWAY_SCAN_PROJECTS, projects=[project] + [p for p in ws_candidates if p != project]
     )
+    if trunc:
+        raise ApiError("conflict", MSG_UNVERIFIED)
     for candidate in bounded_candidates:
         url = "https://%s-aiplatform.googleapis.com/v1/projects/%s/locations/%s/reasoningEngines" % (
             location, candidate, location)
@@ -515,13 +517,15 @@ def _referenced(ctx, gateway, project, location, name):
             ctx, u, "engines", max_pages=3))
     found = False
     for key, (ok, value) in ctx.run(tasks).items():
-        required = key[0] == "apps" or key[1] == project
         if not ok:
-            if required and not (isinstance(value, GcpError) and _api_disabled(value)):
+            disabled = isinstance(value, GcpError) and (
+                ge_features._api_disabled(value) if key[0] == "apps" else _api_disabled(value)  # pylint: disable=protected-access
+            )
+            if not disabled:
                 raise ApiError("conflict", MSG_UNVERIFIED)
             continue
         items, _, truncated = value
-        if truncated and required:
+        if truncated:
             raise ApiError("conflict", MSG_UNVERIFIED)
         for item in items:
             refs = _engine_refs(item) if key[0] == "agents" else (_app_ref(item),)

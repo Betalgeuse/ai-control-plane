@@ -20,6 +20,7 @@ import {
 } from '../core/components.js';
 import { errorText, noticeText, serverText } from '../core/messages.js';
 import { pageFlow, openUserDrawer, modelCostCell, costShareCell, filteredCostSummary, quotaCostCell, extractQuota, costBasisBadge, meteringColumns, withMetering } from './_shared.js';
+import { showInlineWriteError } from './_accounts.js';
 
 const MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
 const UNASSIGNED = 'u_unassigned';
@@ -280,8 +281,13 @@ function budgetEditor(ctx, doc, units, unitById, admin) {
   const projectList = h('div', { class: 'price-rows' });
   const unitEmpty = h('div', { class: 'price-empty' }, units.length
     ? t('No unit budget yet.')
-    : t('Import the organization structure first (Monthly charges > Organization structure) to set unit budgets.'));
+    : t('No organization units yet. You can still add a budget for Unassigned usage, or import units under Monthly charges > Organization structure.'));
   const projectEmpty = h('div', { class: 'price-empty' }, t('No project budget yet.'));
+  const spendCapsBanner = doc.spendCaps === false ? banner({
+    tone: 'warning',
+    title: t('Google spend caps are off'),
+    text: t('Until they are turned on in Settings > Governance policy > Enforcement, a hard cap only sends alerts at the thresholds.'),
+  }) : null;
   const listId = `budget-projects-${Math.random().toString(36).slice(2, 8)}`;
   const wsProjects = (store.boot && store.boot.workspace && Array.isArray(store.boot.workspace.projects)) ? store.boot.workspace.projects : [];
   const known = [...new Set([...wsProjects, ...nodes.filter((n) => n.scope === 'project').map((n) => n.project)].filter(Boolean))];
@@ -291,6 +297,7 @@ function budgetEditor(ctx, doc, units, unitById, admin) {
     unitEmpty.hidden = unitRows.length > 0;
     projectHead.hidden = projectRows.length === 0;
     projectEmpty.hidden = projectRows.length > 0;
+    if (spendCapsBanner) spendCapsBanner.hidden = !projectRows.some((r) => r.action === 'hard_cap');
   };
   const amountInput = (node) => textInput({ value: isNum(node.monthlyPaidUsd) ? String(node.monthlyPaidUsd) : '', type: 'number', attrs: { min: 0, step: 'any', inputmode: 'decimal', placeholder: 'USD', 'aria-label': t('USD per month'), disabled: !admin || null } });
   const thresholdInput = (node) => textInput({ value: thresholdsText(node.thresholds, defaultThresholds), mono: true, attrs: { placeholder: '50, 80, 100', maxlength: 60, 'aria-label': t('Alert thresholds (%)'), disabled: !admin || null } });
@@ -341,7 +348,7 @@ function budgetEditor(ctx, doc, units, unitById, admin) {
       r.thresholds.disabled = !admin || cap;
       if (cap) r.thresholds.value = HARD_CAP_THRESHOLDS.join(', ');
     };
-    r.actionSel = selectInput(actionOptions(projectActions, r.action), r.action, (v) => { r.action = v; syncCap(); }, { disabled: !admin || null, 'aria-label': t('Action') });
+    r.actionSel = selectInput(actionOptions(projectActions, r.action), r.action, (v) => { r.action = v; syncCap(); sync(); }, { disabled: !admin || null, 'aria-label': t('Action') });
     syncCap();
     const metaPills = budgetMetaPills(r.services, r.exceptions);
     const projectCol = metaPills ? h('div', { class: 'cell-stack' }, r.project, metaPills) : r.project;
@@ -356,7 +363,7 @@ function budgetEditor(ctx, doc, units, unitById, admin) {
   nodes.filter((n) => n.scope === 'project').forEach((n) => addProjectRow(n));
   sync();
 
-  const addUnit = admin ? button({ label: t('Add unit budget'), icon: 'plus', size: 'sm', disabled: !units.length, onClick: () => addUnitRow().sel.querySelector('select').focus() }) : null;
+  const addUnit = admin ? button({ label: t('Add unit budget'), icon: 'plus', size: 'sm', onClick: () => addUnitRow().sel.querySelector('select').focus() }) : null;
   const addProject = admin ? button({ label: t('Add project budget'), icon: 'plus', size: 'sm', onClick: () => addProjectRow().project.focus() }) : null;
 
   const collect = () => {
@@ -426,7 +433,7 @@ function budgetEditor(ctx, doc, units, unitById, admin) {
         if (!ctx.signal.aborted) ctx.rerender();
       } catch (e) {
         setBusy(save, false);
-        err.textContent = errorText(e);
+        showInlineWriteError(err, e);
       }
     });
   }
@@ -449,11 +456,7 @@ function budgetEditor(ctx, doc, units, unitById, admin) {
             h('strong', null, t('Project budgets')),
             infoTip(t('Covers paid usage in one project. Hard cap uses a Google Cloud spend cap (50/80/100% alerts) when Google spend caps are enabled in Settings > Governance policy > Enforcement.'))),
           addProject),
-        doc.spendCaps === false && projectRows.some((r) => r.action === 'hard_cap') ? banner({
-          tone: 'warning',
-          title: t('Google spend caps are off'),
-          text: t('Until they are turned on in Settings > Governance policy > Enforcement, a hard cap only sends alerts at the thresholds.'),
-        }) : null,
+        spendCapsBanner,
         h('div', { class: 'price-editor' }, projectHead, projectList, projectEmpty, datalist)),
       h('p', { class: 'muted' }, t('Alert thresholds are percentages of the budget, for example 50, 80, 100.')),
       others.length ? h('p', { class: 'muted' }, t('{n} other budgets are kept unchanged.', { n: fmt.int(others.length) })) : null,
@@ -767,7 +770,7 @@ async function budgetsPage(ctx, top) {
     tree = treeRes ? (treeRes.data || {}) : null;
   } catch (err) {
     if (isAbort(err) || ctx.signal.aborted) return null;
-    mount(body, card({ body: errorState(err, { onRetry: () => ctx.rerender() }) }));
+    mount(body, card({ body: errorState(err, { onRetry: () => { if (!ctx.signal.aborted) ctx.rerender(); } }) }));
     return null;
   }
   if (ctx.signal.aborted) return null;
@@ -1511,8 +1514,21 @@ function orgEditor(ctx, data, { onSaved, onCancel }) {
     });
     kids.forEach((list) => list.sort((a, b) => a.name.localeCompare(b.name)));
     const out = [];
-    const walk = (p, depth) => (kids.get(p) || []).forEach((u) => { out.push({ u, depth }); walk(u.key, depth + 1); });
+    const seen = new Set();
+    const walk = (p, depth) => (kids.get(p) || []).forEach((u) => {
+      if (seen.has(u.key)) return;
+      seen.add(u.key);
+      out.push({ u, depth });
+      walk(u.key, depth + 1);
+    });
     walk(null, 0);
+    // Any remaining nodes belong to a cycle (e.g. A -> B -> A); surface them instead of dropping or recursing.
+    units.slice().sort((a, b) => a.name.localeCompare(b.name)).forEach((u) => {
+      if (seen.has(u.key)) return;
+      seen.add(u.key);
+      out.push({ u, depth: 0 });
+      walk(u.key, 1);
+    });
     return out;
   };
   const pathOf = (key) => {
@@ -1722,7 +1738,7 @@ function orgEditor(ctx, data, { onSaved, onCancel }) {
     } catch (e) {
       setBusy(saveBtn, false);
       cancelBtn.disabled = false;
-      err.textContent = errorText(e);
+      showInlineWriteError(err, e);
     }
   });
 

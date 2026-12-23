@@ -849,17 +849,32 @@ class RuleImpactTest(V190Base):
         token = self.refused("preview_required", self.group_cap).details["preview"]["token"]
         self.group_cap(token=token)
         self.assertIn("eng", self.state.group_caps)
-        # ... but not when the rule could block a service account.
-        self.refused("preview_indeterminate", self.group_cap, serviceAccountAction="block")
-        self.refused("preview_indeterminate", self.project_cap, services=["antigravity"])
+        # When the rule can block service accounts on an empty period, the preview returns a token WITH mandatory
+        # service-account confirmation so the UI can show the typed BLOCK dialog instead of deadlocking, while
+        # rejecting saves that omit confirmServiceAccountImpact=True.
+        g_err = self.refused("preview_required", self.group_cap, serviceAccountAction="block")
+        g_prev = g_err.details["preview"]
+        self.assertTrue(g_prev["token"])
+        self.assertTrue((g_prev.get("confirmation") or {}).get("applies_to_future_service_accounts"))
+        self.refused("preview_stale", self.group_cap, token=g_prev["token"], serviceAccountAction="block")
+        self.group_cap(token=g_prev["token"], confirm_sa=True, serviceAccountAction="block")
+        self.assertEqual(self.state.group_caps["eng"]["service_account_action"], "block")
+
+        p_err = self.refused("preview_required", self.project_cap, services=["antigravity"])
+        p_prev = p_err.details["preview"]
+        self.assertTrue(p_prev["token"])
+        self.assertTrue((p_prev.get("confirmation") or {}).get("applies_to_future_service_accounts"))
+        self.refused("preview_stale", self.project_cap, token=p_prev["token"], services=["antigravity"])
         self.refused("preview_required", self.project_cap, services=["antigravity"], serviceAccounts="exempt")
 
-    def group_cap(self, token=None, update=True, gid="eng", **rule):
+    def group_cap(self, token=None, update=True, gid="eng", confirm_sa=False, **rule):
         body = {"id": gid, "name": "Engineering", "update": update, "capRule": dict({"type": "limit", "tokenCap": 1}, **rule)}
         if not update:
             body["members"] = [ALICE]
         if token:
             body["previewToken"] = token
+        if confirm_sa:
+            body["confirmServiceAccountImpact"] = True
         return caps_groups.save_group(self.ctx(body=body))
 
     def test_a_group_cap_shows_its_members_and_nothing_is_saved_before(self):

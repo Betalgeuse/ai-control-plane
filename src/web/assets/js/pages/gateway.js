@@ -17,6 +17,7 @@ import {
 } from '../core/components.js';
 import { barChart, donutChart, hbarList, mapList, fromTimeline, TONES } from '../core/charts.js';
 import { pageFlow, fetchRange, rangeText, deltaOf, chartCard, mountCharts, openUserDrawer } from './_shared.js';
+import { showInlineWriteError } from './_accounts.js';
 
 const BASE = '/api/v1/agent-platform/gateways';
 const DOCS = 'https://docs.cloud.google.com/gemini-enterprise-agent-platform/govern/gateways';
@@ -127,7 +128,8 @@ function gatewayHash(view, key) {
 }
 
 function logsUrl(g) {
-  const query = `resource.type="networkservices.googleapis.com/Gateway"\nresource.labels.location="${g.location}"\nresource.labels.gateway_name="${g.name}"`;
+  const esc = (v) => String(v == null ? '' : v).replace(/[\r\n]+/g, ' ').replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  const query = `resource.type="networkservices.googleapis.com/Gateway"\nresource.labels.location="${esc(g.location)}"\nresource.labels.gateway_name="${esc(g.name)}"`;
   return `https://console.cloud.google.com/logs/query;query=${encodeURIComponent(query)}?project=${encodeURIComponent(g.project)}`;
 }
 
@@ -663,7 +665,7 @@ function openCreate(ctx, inventory) {
         cancel.remove();
       } else {
         mount(progress);
-        errEl.textContent = errorText(err);
+        showInlineWriteError(errEl, err);
       }
     }
   });
@@ -728,7 +730,7 @@ function openEdit(ctx, g, drawer) {
       if (isAbort(err) || controller.signal.aborted) return;
       setBusy(save, false);
       cancel.disabled = false;
-      errEl.textContent = errorText(err);
+      showInlineWriteError(errEl, err);
     }
   });
 }

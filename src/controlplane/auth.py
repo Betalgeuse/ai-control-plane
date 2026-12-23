@@ -48,7 +48,7 @@ import time
 import urllib.parse
 
 from . import config
-from .httpkit import ApiError, now_iso, read_cookie, request_is_https
+from .httpkit import ApiError, issue_csrf_token, now_iso, read_cookie, request_is_https
 from .security import is_admin_email, uid_for
 
 LOG = logging.getLogger("controlplane.auth")
@@ -452,8 +452,12 @@ class GoogleSignIn:
         name = username
         if meta and meta.get("passwordHash"):
             verified = verify_password(password, meta["passwordHash"])
-            role = "admin" if (username == "admin" or meta.get("role") == "admin" or
-                               is_admin_email(username, sec.get("admins"))) else "viewer"
+            if username == "admin":
+                role = "admin"
+            elif "@" in username:
+                role = "admin" if is_admin_email(username, sec.get("admins")) else "viewer"
+            else:
+                role = "admin" if meta.get("role") == "admin" else "viewer"
             name = meta.get("name") or username
         elif username == "admin":
             initial = self.initial_admin_password()
@@ -473,12 +477,17 @@ class GoogleSignIn:
         if username != "admin" and self.settings is not None and self.settings.is_blocked(username):
             LOG.info("password sign-in rejected uid=%s reason=blocked", uid_for(username))
             raise ApiError("forbidden", "Access to this workspace has been blocked by an administrator.")
+        if "@" in username and not is_approved(username, settings):
+            LOG.info("password sign-in rejected uid=%s reason=not_approved", uid_for(username))
+            raise ApiError("forbidden", "This account is not approved to access this workspace.")
         https = request_is_https(headers, self.environ)
         hours = self.session_hours(settings)
         claims = {"email": username, "name": name, "picture": "", "sub": "local:" + username,
                   "pw": True, "role": role, "ims": int(time.time() * 1000)}
         session = self.sessions.sign(claims, hours * 3600)
+        _, csrf_cookie = issue_csrf_token(headers, https, rotate=True)
         cookies = [self._cookie(SESSION_COOKIE, session, https, hours * 3600),
+                   csrf_cookie,
                    self._clear(NOTICE_COOKIE, https)]
         self._record_login(username)
         must_change = self.must_change_password(username)
@@ -520,8 +529,12 @@ class GoogleSignIn:
         claims = self.sessions.verify(self._read(headers, SESSION_COOKIE))
         current_ims = claims.get("ims") if isinstance(claims, dict) and isinstance(claims.get("ims"), int) else 0
         sec = (settings or {}).get("security") or {}
-        role = "admin" if (username == "admin" or getattr(identity, "role", "") == "admin" or
-                           is_admin_email(username, sec.get("admins"))) else "viewer"
+        if username == "admin":
+            role = "admin"
+        elif "@" in username:
+            role = "admin" if is_admin_email(username, sec.get("admins")) else "viewer"
+        else:
+            role = "admin" if getattr(identity, "role", "") == "admin" else "viewer"
         display_name = "Administrator" if username == "admin" else (getattr(identity, "name", "") or username)
         rotated_ims = {"value": 0}
 
@@ -587,9 +600,13 @@ class GoogleSignIn:
                 claims["role"] = "admin"
                 return claims
             if meta and meta.get("passwordHash"):
+                if "@" in email and not is_approved(email, settings):
+                    return None
                 claims = dict(claims)
-                claims["role"] = "admin" if (meta.get("role") == "admin" or
-                                             is_admin_email(email, sec.get("admins"))) else "viewer"
+                if "@" in email:
+                    claims["role"] = "admin" if is_admin_email(email, sec.get("admins")) else "viewer"
+                else:
+                    claims["role"] = "admin" if meta.get("role") == "admin" else "viewer"
                 return claims
             if is_approved(email, settings):
                 claims = dict(claims)
@@ -687,7 +704,9 @@ class GoogleSignIn:
         hours = self.session_hours(settings)
         session = self.sessions.sign({"email": email, "name": name, "picture": picture, "sub": claims.get("sub"),
                                       "ims": int(time.time() * 1000)}, hours * 3600)
+        _, csrf_cookie = issue_csrf_token(headers, https, rotate=True)
         cookies.append(self._cookie(SESSION_COOKIE, session, https, hours * 3600))
+        cookies.append(csrf_cookie)
         cookies.append(self._clear(NOTICE_COOKIE, https))
         self._record_login(email)
         LOG.info("sign-in ok uid=%s", uid_for(email))

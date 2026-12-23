@@ -346,7 +346,10 @@ class Browser:
                 self.cookies.pop(name.strip(), None)
         retry = resp.getheader("Retry-After")
         conn.close()
-        return resp.status, (json.loads(raw) if raw[:1] == b"{" else raw), retry
+        parsed = json.loads(raw) if raw[:1] == b"{" else raw
+        if isinstance(parsed, dict) and isinstance(parsed.get("data"), dict) and parsed["data"].get("csrfToken"):
+            self.csrf = parsed["data"]["csrfToken"]
+        return resp.status, parsed, retry
 
     def open(self):
         status, payload, _ = self.request("GET", "/api/v1/auth/state")

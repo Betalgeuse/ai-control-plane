@@ -1516,12 +1516,16 @@ class CapsApiDeployTest(unittest.TestCase):
             if re.match(r"\s*(echo|info|warn|log|die|run)\b", line):
                 self.assertNotIn("CAPS_KEY_FILE", line)
                 self.assertNotIn("CAPS_BOOT_FILE", line)
-        # curl gets the key from a header file (-H @file); nothing on its command line carries a token.
-        bearer = [line for line in deploy.splitlines() if "Bearer" in line]
-        self.assertEqual(len(bearer), 2, bearer)
-        self.assertIn("printf 'Authorization: Bearer '; tr -d '\\r\\n' <\"$CAPS_KEY_FILE\"; printf '\\n'; } >\"$hdr\")",
+        # curl gets both the API key and any Cloud Run IAM ID token from a 0600 header file (-H @file),
+        # and the Python issuer puts them in a request-header dict; nothing on any command line carries a token.
+        bearer = [line for line in deploy.splitlines() if "Bearer" in line and not line.lstrip().startswith("#")]
+        self.assertEqual(len(bearer), 4, bearer)
+        self.assertIn("printf 'X-Serverless-Authorization: Bearer '; tr -d '\\r\\n' <\"$tok_file\"; printf '\\n'",
                       bearer[0])
-        self.assertIn('headers={"Authorization": "Bearer " + boot', bearer[1])  # inside the Python issuer
+        self.assertIn("printf 'Authorization: Bearer '; tr -d '\\r\\n' <\"$CAPS_KEY_FILE\"; printf '\\n'",
+                      bearer[1])
+        self.assertIn('hdrs = {"Authorization": "Bearer " + boot', bearer[2])  # inside the Python issuer
+        self.assertIn('hdrs["X-Serverless-Authorization"] = "Bearer " + id_tok', bearer[3])
         self.assertIn('args+=(-H "@${hdr}")', deploy)
         self.assertIn("--max-redirs 0", deploy)
         self.assertIn('--data-file="$CAPS_KEY_FILE"', deploy)
@@ -2390,8 +2394,8 @@ class TerraformAndTutorialTest(unittest.TestCase):
         for name in ("public_base_url", "enable_optional_apis", "caps_api_base_url", "caps_api_key_secret"):
             self.assertIn('variable "%s"' % name, variables)
             self.assertRegex(example, r"(?m)^%s\s+=" % name)
-        self.assertIn("ai-control-plane:2.11.0", variables)
-        self.assertIn("ai-control-plane:2.11.0", example)
+        self.assertIn("ai-control-plane:2.11.1", variables)
+        self.assertIn("ai-control-plane:2.11.1", example)
         self.assertIn("Not created by this module", tf)
         # Caps API: required https URL, key from an existing secret mounted as CAPS_API_KEY, accessor for the runtime only.
         caps_var = variables[variables.index('variable "caps_api_base_url"'):]
@@ -4240,8 +4244,15 @@ class InstallerLeastPrivilegeTest(unittest.TestCase):
         block = variables[variables.index('variable "grant_project_iam_admin"'):]
         self.assertRegex(block[:block.index("}") + 1], r"default\s+=\s+false")
         self.assertIn("var.grant_project_iam_admin || var.enable_governance_actions", main)
-        for role in self.EDITORS + ("roles/iap.admin",):
+        for role in self.EDITORS:
             self.assertNotIn('"%s"' % role, main, role)
+        # roles/iap.admin is granted only on the single Cloud Run service's IAP resource, never project-wide.
+        read_block = main[main.index("read_roles = ["):main.index("]", main.index("read_roles = ["))]
+        gov_block = main[main.index("governance_roles = ["):main.index("]", main.index("governance_roles = ["))]
+        self.assertNotIn('"roles/iap.admin"', read_block)
+        self.assertNotIn('"roles/iap.admin"', gov_block)
+        self.assertEqual(main.count('"roles/iap.admin"'), 1)
+        self.assertIn('resource "google_iap_web_cloud_run_service_iam_member" "iap_admin"', main)
 
 
 if __name__ == "__main__":

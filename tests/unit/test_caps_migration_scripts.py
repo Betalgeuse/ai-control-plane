@@ -252,7 +252,7 @@ class FreezeScriptTest(unittest.TestCase):
         self.assertEqual(self.mode(), "auto")
         out = res.stdout
         self.assertIn("(dry run)", out)
-        self.assertIn("scheduler jobs pause ai-control-plane-enforcer --location=us-central1", out)
+        self.assertIn("scheduler jobs pause ai-control-plane-enforcer --location=asia-northeast3", out)
         self.assertIn("pubsub subscriptions modify-push-config ai-control-plane-agy-usage-push --push-endpoint=",
                       out)
         self.assertNotIn("delete", "\n".join(line for line in out.splitlines() if line.startswith("+")))
@@ -437,7 +437,7 @@ class FreezeDenyRecordTest(unittest.TestCase):
         self.assertEqual(self.generation(), 41)
         # --delete also lists the topic and the enforcement job of the retired engine.
         self.assertIn("pubsub topics delete ai-control-plane-agy-usage --project=demo-project", res.stdout)
-        self.assertIn("run jobs delete ai-control-plane-enforcer --region=us-central1", res.stdout)
+        self.assertIn("run jobs delete ai-control-plane-enforcer --region=asia-northeast3", res.stdout)
 
     def test_local_settings_file_is_cleared_too(self):
         local = os.path.join(self.tmp.name, "local.json")

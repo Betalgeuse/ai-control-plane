@@ -78,32 +78,42 @@ done
 quiet() { "$@" >/dev/null 2>&1; }
 preflight_environment gcloud bq python3
 
+CFG_LOADED=0
 if [[ "$CONFIG_EXPLICIT" == "1" ]]; then
   [[ -f "$CONFIG" ]] || die "configuration file not found: $CONFIG"
   # shellcheck disable=SC1090
   source "$CONFIG"
+  CFG_LOADED=1
 elif [[ -n "$CLI_PROJECT" ]]; then
   NORM_CLI_PROJECT="$(normalize_project_id "$CLI_PROJECT")"
   if [[ -f "$ROOT/deploy.${NORM_CLI_PROJECT}.env" ]]; then
     # shellcheck disable=SC1090
     source "$ROOT/deploy.${NORM_CLI_PROJECT}.env"
+    CFG_LOADED=1
   elif [[ -f "$CONFIG" ]]; then
     CFG_PID="$(bash -c 'source "$1" >/dev/null 2>&1 || true; printf "%s" "${PROJECT_ID:-}"' _ "$CONFIG")"
     CFG_PID="$(normalize_project_id "$CFG_PID")"
     if [[ -z "$CFG_PID" || "$CFG_PID" == "$NORM_CLI_PROJECT" ]]; then
       # shellcheck disable=SC1090
       source "$CONFIG"
+      CFG_LOADED=1
     fi
   fi
 elif [[ -f "$CONFIG" ]]; then
   # shellcheck disable=SC1090
   source "$CONFIG"
+  CFG_LOADED=1
 fi
+_TD_PRESET_VARS=" $(compgen -v | tr '\n' ' ') "
 SCAN_PROJECTS="${SCAN_PROJECTS:-${LINKED_PROJECTS:-${WORKSPACE_PROJECTS:-}}}"
 [[ -n "$CLI_PROJECT" ]] && PROJECT_ID="$CLI_PROJECT"
 [[ -n "$CLI_LINK_PROJECTS" ]] && SCAN_PROJECTS="$CLI_LINK_PROJECTS"
 # "none" is an explicit empty list, as in deploy.sh (--link-projects none: clean no linked project).
-[[ "$(trim_ws "$SCAN_PROJECTS" | tr '[:upper:]' '[:lower:]')" == "none" ]] && SCAN_PROJECTS=""
+_TD_SCAN_CLEARED=0
+if [[ "$(trim_ws "$SCAN_PROJECTS" | tr '[:upper:]' '[:lower:]')" == "none" ]]; then
+  SCAN_PROJECTS=""
+  _TD_SCAN_CLEARED=1
+fi
 [[ -n "$CLI_REGION" ]] && REGION="$CLI_REGION"
 [[ -n "$CLI_JOB_REGION" ]] && ENFORCEMENT_JOB_REGION="$CLI_JOB_REGION"
 
@@ -115,11 +125,74 @@ if [[ -z "$PROJECT_ID" || "$PROJECT_ID" == your-* || "$PROJECT_ID" == "PROJECT_I
     [[ -n "$ACTIVE_GCP_PROJECT" ]] && PROJECT_ID="$ACTIVE_GCP_PROJECT"
   fi
 fi
-REGION="$(trim_ws "${REGION:-asia-northeast3}")"
 SERVICE_NAME="$(trim_ws "${SERVICE_NAME:-ai-control-plane}")"
+WHERE_LABEL="$( [[ -f "$CONFIG" ]] && basename "$CONFIG" || echo "--project" )"
+validate_project_id "$PROJECT_ID" "$WHERE_LABEL"
+
+# When no local deploy.<project>.env snapshot is present, reuse acp_discover_existing (read-only) so
+# REGION, SCAN_PROJECTS, SETTINGS_BUCKET, SERVICE_ACCOUNT_ID, BILLING_*, QUOTA_PROJECT_ID, and custom secret names
+# are recovered from the running Cloud Run service before anything is deleted.
+_TD_DISC_STATUS="none"
+_TD_DISC_REGION=""
+_TD_DISC_REGIONS=""
+if [[ "$CFG_LOADED" == "0" ]]; then
+  _td_pref_region="$(trim_ws "${REGION:-}")"
+  while IFS=$'\t' read -r _dk _dkey _dval; do
+    case "$_dk" in
+      STATUS) _TD_DISC_STATUS="$_dkey" ;;
+      REGIONS) _TD_DISC_REGIONS="$_dkey" ;;
+      CHOSEN) _TD_DISC_REGION="$_dkey" ;;
+      MAP)
+        [[ -n "$_dval" ]] || continue
+        case "$_dkey" in
+          REGION)
+            [[ -z "$CLI_REGION" && -z "${REGION:-}" && "$_dval" =~ ^[a-z]+-[a-z]+[0-9]+$ ]] && REGION="$_dval" ;;
+          SCAN_PROJECTS)
+            [[ "$_TD_SCAN_CLEARED" == "1" || -n "$CLI_LINK_PROJECTS" ]] && continue
+            [[ "$_TD_PRESET_VARS" =~ \ (SCAN_PROJECTS|LINKED_PROJECTS|WORKSPACE_PROJECTS)\  ]] && continue
+            [[ -z "${SCAN_PROJECTS:-}" ]] && SCAN_PROJECTS="$_dval" ;;
+          SETTINGS_BUCKET)
+            [[ -z "${SETTINGS_BUCKET:-}" && "$_dval" =~ ^[a-z0-9][a-z0-9._-]{1,61}[a-z0-9]$ ]] && SETTINGS_BUCKET="$_dval" ;;
+          SERVICE_ACCOUNT_ID)
+            [[ -z "${SERVICE_ACCOUNT_ID:-}" && "$_dval" =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]$ ]] && SERVICE_ACCOUNT_ID="$_dval" ;;
+          AUDIT_PROJECT)
+            [[ -z "${AUDIT_PROJECT:-}" && "$_dval" =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]$ ]] && AUDIT_PROJECT="$_dval" ;;
+          AUDIT_DATASET)
+            [[ -z "${AUDIT_DATASET:-}" && "$_dval" =~ ^[A-Za-z_][A-Za-z0-9_]{0,1023}$ ]] && AUDIT_DATASET="$_dval" ;;
+          BILLING_PROJECT_ID)
+            [[ -z "${BILLING_PROJECT_ID:-}" && "$_dval" =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]$ ]] && BILLING_PROJECT_ID="$_dval" ;;
+          BILLING_DATASET)
+            [[ -z "${BILLING_DATASET:-}" && "$_dval" =~ ^[A-Za-z_][A-Za-z0-9_]{0,1023}$ ]] && BILLING_DATASET="$_dval" ;;
+          BILLING_TABLE)
+            [[ -z "${BILLING_TABLE:-}" && "$_dval" =~ ^[A-Za-z0-9_-]{1,1024}$ ]] && BILLING_TABLE="$_dval" ;;
+          CAPS_API_PROJECT)
+            [[ -z "${CAPS_API_PROJECT:-}" && "$_dval" =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]$ ]] && CAPS_API_PROJECT="$_dval" ;;
+          CAPS_API_BASE_URL)
+            [[ -z "${CAPS_API_BASE_URL:-}" && "$_dval" == https://* ]] && CAPS_API_BASE_URL="$_dval" ;;
+          TELEMETRY_DATASET)
+            [[ -z "${TELEMETRY_DATASET:-}" && "$_dval" =~ ^[A-Za-z_][A-Za-z0-9_]{0,1023}$ ]] && TELEMETRY_DATASET="$_dval" ;;
+          SESSION_SECRET_NAME|OAUTH_SECRET_NAME|OAUTH_CONNECT_SECRET_NAME|ADMIN_SECRET_NAME|CAPS_KEY_SECRET_NAME)
+            [[ -z "${!_dkey:-}" && "$_dval" =~ ^[A-Za-z0-9_-]{1,255}$ ]] && printf -v "$_dkey" '%s' "$_dval" ;;
+        esac ;;
+      EXTRA_ENV)
+        if [[ "$_dkey" == "QUOTA_PROJECT_ID" && -z "${QUOTA_PROJECT_ID:-}" \
+            && "$_dval" =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]$ ]]; then
+          QUOTA_PROJECT_ID="$_dval"
+        fi ;;
+    esac
+  done < <(acp_discover_existing "$PROJECT_ID" "$SERVICE_NAME" "$_td_pref_region")
+  if [[ "$_TD_DISC_STATUS" == "found" && -z "$_TD_DISC_REGION" && -n "$_TD_DISC_REGIONS" ]]; then
+    warn "multiple ${SERVICE_NAME} services found in ${PROJECT_ID} (regions: ${_TD_DISC_REGIONS}); pass --region to select the one to remove"
+  fi
+fi
+
+REGION="$(trim_ws "${REGION:-asia-northeast3}")"
+AUDIT_PROJECT="$(normalize_project_id "${AUDIT_PROJECT:-}")"
 AUDIT_DATASET="$(trim_ws "${AUDIT_DATASET:-ge_analytics}")"
 AR_REPOSITORY="$(trim_ws "${AR_REPOSITORY:-ai-control-plane}")"
 BILLING_PROJECT_ID="$(normalize_project_id "${BILLING_PROJECT_ID:-}")"
+QUOTA_PROJECT_ID="$(normalize_project_id "${QUOTA_PROJECT_ID:-}")"
+[[ -z "$QUOTA_PROJECT_ID" ]] || validate_project_id "$QUOTA_PROJECT_ID" "${WHERE_LABEL} (QUOTA_PROJECT_ID)"
 SERVICE_ACCOUNT_ID="$(trim_ws "${SERVICE_ACCOUNT_ID:-${SERVICE_NAME:0:27}-sa}")"
 SETTINGS_BUCKET="$(trim_ws "${SETTINGS_BUCKET:-}")"
 SESSION_SECRET_NAME="$(trim_ws "${SESSION_SECRET_NAME:-${SERVICE_NAME}-session-secret}")"
@@ -129,8 +202,6 @@ ADMIN_SECRET_NAME="$(trim_ws "${ADMIN_SECRET_NAME:-${SERVICE_NAME}-admin-passwor
 CAPS_KEY_SECRET_NAME="$(trim_ws "${CAPS_KEY_SECRET_NAME:-${SERVICE_NAME}-caps-api-key}")"
 CAPS_API_PROJECT="$(normalize_project_id "${CAPS_API_PROJECT:-}")"
 CAPS_API_BASE_URL="$(trim_ws "${CAPS_API_BASE_URL:-}")"
-WHERE_LABEL="$( [[ -f "$CONFIG" ]] && basename "$CONFIG" || echo "--project" )"
-validate_project_id "$PROJECT_ID" "$WHERE_LABEL"
 [[ -n "$SETTINGS_BUCKET" ]] || SETTINGS_BUCKET="$(default_settings_bucket "$PROJECT_ID" "$SERVICE_NAME")"
 
 SA_EMAIL="${SERVICE_ACCOUNT_ID}@${PROJECT_ID}.iam.gserviceaccount.com"
@@ -208,10 +279,13 @@ while IFS='=' read -r saved_key saved_value; do
   esac
 done <<<"$SAVED_SETTINGS"
 
-# Inspect the running Cloud Run service (read-only, best-effort) before deleting it so a custom CAPS_API_KEY
-# secret name or Caps API project/URL is detected even without a local deploy.<project>.env snapshot.
-SVC_CAPS_META="$(gcloud run services describe "$SERVICE_NAME" --project "$PROJECT_ID" --region "$REGION" --format=json 2>/dev/null \
-  | python3 -c '
+# Inspect the running Cloud Run service (read-only, best-effort) before deleting it when acp_discover_existing
+# did not already recover a service, so a custom CAPS_API_KEY secret name, QUOTA_PROJECT_ID, or Caps API
+# project/URL is detected even if only a partial config file exists.
+SVC_CAPS_META=""
+if [[ "$_TD_DISC_STATUS" != "found" ]]; then
+  SVC_CAPS_META="$(gcloud run services describe "$SERVICE_NAME" --project "$PROJECT_ID" --region "$REGION" --format=json 2>/dev/null \
+    | python3 -c '
 import json, re, sys
 raw = sys.stdin.read()
 try:
@@ -232,15 +306,19 @@ for item in containers[0].get("env") or []:
         print("CAPS_API_PROJECT=%s" % val.strip())
     elif name == "CAPS_API_BASE_URL" and isinstance(val, str) and val.strip().startswith("https://"):
         print("CAPS_API_BASE_URL=%s" % val.strip())
+    elif name == "QUOTA_PROJECT_ID" and isinstance(val, str) and PROJECT.match(val.strip()):
+        print("QUOTA_PROJECT_ID=%s" % val.strip())
     elif name == "CAPS_API_KEY":
         sec = (((item.get("valueFrom") or {}).get("secretKeyRef") or {}).get("name") or "").strip()
         if sec and SECRET.match(sec):
             print("CAPS_KEY_SECRET_NAME=%s" % sec)
 ' 2>/dev/null || true)"
+fi
 while IFS='=' read -r _sk _sv; do
   case "$_sk" in
     CAPS_API_PROJECT) [[ -z "$CAPS_API_PROJECT" ]] && CAPS_API_PROJECT="$_sv" ;;
     CAPS_API_BASE_URL) [[ -z "$CAPS_API_BASE_URL" ]] && CAPS_API_BASE_URL="$_sv" ;;
+    QUOTA_PROJECT_ID) [[ -z "$QUOTA_PROJECT_ID" ]] && QUOTA_PROJECT_ID="$_sv" ;;
     CAPS_KEY_SECRET_NAME) [[ -n "$_sv" ]] && CAPS_KEY_SECRET_NAME="$_sv" ;;
   esac
 done <<<"$SVC_CAPS_META"
@@ -292,7 +370,7 @@ if [[ "$DRY_RUN" == "1" ]]; then
   done
   info "[dry-run] managed deny policy ${DENY_POLICY_ID} on ${PROJECT_ID}${SCAN_PROJECTS:+ and linked projects} (iam_deny deployments: ends every suspension and block it lists): ${DENY_POINTS[*]}"
   info "[dry-run] telemetry route sinks (description \"AI Control Plane telemetry route\") on ${PROJECT_ID}${SCAN_PROJECTS:+ and linked projects}"
-  info "[dry-run] IAM bindings on ${PROJECT_ID}${SCAN_PROJECTS:+ and linked projects (${SCAN_PROJECTS})} for ${SA_EMAIL} (and ${ENFORCER_SA}); dataset access on ${PROJECT_ID}:${AUDIT_DATASET}"
+  info "[dry-run] IAM bindings on ${PROJECT_ID}${SCAN_PROJECTS:+ and linked projects (${SCAN_PROJECTS})}${QUOTA_PROJECT_ID:+ (quota project: ${QUOTA_PROJECT_ID})} for ${SA_EMAIL}, ${BUILD_SA}, ${SCHEDULER_SA}, ${BRIDGE_SA} (and ${ENFORCER_SA}); scope/org IAM bindings; dataset access on ${AUDIT_PROJECT:-$PROJECT_ID}:${AUDIT_DATASET}"
   info "[dry-run] service accounts: ${SA_EMAIL}, ${BUILD_SA}, ${SCHEDULER_SA}, ${BRIDGE_SA}, ${ENFORCER_SA}"
   info "[dry-run] secrets: ${SESSION_SECRET_NAME}, ${OAUTH_SECRET_NAME}, ${OAUTH_CONNECT_SECRET_NAME}, ${ADMIN_SECRET_NAME}, ${CAPS_KEY_SECRET_NAME}"
   if [[ "$DELETE_ROLES" == "1" ]]; then
@@ -394,7 +472,7 @@ log "Project IAM bindings"
 remove_bindings() {  # remove_bindings PROJECT MEMBER
   local roles
   roles="$(gcloud projects get-iam-policy "$1" --flatten='bindings[].members' \
-    --filter="bindings.members:$2" --format='value(bindings.role)' 2>/dev/null || true)"
+    --filter="bindings.members:$2" --format='value(bindings.role)' 2>/dev/null | sort -u || true)"
   for role in $roles; do
     if retry quiet gcloud projects remove-iam-policy-binding "$1" --member "$2" --role "$role" --condition=None --quiet; then
       info "removed ${role} from $2 on $1"
@@ -406,6 +484,8 @@ remove_bindings() {  # remove_bindings PROJECT MEMBER
 }
 remove_bindings "$PROJECT_ID" "serviceAccount:${SA_EMAIL}"
 remove_bindings "$PROJECT_ID" "serviceAccount:${BUILD_SA}"
+remove_bindings "$PROJECT_ID" "serviceAccount:${SCHEDULER_SA}"
+remove_bindings "$PROJECT_ID" "serviceAccount:${BRIDGE_SA}"
 [[ "$ENFORCER_FOUND" == "1" ]] && remove_bindings "$PROJECT_ID" "serviceAccount:${ENFORCER_SA}"
 quiet gcloud artifacts repositories remove-iam-policy-binding "$AR_REPOSITORY" \
   --location "$REGION" --project "$PROJECT_ID" \
@@ -456,14 +536,59 @@ if [[ -n "$BILLING_PROJECT_ID" && "$BILLING_PROJECT_ID" != "$PROJECT_ID" ]]; the
     remove_dataset_access "$BILLING_PROJECT_ID" "$BILLING_DATASET" "${ACL_EMAILS[@]}"
   fi
 fi
+if [[ -n "$QUOTA_PROJECT_ID" && "$QUOTA_PROJECT_ID" != "$PROJECT_ID" \
+    && "$QUOTA_PROJECT_ID" != "${BILLING_PROJECT_ID:-}" \
+    && " ${TORN_LINKED[*]-} " != *" ${QUOTA_PROJECT_ID} "* ]]; then
+  remove_bindings "$QUOTA_PROJECT_ID" "serviceAccount:${SA_EMAIL}"
+  [[ "$ENFORCER_FOUND" == "1" ]] && remove_bindings "$QUOTA_PROJECT_ID" "serviceAccount:${ENFORCER_SA}"
+fi
 # The audit dataset itself is kept (it holds your logs); only the dashboard's own access entry goes.
-remove_dataset_access "$PROJECT_ID" "$AUDIT_DATASET" "$SA_EMAIL"
+remove_dataset_access "${AUDIT_PROJECT:-$PROJECT_ID}" "$AUDIT_DATASET" "$SA_EMAIL"
+
+# Remove folder/organization IAM bindings BEFORE deleting service accounts so no deleted:serviceAccount:
+# tombstones are left behind.
+remove_resource_bindings() {  # remove_resource_bindings KIND (folders|organizations) ID MEMBER
+  local kind="$1" rid="$2" member="$3" roles role
+  if roles="$(gcloud "$kind" get-iam-policy "$rid" --flatten='bindings[].members' \
+      --filter="bindings.members:${member}" --format='value(bindings.role)' 2>/dev/null | sort -u)"; then
+    for role in $roles; do
+      if retry quiet gcloud "$kind" remove-iam-policy-binding "$rid" --member="$member" \
+          --role="$role" --condition=None --quiet; then
+        info "removed ${role} from ${member} on ${kind%s} ${rid}"
+      else
+        info "could not remove ${role} from ${member} on ${kind%s} ${rid}; run: gcloud ${kind} remove-iam-policy-binding ${rid} --member=${member} --role=${role} --condition=None"
+      fi
+    done
+  else
+    info "could not read IAM policy of ${kind%s} ${rid} for ${member}; remove any remaining bindings manually (e.g. roles/browser, roles/iam.securityReviewer)"
+  fi
+  return 0
+}
+CLEANED_ORGS=()
+if [[ -n "$SCOPE_PREFIX" && -n "$SCOPE_LIST" ]]; then
+  log "Workspace scope IAM bindings"
+  IFS=',' read -r -a _scope_bind_ids <<<"$SCOPE_LIST"
+  for _sid in ${_scope_bind_ids[@]+"${_scope_bind_ids[@]}"}; do
+    [[ "$_sid" =~ ^[0-9]{1,30}$ ]] || continue
+    remove_resource_bindings "$SCOPE_PREFIX" "$_sid" "serviceAccount:${SA_EMAIL}"
+    [[ "$ENFORCER_FOUND" == "1" ]] && remove_resource_bindings "$SCOPE_PREFIX" "$_sid" "serviceAccount:${ENFORCER_SA}"
+    [[ "$SCOPE_PREFIX" == "organizations" ]] && CLEANED_ORGS+=("$_sid")
+  done
+fi
+
+[[ -n "$ORG_ID" ]] || ORG_ID="$(project_org_id "$PROJECT_ID" || true)"
+if [[ -n "$ORG_ID" && "$ORG_ID" =~ ^[0-9]+$ \
+    && " ${CLEANED_ORGS[*]-} " != *" ${ORG_ID} "* ]]; then
+  if quiet gcloud organizations remove-iam-policy-binding "$ORG_ID" \
+      --member="serviceAccount:${SA_EMAIL}" --role="roles/iam.securityReviewer" --condition=None --quiet; then
+    info "removed roles/iam.securityReviewer from serviceAccount:${SA_EMAIL} on organization ${ORG_ID}"
+  fi
+fi
 
 if [[ "$ENFORCER_FOUND" == "1" ]]; then
   # Organization roles of deny-policy enforcement, removed while the accounts still exist (bindings of a deleted
   # account remain as deleted:serviceAccount:... entries, which grant nothing).
   log "Organization roles"
-  [[ -n "$ORG_ID" ]] || ORG_ID="$(project_org_id "$PROJECT_ID" || true)"
   for pair in "serviceAccount:${ENFORCER_SA}|roles/iam.denyAdmin" "serviceAccount:${SA_EMAIL}|roles/iam.denyReviewer"; do
     member="${pair%%|*}"
     role="${pair#*|}"

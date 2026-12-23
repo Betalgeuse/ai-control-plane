@@ -29,6 +29,7 @@ from html.parser import HTMLParser
 import ipaddress
 import json
 import logging
+import math
 import re
 import socket
 import statistics
@@ -89,10 +90,11 @@ def schedule_info(settings, now=None):
     hh, mm = (int(x) for x in (p.get("sync_time") or "00:00").split(":"))
     tz = timeutil.get_zone(tz_name)
     now = now or dt.datetime.now(dt.timezone.utc)
-    local = now.astimezone(tz)
-    run = local.replace(hour=hh, minute=mm, second=0, microsecond=0)
-    if run <= local:
-        run += dt.timedelta(days=1)
+    now_utc = now.astimezone(dt.timezone.utc) if now.tzinfo is not None else now.replace(tzinfo=dt.timezone.utc)
+    local = now_utc.astimezone(tz)
+    run = dt.datetime.combine(local.date(), dt.time(hh, mm), tzinfo=tz).replace(fold=0)
+    if run.astimezone(dt.timezone.utc) <= now_utc:
+        run = dt.datetime.combine(local.date() + dt.timedelta(days=1), dt.time(hh, mm), tzinfo=tz).replace(fold=0)
     return {"time": "%02d:%02d" % (hh, mm), "timezone": tz_name,
             "nextRunAt": run.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
 
@@ -103,10 +105,11 @@ def last_scheduled_time(settings, now=None):
     hh, mm = (int(x) for x in (p.get("sync_time") or "00:00").split(":"))
     tz = timeutil.get_zone(schedule_timezone(settings))
     now = now or dt.datetime.now(dt.timezone.utc)
-    local = now.astimezone(tz)
-    run = local.replace(hour=hh, minute=mm, second=0, microsecond=0)
-    if run > local:
-        run -= dt.timedelta(days=1)
+    now_utc = now.astimezone(dt.timezone.utc) if now.tzinfo is not None else now.replace(tzinfo=dt.timezone.utc)
+    local = now_utc.astimezone(tz)
+    run = dt.datetime.combine(local.date(), dt.time(hh, mm), tzinfo=tz).replace(fold=0)
+    if run.astimezone(dt.timezone.utc) > now_utc:
+        run = dt.datetime.combine(local.date() - dt.timedelta(days=1), dt.time(hh, mm), tzinfo=tz).replace(fold=0)
     return run.astimezone(dt.timezone.utc)
 
 
@@ -140,56 +143,25 @@ def allowed_hosts(settings):
 
 
 def _public_address(host):
-    """True when every address of host is a public unicast address (no loopback, private or link-local)."""
-    try:
-        infos = socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)
-    except OSError:
-        return False
-    for info in infos:
-        try:
-            ip = ipaddress.ip_address(info[4][0])
-        except ValueError:
-            return False
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
-            return False
-    return bool(infos)
+    """True when every address of host is a globally routable public unicast address (no loopback, private,
+    link-local, CGNAT, NAT64, site-local, 6to4, Teredo or reserved addresses)."""
+    return bool(config.resolve_public_ips(host))
 
 
-def make_fetcher(hosts):
-    """A fetcher that reads https URLs on the configured hosts only (redirects included)."""
-    hosts = frozenset(h.lower() for h in hosts)
-
-    class _SafeRedirect(urllib.request.HTTPRedirectHandler):
-        def redirect_request(self, req, fp, code, msg, headers, newurl):
-            parsed = urllib.parse.urlparse(newurl)
-            host = (parsed.hostname or "").lower()
-            try:
-                port = parsed.port
-            except ValueError as err:
-                raise urllib.error.URLError("redirect to an invalid port blocked") from err
-            if (parsed.scheme != "https" or parsed.username or parsed.password
-                    or port not in (None, 443) or host not in hosts or not _public_address(host)):
-                raise urllib.error.URLError("redirect to an unlisted or non-public host blocked")
-            return super().redirect_request(req, fp, code, msg, headers, newurl)
+def make_fetcher(hosts, *, allow_redirects=True, max_redirects=5):
+    """A fetcher that reads https URLs on the configured hosts only using DNS-pinned TLS 1.2+ connections."""
+    allowed = frozenset(str(h).lower().rstrip(".") for h in hosts)
 
     def fetch(url, timeout=HTTP_TIMEOUT_SECONDS):
-        parsed = urllib.parse.urlparse(url)
-        host = (parsed.hostname or "").lower()
-        try:
-            port = parsed.port
-        except ValueError as err:
-            raise ValueError("URL port is invalid") from err
-        if (parsed.scheme != "https" or parsed.username or parsed.password
-                or port not in (None, 443) or host not in hosts):
-            raise ValueError("URL host is not one of the configured price or exchange-rate sources")
-        if not _public_address(host):
-            raise ValueError("URL host does not resolve to a public address")
-        opener = urllib.request.build_opener(_SafeRedirect())
-        req = urllib.request.Request(url, headers={
+        from . import base as _base
+        headers = {
             "User-Agent": "AIControlPlane-PricingMonitor/2.0",
             "Accept": "text/markdown,text/html,application/json;q=0.9,*/*;q=0.8",
-        })
-        with opener.open(req, timeout=timeout) as resp:  # nosec B310 - https and configured hosts only
+        }
+        with _base.open_pinned_https(
+            url, method="GET", headers=headers, timeout=timeout,
+            allowed_hosts=allowed, allow_redirects=allow_redirects, max_redirects=max_redirects,
+        ) as resp:
             raw = resp.read(MAX_HTTP_BYTES + 1)
             return raw[:MAX_HTTP_BYTES].decode("utf-8", errors="replace")
 
@@ -762,6 +734,17 @@ def wanted_currencies(settings, extra=()):
     return out
 
 
+def _finite_pos_float(value):
+    val = to_float(value)
+    if val is None or not math.isfinite(val) or val <= 0:
+        return None
+    return float(val)
+
+
+def _reject_json_constant(token):
+    raise ValueError("non-finite JSON constant: %s" % token)
+
+
 def fetch_fx(currencies, settings, catalog_rates, previous, fetcher, now_str):
     """({currency: {"rate", "previous", "source", "asOf"}}, [source status]) for USD -> each currency."""
     p = _pricing_settings(settings)
@@ -769,35 +752,52 @@ def fetch_fx(currencies, settings, catalog_rates, previous, fetcher, now_str):
     rates, statuses = {}, []
     feeds = {}
     for url in p.get("fx_sources") or []:
+        safe_url = config.redact_url(url)
+        host_label = urllib.parse.urlparse(url).hostname or "feed"
         try:
-            payload = json.loads(fetcher(url))
-            feed = {k.upper(): to_float(v) for k, v in (payload.get("rates") or {}).items() if to_float(v)}
+            payload = json.loads(fetcher(url), parse_constant=_reject_json_constant)
+            if not isinstance(payload, dict):
+                raise ValueError("exchange-rate feed payload is not a JSON object")
+            raw_rates = payload.get("rates") or {}
+            if not isinstance(raw_rates, dict):
+                raise ValueError("exchange-rate feed rates field is not a JSON object")
+            feed = {}
+            for k, v in raw_rates.items():
+                if not isinstance(k, str):
+                    continue
+                fv = _finite_pos_float(v)
+                if fv is not None:
+                    feed[k.upper()] = fv
             feeds[url] = (feed, str(payload.get("time_last_update_utc") or payload.get("date") or now_str)[:60])
-            statuses.append({"id": "fx:%s" % (urllib.parse.urlparse(url).hostname or "feed"), "url": url,
+            statuses.append({"id": "fx:%s" % host_label, "url": safe_url,
                              "status": "ok", "checkedAt": now_str, "detail": "%d rates" % len(feed),
                              "modelsFound": 0})
         except Exception as err:  # pylint: disable=broad-except
-            statuses.append({"id": "fx:%s" % (urllib.parse.urlparse(url).hostname or "feed"), "url": url,
+            LOG.info("fx feed %s unavailable: %s", safe_url, type(err).__name__)
+            statuses.append({"id": "fx:%s" % host_label, "url": safe_url,
                              "status": "error", "checkedAt": now_str, "detail": type(err).__name__,
                              "modelsFound": 0})
     for cur in currencies:
-        prev = to_float((prev_rates.get(cur) or {}).get("rate"))
+        prev = _finite_pos_float((prev_rates.get(cur) or {}).get("rate"))
         chosen = None
         if cur in catalog_rates:
             rate, as_of = catalog_rates[cur]
-            chosen = (rate, "cloud_billing_catalog", str(as_of or now_str)[:60])
-        else:
+            f_rate = _finite_pos_float(rate)
+            if f_rate is not None:
+                chosen = (f_rate, "cloud_billing_catalog", str(as_of or now_str)[:60])
+        if chosen is None:
             for url, (feed, as_of) in feeds.items():
-                if feed.get(cur):
-                    chosen = (feed[cur], urllib.parse.urlparse(url).hostname or "feed", as_of)
+                f_rate = _finite_pos_float(feed.get(cur))
+                if f_rate is not None:
+                    chosen = (f_rate, urllib.parse.urlparse(url).hostname or "feed", as_of)
                     break
-        if chosen and prev and abs(chosen[0] - prev) / prev > 0.5:
+        if chosen and prev is not None and abs(chosen[0] - prev) / prev > 0.5:
             # A jump of more than half in one day is a feed error, not a market move: keep the last rate.
             LOG.warning("exchange rate USD/%s rejected as implausible (%.4f -> %.4f)", cur, prev, chosen[0])
             chosen = None
         if chosen:
             rates[cur] = {"rate": round(chosen[0], 6), "previous": prev, "source": chosen[1], "asOf": chosen[2]}
-        elif prev:
+        elif prev is not None:
             old = prev_rates.get(cur) or {}
             rates[cur] = {"rate": prev, "previous": prev, "source": "last_known", "asOf": old.get("asOf")}
     return rates, statuses
@@ -829,8 +829,8 @@ def diff_snapshots(prev_state, new_models, new_fx, now_str, settings=None):
     alerts = []
     prev_rates = ((prev_state.get("fx") or {}).get("rates")) or {}
     for cur, item in sorted(((new_fx or {}).get("rates") or {}).items()):
-        before = to_float((prev_rates.get(cur) or {}).get("rate"))
-        after = to_float(item.get("rate"))
+        before = _finite_pos_float((prev_rates.get(cur) or {}).get("rate"))
+        after = _finite_pos_float(item.get("rate"))
         if before and after and item.get("source") != "last_known":
             pct = (after - before) / before * 100.0
             if abs(pct) >= fx_pct:
@@ -872,25 +872,28 @@ def sync_pricing(app, actor="system", trigger="manual", fetcher=None):
     settings, version = settings_mgr.snapshot() if settings_mgr else (config.finalize(dict(config.DEFAULTS)), 1)
     prev_state = settings_mgr.pricing_state() if settings_mgr else {}
     p = _pricing_settings(settings)
-    fetcher = fetcher or make_fetcher(allowed_hosts(settings))
+    hosts = allowed_hosts(settings)
+    page_fetcher = fetcher or make_fetcher(hosts, allow_redirects=True)
+    fx_fetcher = fetcher or make_fetcher(hosts, allow_redirects=False)
     sources = []
     merged = {}
 
     # 1. Official Google price pages (fill models the catalog does not list yet).
     for url in p.get("public_sources") or []:
         sid = _page_source_id(url)
+        safe_url = config.redact_url(url)
         try:
-            found = parse_price_page(fetcher(url), source=sid)
+            found = parse_price_page(page_fetcher(url), source=sid)
             for key, entry in found.items():
                 if valid_token_entry(key, entry):
                     cur = dict(merged.get(key) or {})
                     cur.update({k: v for k, v in entry.items() if v is not None})
                     merged[key] = cur
-            sources.append({"id": sid, "url": url, "status": "ok", "checkedAt": now_str,
+            sources.append({"id": sid, "url": safe_url, "status": "ok", "checkedAt": now_str,
                             "detail": "%d models" % len(found), "modelsFound": len(found)})
         except Exception as err:  # pylint: disable=broad-except
-            LOG.info("price page %s unavailable: %s", url, type(err).__name__)
-            sources.append({"id": sid, "url": url, "status": "error", "checkedAt": now_str,
+            LOG.info("price page %s unavailable: %s", safe_url, type(err).__name__)
+            sources.append({"id": sid, "url": safe_url, "status": "error", "checkedAt": now_str,
                             "detail": type(err).__name__, "modelsFound": 0})
 
     # 2. Cloud Billing Catalog list prices (official SKUs) win over page prices.
@@ -938,35 +941,49 @@ def sync_pricing(app, actor="system", trigger="manual", fetcher=None):
     if not merged:
         merged = {k: v for k, v in (prev_state.get("models") or {}).items() if valid_token_entry(k, v)}
 
-    # 3. Exchange rates.
-    rates, fx_status = fetch_fx(currencies, settings, catalog_rates, prev_state.get("fx"), fetcher, now_str)
+    # 3. Exchange rates (reject redirects on default FX fetcher).
+    rates, fx_status = fetch_fx(currencies, settings, catalog_rates, prev_state.get("fx"), fx_fetcher, now_str)
     sources.extend(fx_status)
-    fx_obj = {"base": "USD", "rates": rates, "updatedAt": now_str}
+    failed_sources = [s["id"] for s in sources if s.get("status") == "error"]
+    any_ok = any(s.get("status") == "ok" for s in sources)
+    all_failed = bool(sources) and not any_ok
+    valid_cat_fx = any(_finite_pos_float(v[0]) is not None for v in catalog_rates.values())
+    any_fx_ok = any(s.get("status") == "ok" for s in fx_status) or valid_cat_fx
+    prev_fx = prev_state.get("fx") if isinstance(prev_state.get("fx"), dict) else {}
+    fx_updated_at = now_str if any_fx_ok else prev_fx.get("updatedAt")
+    fx_obj = {"base": "USD", "rates": rates, "updatedAt": fx_updated_at}
 
-    added_alerts = diff_snapshots(prev_state, merged, fx_obj, now_str, settings)
-    changed = (merged != (prev_state.get("models") or {})
-               or unit_prices != (prev_state.get("unitPrices") or [])
-               or rates != ((prev_state.get("fx") or {}).get("rates") or {}))
+    added_alerts = [] if all_failed else diff_snapshots(prev_state, merged, fx_obj, now_str, settings)
+    changed = (not all_failed) and (
+        merged != (prev_state.get("models") or {})
+        or unit_prices != (prev_state.get("unitPrices") or [])
+        or rates != (prev_fx.get("rates") or {})
+    )
+    new_synced_at = prev_state.get("syncedAt") if all_failed else now_str
+    new_synced_by = (prev_state.get("syncedBy") if all_failed else actor) or actor
+    last_error = ("All pricing sources failed (%s)" % ", ".join(failed_sources[:5])) if all_failed else None
 
     if settings_mgr is not None:
         def update(state):
             existing = list(state.get("alerts") or [])
             ids = {a.get("id") for a in existing}
             existing.extend(a for a in added_alerts if a["id"] not in ids)
-            state.update({"syncedAt": now_str, "syncedBy": actor, "trigger": trigger, "fx": fx_obj,
+            state.update({"syncedAt": new_synced_at, "syncedBy": new_synced_by, "trigger": trigger,
+                          "lastAttemptAt": now_str, "fx": fx_obj,
                           "models": merged, "unitPrices": unit_prices, "sources": sources,
-                          "alerts": existing[-100:], "lastError": None,
+                          "alerts": existing[-100:], "lastError": last_error,
                           "catalogServices": catalog_services, "storage": storage})
             return state
 
-        bump = bool(changed or added_alerts or not prev_state.get("syncedAt"))
+        bump = bool((not all_failed) and (changed or added_alerts or not prev_state.get("syncedAt")))
         settings_mgr.mutate_pricing(update, actor, bump_cache=bump)
         saved = settings_mgr.pricing_state()
         if bump and hasattr(app, "on_settings_changed"):
             app.on_settings_changed()
     else:
-        saved = {"syncedAt": now_str, "syncedBy": actor, "trigger": trigger, "fx": fx_obj, "models": merged,
-                 "unitPrices": unit_prices, "sources": sources, "alerts": added_alerts, "lastError": None,
+        saved = {"syncedAt": new_synced_at, "syncedBy": new_synced_by, "trigger": trigger,
+                 "lastAttemptAt": now_str, "fx": fx_obj, "models": merged,
+                 "unitPrices": unit_prices, "sources": sources, "alerts": added_alerts, "lastError": last_error,
                  "catalogServices": catalog_services, "storage": storage}
     return format_pricing_response(saved, settings, new_alerts_count=len(added_alerts))
 
@@ -986,8 +1003,9 @@ def fx_rate(ctx, currency):
     if cur == "USD":
         return {"rate": 1.0, "source": "identity", "asOf": None}
     item = (((_state(ctx).get("fx") or {}).get("rates")) or {}).get(cur)
-    if isinstance(item, dict) and to_float(item.get("rate")):
-        return {"rate": float(item["rate"]), "source": item.get("source"), "asOf": item.get("asOf")}
+    val = _finite_pos_float(item.get("rate")) if isinstance(item, dict) else None
+    if val is not None:
+        return {"rate": val, "source": item.get("source"), "asOf": item.get("asOf")}
     return None
 
 
@@ -1026,9 +1044,12 @@ def effective_token_rates(ctx, currency=None):
         if valid_token_entry(key, item):
             combined[key] = dict(item)
     for item in _pricing_settings(ctx.settings).get("model_overrides") or []:
-        combined[item["model"]] = {"input": item.get("input"), "output": item.get("output"),
-                                   "cached": item.get("cached"), "source": "override",
-                                   "label": models.display_from_key(item["model"])}
+        mkey = models.normalize_model_id(item.get("model"))
+        if not mkey:
+            continue
+        combined[mkey] = {"input": item.get("input"), "output": item.get("output"),
+                          "cached": item.get("cached"), "source": "override",
+                          "label": models.display_from_key(mkey)}
     out = {}
     for key, item in combined.items():
         inp, outp, cached = (to_float(item.get(k)) for k in ("input", "output", "cached"))
@@ -1073,14 +1094,25 @@ def model_aliases(ctx):
 # API responses
 # ---------------------------------------------------------------------------
 
+def _last_attempt_at(state):
+    if not isinstance(state, dict):
+        return None
+    val = state.get("lastAttemptAt")
+    if val:
+        return val
+    checked = [str(s.get("checkedAt")) for s in (state.get("sources") or ()) if isinstance(s, dict) and s.get("checkedAt")]
+    return max(checked) if checked else state.get("syncedAt")
+
+
 def pricing_alert_summary(settings_mgr):
     """Compact summary embedded in /api/v1/bootstrap and /api/v1/finops/summary."""
     if settings_mgr is None:
-        return {"syncedAt": None, "fx": None, "unacknowledgedCount": 0, "alerts": []}
+        return {"syncedAt": None, "lastAttemptAt": None, "lastError": None, "fx": None, "unacknowledgedCount": 0, "alerts": []}
     state = settings_mgr.pricing_state()
     unack = sorted((a for a in (state.get("alerts") or []) if not a.get("acknowledgedAt")),
                    key=lambda a: a.get("at") or "", reverse=True)
-    return {"syncedAt": state.get("syncedAt"), "trigger": state.get("trigger"), "fx": state.get("fx"),
+    return {"syncedAt": state.get("syncedAt"), "lastAttemptAt": _last_attempt_at(state),
+            "lastError": state.get("lastError"), "trigger": state.get("trigger"), "fx": state.get("fx"),
             "unacknowledgedCount": len(unack), "alerts": unack[:10]}
 
 
@@ -1093,8 +1125,12 @@ def format_pricing_response(state, settings, new_alerts_count=0, currency=None):
         explicit_cur = ""
     display = (explicit_cur or p.get("currency") or (((settings or {}).get("governance") or {}).get("antigravity") or {})
                .get("currency") or "USD").upper()
-    display_rate = to_float(((fx.get("rates") or {}).get(display) or {}).get("rate")) if display != "USD" else 1.0
-    overrides = {o["model"]: o for o in p.get("model_overrides") or []}
+    display_rate = _finite_pos_float(((fx.get("rates") or {}).get(display) or {}).get("rate")) if display != "USD" else 1.0
+    overrides = {}
+    for o in p.get("model_overrides") or []:
+        mkey = models.normalize_model_id(o.get("model"))
+        if mkey:
+            overrides[mkey] = o
     rows = []
     for key, item in sorted((state.get("models") or {}).items()):
         if not valid_token_entry(key, item) or key in overrides:
@@ -1128,6 +1164,7 @@ def format_pricing_response(state, settings, new_alerts_count=0, currency=None):
     alerts = sorted(state.get("alerts") or [], key=lambda a: a.get("at") or "", reverse=True)
     return {
         "syncedAt": state.get("syncedAt"), "syncedBy": state.get("syncedBy"), "trigger": state.get("trigger"),
+        "lastAttemptAt": _last_attempt_at(state), "lastError": state.get("lastError"),
         "fx": fx, "displayCurrency": display, "displayRate": display_rate,
         "models": model_rows, "unitPrices": unit_rows,
         "sources": state.get("sources") or [], "storage": state.get("storage"),

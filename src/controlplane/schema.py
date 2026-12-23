@@ -413,8 +413,7 @@ class Source:
         if self.sharded:
             where.append("_TABLE_SUFFIX BETWEEN @%s AND @%s" % sfx)
         if self.schema is not None and self.schema.ingestion_partitioned:
-            where.append("_PARTITIONTIME >= TIMESTAMP_SUB(@%s, INTERVAL 3 DAY)" % start)
-            where.append("_PARTITIONTIME < TIMESTAMP_ADD(@%s, INTERVAL 3 DAY)" % end)
+            where.append(_partitiontime_clause(start, end))
         where.append("%s >= @%s" % (quote_ident(col), start))
         where.append("%s < @%s" % (quote_ident(col), end))
         scoped = project_filter_sql(self.schema, self.project_filter)
@@ -425,6 +424,13 @@ class Source:
             where.append(excl)
         qualify = dedup_qualify_sql(self.schema, col)
         return "%s AS (SELECT * FROM %s WHERE %s%s)" % (name, self.fq(), " AND ".join(where), qualify)
+
+
+def _partitiontime_clause(start, end):
+    """Ingestion-time partition pruning predicate that retains uncommitted streaming-buffer rows
+    (_PARTITIONTIME IS NULL) while cushioning the start boundary by 1 day and end boundary by 3 days."""
+    return ("(_PARTITIONTIME IS NULL OR (_PARTITIONTIME >= TIMESTAMP_SUB(TIMESTAMP_TRUNC(@%s, DAY), INTERVAL 1 DAY) "
+            "AND _PARTITIONTIME < TIMESTAMP_ADD(@%s, INTERVAL 3 DAY)))" % (start, end))
 
 
 _SCALAR_UNION_TYPES = frozenset({"TIMESTAMP", "STRING", "INT64", "FLOAT64", "BOOL", "DATE", "NUMERIC", "BIGNUMERIC"})
@@ -535,14 +541,15 @@ class UnionSource:
                     selects.append("%s AS %s" % (quote_ident(snode.name), q_out))
                 elif snode.type == "JSON" and snode.mode != "REPEATED":
                     selects.append("%s AS %s" % (quote_ident(snode.name), q_out))
+                elif snode.type == "STRING" and snode.mode != "REPEATED":
+                    selects.append("SAFE.PARSE_JSON(%s) AS %s" % (quote_ident(snode.name), q_out))
                 else:
                     selects.append("TO_JSON(%s) AS %s" % (quote_ident(snode.name), q_out))
             where = []
             if src.sharded:
                 where.append("_TABLE_SUFFIX BETWEEN @%s AND @%s" % sfx)
             if src.schema is not None and src.schema.ingestion_partitioned:
-                where.append("_PARTITIONTIME >= TIMESTAMP_SUB(@%s, INTERVAL 3 DAY)" % start)
-                where.append("_PARTITIONTIME < TIMESTAMP_ADD(@%s, INTERVAL 3 DAY)" % end)
+                where.append(_partitiontime_clause(start, end))
             where.append("%s >= @%s" % (quote_ident(col), start))
             where.append("%s < @%s" % (quote_ident(col), end))
             scoped = project_filter_sql(src.schema, getattr(src, "project_filter", None))

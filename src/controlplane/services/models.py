@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
+import math
 import re
 
 from .. import caps_client, config, identity, timeutil
@@ -346,8 +347,8 @@ def billing_rows(ctx, src, rng, per_bucket=True, include_project=None):
     want_proj = per_bucket if include_project is None else bool(include_project)
     with_proj = bool(want_proj and f.get("project"))
     sql = ("WITH %s\nSELECT %s AS bucket, %s AS sku, %s AS service, %s AS unit, %s AS pricing_unit, %s"
-           "SUM(IFNULL(%s, 0)) AS amount, SUM(IFNULL(%s, 0)) AS cost, ANY_VALUE(%s) AS currency\n"
-           "FROM bil b WHERE %s AND %s%s\nGROUP BY bucket, sku, service, unit, pricing_unit%s"
+           "SUM(IFNULL(%s, 0)) AS amount, SUM(IFNULL(%s, 0)) AS cost, %s AS currency\n"
+           "FROM bil b WHERE %s AND %s%s\nGROUP BY bucket, sku, service, unit, pricing_unit%s, currency"
            % (src.cte("bil", start="start_ts"), bucket, f["sku"], f["service"] or "CAST(NULL AS STRING)",
               f["unit"] or "CAST(NULL AS STRING)", f["pricing_unit"] or "CAST(NULL AS STRING)",
               ("%s AS project, " % f["project"]) if with_proj else "",
@@ -443,14 +444,26 @@ def usage_data(ctx, rng):
         ok, rows = res["billing"]
         if ok and rows is not None:
             ctx.add_source(bsrc.label)
+            filtered_rows = []
             for row in rows:
                 sku = row.get("sku") or ""
                 service = row.get("service") or ""
                 if is_excluded(sku, ctx.excluded_patterns) or is_excluded(service, ctx.excluded_patterns):
                     continue
+                if parse_sku(sku, service) is None:
+                    continue  # not model usage (compute, storage, licenses): reported by FinOps only
+                filtered_rows.append(row)
+            from . import finops as finops_service
+            norm_rows, norm_ccy = finops_service.normalize_currency_rows(
+                ctx, filtered_rows, ("cost",), source_label=bsrc.label)
+            if norm_ccy:
+                currency = norm_ccy
+            for row in norm_rows:
+                sku = row.get("sku") or ""
+                service = row.get("service") or ""
                 info = parse_sku(sku, service)
                 if info is None:
-                    continue  # not model usage (compute, storage, licenses): reported by FinOps only
+                    continue
                 currency = currency or row.get("currency")
                 cost = to_float(row.get("cost")) or 0.0
                 amount = to_float(row.get("amount")) or 0.0
@@ -815,14 +828,15 @@ def _recently_started(ctx, keys, today):
     return recent
 
 
-def model_flags(ctx, keys):
-    """Returns ({key: enabled}, {key: isNew}) and records newly seen keys in the catalog snapshot."""
+def model_flags(ctx, keys, *, record=False):
+    """Returns ({key: enabled}, {key: isNew}). Only records newly seen keys (and runs the 90-day baseline scan)
+    when `record=True` for an authenticated non-guest admin, so GET requests never mutate settings."""
     cat = ctx.settings["model_catalog"]
     disabled = set(cat.get("disabled_models") or [])
     known = cat.get("known_models") or []
     today = timeutil.today_in(ctx.tz_name)
     ident = getattr(ctx, "identity", None)
-    can_record = bool(ident is not None and getattr(ident, "can_write", False) and
+    can_record = bool(record and ident is not None and getattr(ident, "can_write", False) and
                       getattr(ident, "auth_mode", "") != "guest")
     if keys and can_record and ctx.app is not None and getattr(ctx.app, "settings", None) is not None:
         new_keys = [k for k in keys if k not in {e.get("key") for e in known if isinstance(e, dict)}]
@@ -860,25 +874,50 @@ def _has_caps_cost(entry):
     return all(bool(s.get("hasCost")) and bool(s.get("costComplete", True)) for s in caps_slots)
 
 
-def _caps_currency_scale(entry, est_currency, est_fx):
-    caps_ccy = str(entry.get("capsCurrency") or "USD").upper()
-    target = str(est_currency or "USD").upper()
+def _caps_currency_scale(entry, est_currency, est_fx, ctx=None):
+    """Multiplier converting `entry["capsCurrency"]` to `est_currency` via USD pivot, or None when FX is unavailable
+    (never returns 1.0 for mismatched currencies)."""
+    caps_ccy = str(entry.get("capsCurrency") or "USD").strip().upper()
+    target = str(est_currency or "USD").strip().upper()
     if caps_ccy == target:
         return 1.0
-    if caps_ccy == "USD" and isinstance(est_fx, dict):
-        try:
-            rate = float(est_fx.get("rate"))
-            if rate > 0:
-                return rate
-        except (TypeError, ValueError):
-            pass
-    return 1.0
+
+    def _usd_to(ccy):
+        if ccy == "USD":
+            return 1.0
+        if ccy == target and isinstance(est_fx, dict):
+            fx_ccy = str(est_fx.get("currency") or target).strip().upper()
+            if fx_ccy == ccy:
+                try:
+                    rate = float(est_fx.get("rate"))
+                    if math.isfinite(rate) and rate > 0:
+                        return rate
+                except (TypeError, ValueError):
+                    pass
+        if ctx is not None:
+            from . import pricing_sync
+            info = pricing_sync.fx_rate(ctx, ccy)
+            if isinstance(info, dict):
+                try:
+                    rate = float(info.get("rate"))
+                    if math.isfinite(rate) and rate > 0:
+                        return rate
+                except (TypeError, ValueError):
+                    pass
+        return None
+
+    r_caps = _usd_to(caps_ccy)
+    r_target = _usd_to(target)
+    if r_caps is not None and r_target is not None:
+        return r_target / r_caps
+    return None
 
 
 def _estimated_model_cost(entry, rate, caps_scale=1.0):
     """Returns (total_cost, {day: cost}) for one model entry. Prefers authoritative Caps API `list_cost` on Antigravity
     and log slots when complete (already accounting for cached-token discounts, tiers, and included-quota waivers), and
-    falls back to per-1M rates with explicit cached-token pricing."""
+    falls back to per-1M rates with explicit cached-token pricing. When `caps_scale` is None, unconvertible Caps costs
+    are omitted (never mixed at 1:1)."""
     inp_r = float((rate or {}).get("input") or 0.0) / 1_000_000.0
     out_r = float((rate or {}).get("output") or 0.0) / 1_000_000.0
     has_cache_r = bool(rate) and rate.get("cached") is not None
@@ -895,7 +934,7 @@ def _estimated_model_cost(entry, rate, caps_scale=1.0):
             for day, v in (entry["mon"].get("daily") or {}).items():
                 daily[day] = daily.get(day, 0.0) + v * inp_r
     for day, agy in (entry.get("agy") or {}).items():
-        if agy.get("hasCost") and agy.get("costComplete", True):
+        if caps_scale is not None and agy.get("hasCost") and agy.get("costComplete", True):
             daily[day] = daily.get(day, 0.0) + float(agy["cost"]) * caps_scale
         elif rate:
             prompt = agy.get("prompt", 0)
@@ -905,7 +944,7 @@ def _estimated_model_cost(entry, rate, caps_scale=1.0):
             daily[day] = daily.get(day, 0.0) + prompt * inp_r + cached * cache_r + (cand + rem) * out_r
     if entry.get("mon") is None:
         for day, slot in (entry.get("logs") or {}).items():
-            if slot.get("hasCost") and slot.get("costComplete", True):
+            if caps_scale is not None and slot.get("hasCost") and slot.get("costComplete", True):
                 daily[day] = daily.get(day, 0.0) + float(slot["cost"]) * caps_scale
             elif rate:
                 daily[day] = daily.get(day, 0.0) + (slot.get("input", 0) * inp_r + slot.get("output", 0) * out_r
@@ -1012,11 +1051,17 @@ def build_usage(ctx, rng, data=None):
                 skus_out = []
             else:
                 _, rate_info = pricing_sync.lookup_model_rate(rates_map, key, pricing_sync.model_aliases(ctx))
-                caps_scale = _caps_currency_scale(entry, est_currency, est_fx)
+                raw_has_caps = _has_caps_cost(entry)
+                caps_scale = _caps_currency_scale(entry, est_currency, est_fx, ctx=ctx)
+                if caps_scale is None and raw_has_caps:
+                    caps_ccy = str(entry.get("capsCurrency") or "USD").strip().upper()
+                    ctx.warn("pricing:fx", "currency_mismatch",
+                             "Caps API cost currency (%s) could not be converted to %s without exchange rates; "
+                             "unconvertible Caps costs were omitted." % (caps_ccy, est_currency))
                 est_val, est_daily = _estimated_model_cost(entry, rate_info, caps_scale=caps_scale)
                 est_daily_by_key[key] = est_daily
-                has_caps = _has_caps_cost(entry)
-                cost = round(est_val, 6) if (rate_info or has_caps or not tokens["total"]) else None
+                has_caps = raw_has_caps and caps_scale is not None
+                cost = round(est_val, 6) if (rate_info or has_caps) else None
                 skus_out = []
                 if rate_info:
                     waived_all = bool(cost == 0.0 and entry.get("capsQuota") and
@@ -1199,13 +1244,19 @@ def _model_top_users(ctx, rng, model_key):
     caps = caps_usage.user_rows(ctx, rng)
     if caps is None:
         return None
+    from . import credit_ledger
+    ag = (ctx.settings.get("governance") or {}).get("antigravity") or {}
+    prefixes = credit_ledger.credit_prefixes(ag)
+    with_agy = bool((ctx.settings.get("modules") or {}).get("antigravity", True))
     pmap = caps_usage.price_map(ctx)
     ccy = caps.get("currency") or "USD"
     by_user = {}
     for email, row in (caps.get("rows") or {}).items():
         if not identity.is_person_key(email):
             continue
-        user_models = caps_usage.model_entries(row, (), ccy, email=email, price_map=pmap)
+        user_models = caps_usage.model_entries(row, prefixes, ccy, email=email, price_map=pmap)
+        if not with_agy:
+            user_models = [m for m in user_models if m.get("surface") != "antigravity"]
         matched = [m for m in user_models if normalize_model_id(m["model"]) == model_key]
         if not matched:
             continue
@@ -1259,9 +1310,9 @@ def detail(ctx):
     status = data["status"]
     any_tokens = bool(status["monitoring"] or status["billing"] or status["agy"] or status.get("logs"))
     estimate_mode = bool(not status["billing"] and any_tokens)
-    has_cost = bool(status["billing"] or estimate_mode)
     disabled = set((ctx.settings.get("model_catalog") or {}).get("disabled_models") or ())
     if item is None:
+        item_has_cost = bool(status["billing"])
         name = display_from_key(key)
         item = {
             "key": key, "name": name, "vendor": vendor_for(name),
@@ -1270,11 +1321,12 @@ def detail(ctx):
             else {"input": None, "output": None, "cached": None, "total": None},
             "invocations": 0 if status["invocations"] else None,
             "errorRate": None, "otherUsage": [],
-            "cost": 0.0 if has_cost else None, "costEstimated": estimate_mode,
-            "costBasis": "billing_export" if status["billing"] else ("list_price" if estimate_mode else None),
+            "cost": 0.0 if item_has_cost else None, "costEstimated": estimate_mode,
+            "costBasis": "billing_export" if status["billing"] else None,
             "quotaBreakdown": None,
-            "share": 0.0 if has_cost else None, "skus": [],
+            "share": 0.0 if item_has_cost else None, "skus": [],
         }
+    has_cost = bool(status["billing"] or (estimate_mode and item.get("cost") is not None))
 
     daily_tok = _daily_tokens_by_kind(entry) if entry is not None else {}
     inp_vals = timeutil.fold(rng, [(d, v["input"]) for d, v in daily_tok.items()], int)
@@ -1302,7 +1354,7 @@ def detail(ctx):
             from . import pricing_sync
             rates_map, est_ccy, est_fx = pricing_sync.effective_token_rates(ctx)
             _, rate_info = pricing_sync.lookup_model_rate(rates_map, key, pricing_sync.model_aliases(ctx))
-            caps_scale = _caps_currency_scale(entry, est_ccy, est_fx)
+            caps_scale = _caps_currency_scale(entry, est_ccy, est_fx, ctx=ctx)
             _, cost_daily = _estimated_model_cost(entry, rate_info, caps_scale=caps_scale)
     cost_vals = [round(v, 4) for v in timeutil.fold(rng, list(cost_daily.items()))] if has_cost else []
     cost_trend = timeutil.timeline(rng, [

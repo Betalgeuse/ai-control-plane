@@ -263,15 +263,21 @@ class CentralAuditCtxTest(unittest.TestCase):
         self.assertIsNone(src_all.exclude_projects)
         self.assertNotIn(" IN (", src_all.cte("da"))
 
-        # 2) Organization scope + exclusions -> no IN (...), emits NOT IN (excluded)
+        # 2) Unfiltered organization scope + exclusions -> no IN (...), emits NOT IN (excluded)
         ctx_org = make_ctx(registry, scope_type="organization", scope_ids=["123456"],
-                           scan_all_projects=False, excluded_projects=["temp-drop-01"])
+                           scope_filter="none", scan_all_projects=False, excluded_projects=["temp-drop-01"])
         src_org = ctx_org.audit_source(LOGICAL)
         self.assertIsNone(src_org.project_filter)
         self.assertEqual(src_org.exclude_projects, ("temp-drop-01",))
         sql_org = src_org.cte("da")
         self.assertNotIn(" IN (", sql_org.replace("NOT IN (", ""))
         self.assertIn("NOT IN ('temp-drop-01')", sql_org)
+
+        # 2b) Organization scope with scope_filter=gemini_enterprise keeps IN (...) allowlist (DEF-F-P2-141)
+        ctx_org_ge = make_ctx(registry, scope_type="organization", scope_ids=["123456"],
+                              scope_filter="gemini_enterprise", scan_all_projects=False)
+        src_org_ge = ctx_org_ge.audit_source(LOGICAL)
+        self.assertEqual(src_org_ge.project_filter, ("acme-prod", "acme-dev-01"))
 
         # 3) Explicit single spoke filter (?project=acme-dev-01) -> keeps IN ('acme-dev-01')
         ctx_one = make_ctx(registry, scan_all_projects=True, params={"project": "acme-dev-01"})

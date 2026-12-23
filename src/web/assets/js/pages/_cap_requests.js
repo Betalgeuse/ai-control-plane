@@ -73,7 +73,7 @@ export function readApproval(values) {
 }
 
 function requestFacts(r) {
-  const asked = CAP_KEYS.filter((k) => isNum(r.requested[k]));
+  const asked = CAP_KEYS.filter((k) => isNum((r.requested || {})[k]));
   return kv([
     [t('Requested cap'), h('span', { class: 'fw-600' }, capAmounts(r.requested, r.currency))],
     [t('Cap when asked'), capAmounts(r.current, r.currency, asked)],
@@ -93,7 +93,7 @@ function openDecision(r, action, done) {
   }[action];
   const inputs = {};
   if (approve) {
-    CAP_KEYS.filter((k) => isNum(r.requested[k])).forEach((k) => {
+    CAP_KEYS.filter((k) => isNum((r.requested || {})[k])).forEach((k) => {
       inputs[k] = textInput({ value: String(r.requested[k]), type: 'number', attrs: { min: 0, step: k === 'costCap' ? 'any' : 1, 'aria-label': t(CAP_LABELS[k]) } });
     });
   }
@@ -161,7 +161,7 @@ function openDecision(r, action, done) {
 export function requestColumns(onAction) {
   return [
     { key: 'email', label: t('User'), render: (r) => identityCell(r), value: (r) => r.email },
-    { key: 'requested', label: t('Requested cap'), render: (r) => h('div', { class: 'cell-stack' }, h('span', { class: 'fw-600' }, capAmounts(r.requested, r.currency)), h('span', { class: 'cell-sub' }, t('Now: {cap}', { cap: capAmounts(r.current, r.currency, CAP_KEYS.filter((k) => isNum(r.requested[k]))) }))), value: (r) => capAmounts(r.requested, r.currency) },
+    { key: 'requested', label: t('Requested cap'), render: (r) => h('div', { class: 'cell-stack' }, h('span', { class: 'fw-600' }, capAmounts(r.requested, r.currency)), h('span', { class: 'cell-sub' }, t('Now: {cap}', { cap: capAmounts(r.current, r.currency, CAP_KEYS.filter((k) => isNum((r.requested || {})[k]))) }))), value: (r) => capAmounts(r.requested, r.currency) },
     { key: 'reason', label: t('Reason given'), wrap: true, render: (r) => h('div', { class: 'cell-stack' }, h('span', null, r.reason || DASH), h('span', { class: 'cell-sub' }, t(DURATION_LABELS[r.duration] || r.duration || DASH))), value: (r) => r.reason || '' },
     { key: 'createdAt', label: t('Requested at'), render: (r) => h('div', { class: 'cell-stack' }, h('span', null, fmt.dateTime(r.createdAt)), h('span', { class: 'cell-sub' }, fmt.relative(r.createdAt))), value: (r) => r.createdAt },
     {
@@ -196,10 +196,11 @@ export function capRequestsCard(ctx, { onCount = null, onApproved = null } = {})
   let ac = null;
   const filter = selectInput([['open', STATUS_LABELS.open], ['approved', STATUS_LABELS.approved], ['rejected', STATUS_LABELS.rejected], ['cancelled', STATUS_LABELS.cancelled], ['all', 'All requests']]
     .map(([value, label]) => ({ value, label: t(label) })), status, (v) => { status = v; reload(); }, { 'aria-label': t('Filter by status') });
+  const refreshBtn = button({ label: t('Refresh'), icon: 'refresh', size: 'sm', onClick: () => reload(true) });
   const el = card({
     title: h('div', { class: 'row' }, t('Cap increase requests'), count),
     subtitle: t('People who asked for a higher cap. Approving sets a cap for that person and restores access when the new cap allows it.'),
-    actions: h('div', { class: 'row' }, filter, button({ label: t('Refresh'), icon: 'refresh', size: 'sm', onClick: () => reload(true) })),
+    actions: h('div', { class: 'row' }, filter, refreshBtn),
     flush: true, body: host,
   });
   el.setAttribute('data-testid', 'cap-requests');
@@ -229,10 +230,15 @@ export function capRequestsCard(ctx, { onCount = null, onApproved = null } = {})
     ac = new AbortController();
     const mine = ac;
     if (ctx.signal && ctx.signal.aborted) return;
+    if (!cursor) {
+      el.setAttribute('aria-busy', 'true');
+      setBusy(refreshBtn, true);
+      mount(host, h('div', { class: 'card-body' }, skeleton('lines')));
+    }
     try {
       const res = await api.get(PATH, { status, cursor, fresh: fresh ? '1' : null }, { signal: mine.signal });
       if (mine !== ac || mine.signal.aborted) return;
-      const d = res.data || {};
+      const d = (res && res.data) || {};
       if (d.supported === false) {   // an older Caps API: nothing to show
         el.hidden = true;
         showCount(null);
@@ -245,6 +251,11 @@ export function capRequestsCard(ctx, { onCount = null, onApproved = null } = {})
       if (isAbort(e) || mine !== ac) return;
       showCount(null);
       mount(host, errorState(e, { compact: true, onRetry: () => reload(true) }));
+    } finally {
+      if (mine === ac && !cursor) {
+        el.removeAttribute('aria-busy');
+        setBusy(refreshBtn, false);
+      }
     }
   }
   reload();

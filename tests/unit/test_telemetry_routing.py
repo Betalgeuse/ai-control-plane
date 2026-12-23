@@ -448,10 +448,34 @@ class GetRoutingFastPathTest(unittest.TestCase):
 
 class RoutingWebhookSecurityTests(unittest.TestCase):
     def test_notify_blocks_redirects(self):
-        from controlplane.services import telemetry_routing
-        h = telemetry_routing._NoRedirectHandler()
-        with self.assertRaises(ValueError):
-            h.redirect_request(None, None, 302, "Found", {}, "http://169.254.169.254/computeMetadata/v1/")
+        from controlplane import config
+        from controlplane.services import base, telemetry_routing
+
+        class _RedirectConn:
+            sock = None
+            def __init__(self, host, pinned_ip, **kw):
+                pass
+            def connect(self):
+                pass
+            def request(self, *a, **kw):
+                pass
+            def getresponse(self):
+                r = mock.MagicMock()
+                r.status = 302
+                r.reason = "Found"
+                r.getheader.return_value = "http://169.254.169.254/computeMetadata/v1/"
+                return r
+            def close(self):
+                pass
+
+        with mock.patch.object(config, "resolve_public_ips", return_value=["93.184.216.34"]), \
+                mock.patch.object(base, "_PinnedHTTPSConnection", _RedirectConn):
+            with self.assertRaises(ValueError):
+                base.open_pinned_https("https://chat.googleapis.com/v1/spaces/x/messages",
+                                       method="POST", allow_redirects=False)
+        with mock.patch.object(base, "open_pinned_https") as m_open:
+            telemetry_routing.notify({"webhook": "https://chat.googleapis.com/v1/spaces/x/messages"}, "hi")
+        self.assertIs(m_open.call_args.kwargs.get("allow_redirects"), False)
 
 
 if __name__ == "__main__":

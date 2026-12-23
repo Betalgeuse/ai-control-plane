@@ -15,6 +15,8 @@ export class ApiError extends Error {
 
 // A POST without an answer may have been carried out: saying that it failed would be a guess.
 const NO_ANSWER = 'No answer from the server, so it is not known whether the change was saved. Reload the page and check before you try again.';
+const READ_TIMEOUT_MS = 60_000;
+const WRITE_TIMEOUT_MS = 210_000;
 
 let csrfToken = null;
 let onUnauthenticated = null;
@@ -32,7 +34,7 @@ export function setForbiddenHandler(fn) {
   onForbidden = fn;
 }
 
-async function request(method, path, { params, body, signal } = {}) {
+async function request(method, path, { params, body, signal, timeoutMs } = {}) {
   const url = new URL(path, window.location.origin);
   if (url.origin !== window.location.origin || !url.pathname.startsWith('/api/')) {
     throw new ApiError(0, 'bad_request', 'Refusing a request outside the application API.');
@@ -43,11 +45,47 @@ async function request(method, path, { params, body, signal } = {}) {
     }
   }
   const mutating = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(method);
+  const ms = typeof timeoutMs === 'number' && timeoutMs > 0 ? timeoutMs : (mutating ? WRITE_TIMEOUT_MS : READ_TIMEOUT_MS);
+  let timedOut = false;
+  let timer = null;
+  let cleanupSignal = null;
+  let requestSignal = signal;
+  if (typeof AbortController !== 'undefined') {
+    const timeoutAc = new AbortController();
+    timer = setTimeout(() => {
+      timedOut = true;
+      timeoutAc.abort();
+    }, ms);
+    if (!signal) {
+      requestSignal = timeoutAc.signal;
+    } else if (
+      typeof AbortSignal !== 'undefined'
+      && typeof AbortSignal.any === 'function'
+      && signal instanceof AbortSignal
+      && timeoutAc.signal instanceof AbortSignal
+    ) {
+      requestSignal = AbortSignal.any([signal, timeoutAc.signal]);
+    } else {
+      const merged = new AbortController();
+      const abortMerged = () => merged.abort();
+      if (signal.aborted) {
+        merged.abort();
+      } else {
+        signal.addEventListener('abort', abortMerged, { once: true });
+        timeoutAc.signal.addEventListener('abort', abortMerged, { once: true });
+        cleanupSignal = () => {
+          if (typeof signal.removeEventListener === 'function') signal.removeEventListener('abort', abortMerged);
+          if (typeof timeoutAc.signal.removeEventListener === 'function') timeoutAc.signal.removeEventListener('abort', abortMerged);
+        };
+      }
+      requestSignal = merged.signal;
+    }
+  }
   const init = {
     method,
     credentials: 'same-origin',
     cache: 'no-store',
-    signal,
+    signal: requestSignal,
     headers: { Accept: 'application/json' },
   };
   if (mutating) {
@@ -57,18 +95,29 @@ async function request(method, path, { params, body, signal } = {}) {
   }
 
   let res;
-  try {
-    res = await fetch(url.toString(), init);
-  } catch (err) {
-    if (err && err.name === 'AbortError') throw err;
-    throw new ApiError(0, 'network', mutating ? NO_ANSWER : 'The server could not be reached.');
-  }
-
   let json = null;
   try {
-    json = await res.json();
-  } catch (e) {
-    json = null;
+    try {
+      res = await fetch(url.toString(), init);
+    } catch (err) {
+      if (timedOut && !(signal && signal.aborted)) {
+        throw new ApiError(0, 'network', mutating ? NO_ANSWER : 'The server did not answer in time.');
+      }
+      if (err && err.name === 'AbortError') throw err;
+      throw new ApiError(0, 'network', mutating ? NO_ANSWER : 'The server could not be reached.');
+    }
+
+    try {
+      json = await res.json();
+    } catch (e) {
+      if (timedOut && !(signal && signal.aborted)) {
+        throw new ApiError(0, 'network', mutating ? NO_ANSWER : 'The server did not answer in time.');
+      }
+      json = null;
+    }
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+    if (cleanupSignal) cleanupSignal();
   }
 
   if ([502, 503, 504].includes(res.status) && mutating && !(json && json.error)) throw new ApiError(res.status, 'network', NO_ANSWER);
@@ -89,8 +138,8 @@ async function request(method, path, { params, body, signal } = {}) {
 }
 
 export const api = {
-  get: (path, params, opts = {}) => request('GET', path, { params, signal: opts.signal }),
-  post: (path, body, opts = {}) => request('POST', path, { body, signal: opts.signal }),
+  get: (path, params, opts = {}) => request('GET', path, { params, signal: opts.signal, timeoutMs: opts.timeoutMs }),
+  post: (path, body, opts = {}) => request('POST', path, { body, signal: opts.signal, timeoutMs: opts.timeoutMs }),
 };
 
 export function isAbort(err) {

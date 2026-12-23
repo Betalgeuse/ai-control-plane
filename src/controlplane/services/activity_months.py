@@ -12,6 +12,7 @@ import logging
 import re
 
 from .. import caps_client, config, timeutil
+from . import base as _base
 from . import caps_usage, monitoring
 
 LOG = logging.getLogger("controlplane.activity_months")
@@ -56,7 +57,7 @@ def _partitions_ref(project, dataset):
     return "`%s.%s.INFORMATION_SCHEMA.PARTITIONS`" % (project, dataset)
 
 
-def _audit_months(ctx):
+def _audit_months(ctx, errors=None):
     """Months discovered from audit dataset daily partitions and date-sharded tables (metadata only)."""
     buckets = {"all": set(), "models": set(), "users": set(), "antigravity": set()}
     if not config.workspace_configured(ctx.settings):
@@ -87,10 +88,12 @@ def _audit_months(ctx):
                 _classify_audit_table(row.get("table_name") or "", ym, buckets)
     except Exception as err:  # pylint: disable=broad-except
         LOG.info("audit partition month discovery unavailable: %s", type(err).__name__)
+        if errors is not None:
+            errors.append("audit")
     return buckets
 
 
-def _billing_months(ctx):
+def _billing_months(ctx, errors=None):
     """Months discovered from the configured billing export table's partitions (metadata only)."""
     months = set()
     if not config.billing_configured(ctx.settings):
@@ -117,10 +120,12 @@ def _billing_months(ctx):
                 months.add(ym)
     except Exception as err:  # pylint: disable=broad-except
         LOG.info("billing partition month discovery unavailable: %s", type(err).__name__)
+        if errors is not None:
+            errors.append("billing")
     return months
 
 
-def _caps_months(ctx, today):
+def _caps_months(ctx, today, errors=None):
     """Months with Antigravity or Gemini Platform activity reported by the Caps API (1 day-granularity call)."""
     buckets = {"all": set(), "models": set(), "users": set(), "antigravity": set()}
     if caps_client.client_for(ctx) is None:
@@ -132,8 +137,12 @@ def _caps_months(ctx, today):
         got = caps_usage.facts(sub, rng, "surface")
     except Exception as err:  # pylint: disable=broad-except
         LOG.info("caps month discovery unavailable: %s", type(err).__name__)
+        if errors is not None:
+            errors.append("caps")
         return buckets
     if not got:
+        if errors is not None and any(w.get("code") in _base.TRANSIENT_CODES for w in getattr(sub, "warnings", ())):
+            errors.append("caps")
         return buckets
     for day, item in got.get("rows") or ():
         if not (item.get("requests") or item.get("total_tokens")):
@@ -148,12 +157,14 @@ def _caps_months(ctx, today):
     return buckets
 
 
-def _monitoring_months(ctx):
+def _monitoring_months(ctx, errors=None):
     """Months with Gemini Platform token metrics in Cloud Monitoring (fallback when Billing Export is off)."""
     try:
         return monitoring.active_months(ctx, days=180)
     except Exception as err:  # pylint: disable=broad-except
         LOG.info("monitoring month discovery unavailable: %s", type(err).__name__)
+        if errors is not None:
+            errors.append("monitoring")
         return set()
 
 
@@ -168,39 +179,59 @@ def discover(ctx):
     cur_ym = today.strftime("%Y-%m")
 
     def compute(c):
-        tasks = {"audit": lambda: _audit_months(c)}
+        errors = []
+        tasks = {"audit": lambda: _audit_months(c, errors)}
         has_billing = config.billing_configured(c.settings)
         if has_billing:
-            tasks["billing"] = lambda: _billing_months(c)
+            tasks["billing"] = lambda: _billing_months(c, errors)
         if caps_client.client_for(c) is not None:
-            tasks["caps"] = lambda: _caps_months(c, today)
+            tasks["caps"] = lambda: _caps_months(c, today, errors)
         if not has_billing and config.workspace_configured(c.settings):
-            tasks["monitoring"] = lambda: _monitoring_months(c)
+            tasks["monitoring"] = lambda: _monitoring_months(c, errors)
 
         runner = getattr(c, "run_composite", None) or c.run
         res = runner(tasks)
         merged = {"all": set(), "models": set(), "users": set(), "antigravity": set()}
         for name in ("audit", "caps"):
+            if name not in tasks:
+                continue
             ok, val = res.get(name, (False, None))
-            if ok and isinstance(val, dict):
+            if not ok:
+                errors.append(name)
+            elif isinstance(val, dict):
                 for key in merged:
                     merged[key].update(val.get(key) or ())
-        ok_b, b_months = res.get("billing", (False, None))
-        if ok_b and b_months:
+        ok_b, b_months = res.get("billing", (True, None))
+        if not ok_b:
+            errors.append("billing")
+        elif b_months:
             merged["models"].update(b_months)
             merged["all"].update(b_months)
-        ok_m, m_months = res.get("monitoring", (False, None))
-        if ok_m and m_months:
+        ok_m, m_months = res.get("monitoring", (True, None))
+        if not ok_m:
+            errors.append("monitoring")
+        elif m_months:
             merged["models"].update(m_months)
             merged["all"].update(m_months)
         # Union models + users + antigravity into `all` so global picker covers every module's accumulated months.
         merged["all"].update(merged["models"], merged["users"], merged["antigravity"])
-        return {
+        result = {
             "all": _finalize(merged["all"], cur_ym),
             "models": _finalize(merged["models"], cur_ym),
             "users": _finalize(merged["users"], cur_ym),
             "antigravity": _finalize(merged["antigravity"], cur_ym),
             "today": today.isoformat(),
         }
+        return result, bool(errors)
 
-    return ctx.memo("activity_months", cur_ym, compute, ttl=1800)
+    cache = getattr(getattr(ctx, "app", None), "cache", None)
+    if cache is not None and hasattr(cache, "get_or_compute"):
+        cache_key = ("memo", "activity_months", getattr(ctx, "version", 0),
+                     getattr(ctx, "selected_project", "all"), cur_ym)
+        want_fresh = _base._is_refresh_requested(ctx)  # pylint: disable=protected-access
+        kwargs = {"cacheable": lambda pair: not pair[1]}
+        if want_fresh:
+            kwargs["fresh"] = True
+        result, _ = cache.get_or_compute(cache_key, 1800, lambda: compute(ctx), **kwargs)
+        return result[0]
+    return compute(ctx)[0]

@@ -37,7 +37,12 @@ export function val(metric) {
 
 /** Fetch a range-based endpoint with standard params and abort signal. */
 export function fetchRange(ctx, path, extra = {}) {
-  return api.get(path, rangeParams(extra), { signal: ctx.signal });
+  const params = rangeParams(extra);
+  if (ctx && ctx.refresh) {
+    params.refresh = '1';
+    params.fresh = '1';
+  }
+  return api.get(path, params, { signal: ctx && ctx.signal });
 }
 
 /** Render a page-level skeleton (KPIs + blocks) while the main payload loads. */
@@ -63,9 +68,10 @@ export async function pageFlow(ctx, { header, fetcher, render, kpiCount = 4, blo
     const res = await fetcher();
     if (ctx.signal.aborted) return null;
     mount(body);
-    const notice = warningsNotice(res.meta && res.meta.warnings);
+    const safeRes = res || {};
+    const notice = warningsNotice(safeRes.meta && safeRes.meta.warnings);
     if (notice) body.append(notice);
-    return render(body, res.data, res.meta);
+    return render(body, safeRes.data || {}, safeRes.meta);
   } catch (err) {
     if (isAbort(err) || ctx.signal.aborted) return null;
     mount(body, card({ body: errorState(err, { onRetry: () => ctx.rerender() }) }));
@@ -321,17 +327,17 @@ export function quotaDetailTip(q, ccy = 'USD', { rawCost = null, costPartial = f
   }
   if (q && q.hasIncluded) {
     parts.push(q.excludeIncludedQuota
-      ? t('Overage-only mode: Regular Quota waived ($0)')
+      ? t('Overage-only mode: Regular Quota waived ({zero})', { zero: fmt.currency(0, ccy) })
       : t('Bill-all mode: Regular Quota & Overage billed'));
     const savedVal = isNum(q.includedWaivedCost) && q.includedWaivedCost > 0 ? q.includedWaivedCost : q.includedListValue;
     const regCost = isNum(q.includedBilledCost) ? q.includedBilledCost : q.includedListValue;
     if (q.excludeIncludedQuota) {
       parts.push(isNum(savedVal) && savedVal > 0
-        ? t('Regular quota: {tok} tokens ({reqs} reqs) · $0 waived (~{v} list value)', {
-          tok: fmt.compact(q.includedTokens), reqs: fmt.int(q.includedRequests), v: _formatModelMoney(savedVal, ccy),
+        ? t('Regular quota: {tok} tokens ({reqs} reqs) · {zero} waived (~{v} list value)', {
+          tok: fmt.compact(q.includedTokens), reqs: fmt.int(q.includedRequests), zero: fmt.currency(0, ccy), v: _formatModelMoney(savedVal, ccy),
         })
-        : t('Regular quota: {tok} tokens ({reqs} reqs) · $0 waived', {
-          tok: fmt.compact(q.includedTokens), reqs: fmt.int(q.includedRequests),
+        : t('Regular quota: {tok} tokens ({reqs} reqs) · {zero} waived', {
+          tok: fmt.compact(q.includedTokens), reqs: fmt.int(q.includedRequests), zero: fmt.currency(0, ccy),
         }));
     } else {
       parts.push(isNum(regCost)
@@ -677,7 +683,7 @@ export function filteredCostSummary(rows, ccy = 'USD', { showUserCount = true } 
     ...summaryMetering(rows).map(([label, value]) => item(label, value)),
     hasTok ? item(t('Total tokens'), fmt.compact(tokSum)) : null,
     incTok > 0 && isWaivedMode ? item(
-      t('Included quota ($0)'),
+      t('Included quota ({zero})', { zero: fmt.currency(0, resolvedCcy) }),
       savedTotal > 0 ? `${fmt.compact(incTok)} (~${_formatModelMoney(savedTotal, resolvedCcy)})` : fmt.compact(incTok),
     ) : null,
     incTok > 0 && !isWaivedMode ? item(
@@ -1117,11 +1123,12 @@ function detailStats(d, pending) {
     if (qb.isWaivedOnly) {
       const saved = isNum(qb.includedWaivedCost) && qb.includedWaivedCost > 0 ? qb.includedWaivedCost : qb.includedListValue;
       costSub = isNum(saved) && saved > 0
-        ? t('Regular {tok} ($0 · ~{v} saved)', { tok: fmt.compact(qb.includedTokens), v: _formatModelMoney(saved, ccy) })
-        : t('Included quota ($0) \u00b7 {tok} tokens', { tok: fmt.compact(qb.includedTokens) });
+        ? t('Regular {tok} ({zero} · ~{v} saved)', { tok: fmt.compact(qb.includedTokens), zero: fmt.currency(0, ccy), v: _formatModelMoney(saved, ccy) })
+        : t('Included quota ({zero}) \u00b7 {tok} tokens', { zero: fmt.currency(0, ccy), tok: fmt.compact(qb.includedTokens) });
     } else if (qb.excludeIncludedQuota) {
-      costSub = t('Regular {reg} ($0) \u00b7 Overage {ov} ({v})', {
+      costSub = t('Regular {reg} ({zero}) \u00b7 Overage {ov} ({v})', {
         reg: fmt.compact(qb.includedTokens),
+        zero: fmt.currency(0, ccy),
         ov: fmt.compact(qb.overageTokens),
         v: _formatModelMoney(qb.overageCost || 0, ccy),
       });
@@ -1631,8 +1638,11 @@ function accountActions(drawer, d, onChanged) {
   const projects = [...new Set([...(iam.assignedProjects || []), ...((d.projectsBreakdown && d.projectsBreakdown.projects) || []).map((p) => p.project)])].filter(Boolean);
   const done = () => { drawer.close(); if (onChanged) onChanged(); };
   const can = iam.actions || {};
+  const metered = Array.isArray(iam.meteredServices) && iam.meteredServices.length
+    ? iam.meteredServices
+    : (Array.isArray(iam.services) ? iam.services : []);
   return [
-    can.setCap ? button({ label: iam.exception && iam.exception.type === 'limit' ? t('Edit cap') : t('Set a cap'), icon: 'gauge', size: 'sm', variant: 'primary', onClick: () => editAccountCap(row, { currency: iam.currency || 'USD', projects, onSaved: done }) }) : null,
+    can.setCap ? button({ label: iam.exception && iam.exception.type === 'limit' ? t('Edit cap') : t('Set a cap'), icon: 'gauge', size: 'sm', variant: 'primary', onClick: () => editAccountCap(row, { currency: iam.currency || 'USD', projects, metered, onSaved: done }) }) : null,
     can.allow ? button({ label: t('Restore now'), icon: 'unlock', size: 'sm', onClick: () => userAction(drawer, d, 'allow', onChanged) }) : null,
     can.unblockServices ? button({ label: t('Unblock'), icon: 'unlock', size: 'sm', onClick: () => unblockAccount(row, { onDone: done }) }) : null,
     can.blockServices ? button({ label: t('Block'), icon: 'lock', size: 'sm', variant: 'danger', onClick: () => blockAccount(row, { projects, onDone: done }) }) : null,
@@ -1742,7 +1752,7 @@ function iamCard(drawer, d, onChanged) {
         iam.credit ? [t('Paid this month'), `${usdText(iam.credit.paidMonth)} / ${budgetLabel(iam.credit.budget)}${reasons ? ` \u00b7 ${reasons}` : ''}`] : null,
         !iam.credit && isNum(iam.capUsage) ? [t('Cap usage'), `${fmt.pct(iam.capUsage, 0)}${reasons ? ` \u00b7 ${t('cap reached: {r}', { r: reasons })}` : ''}`] : null,
         !iam.credit && qb && qb.hasSplit && qb.excludeIncludedQuota ? [
-          t('Included quota ($0)'),
+          t('Included quota ({zero})', { zero: fmt.currency(0, ccy) }),
           isNum(qb.includedWaivedCost || qb.includedListValue) && (qb.includedWaivedCost || qb.includedListValue) > 0
             ? t('{tok} tokens ({reqs} requests) \u00b7 ~{v} list value saved', { tok: fmt.compact(qb.includedTokens), reqs: fmt.int(qb.includedRequests), v: _formatModelMoney(qb.includedWaivedCost || qb.includedListValue, ccy) })
             : t('{tok} tokens ({reqs} requests)', { tok: fmt.compact(qb.includedTokens), reqs: fmt.int(qb.includedRequests) }),
@@ -2105,7 +2115,7 @@ function _buildDynamicProjectsCommand(d, selectedPids) {
   }
   const lines = [
     `for P in ${pids.join(' ')}; do`,
-    '  echo "==> [$P] Caps API IAM 권한 부여 및 Vertex 로깅 활성화 중..."',
+    '  echo "==> [$P] Granting Caps API IAM roles and enabling Vertex AI logging..."',
     `  for R in ${apiRoles.join(' ')}; do`,
     `    gcloud projects add-iam-policy-binding "$P" --member="serviceAccount:${apiSa}" --role="$R" --condition=None --quiet --format=none >/dev/null`,
     '  done',
@@ -2113,7 +2123,7 @@ function _buildDynamicProjectsCommand(d, selectedPids) {
     `    gcloud projects add-iam-policy-binding "$P" --member="serviceAccount:${enfSa}" --role="$R" --condition=None --quiet --format=none >/dev/null`,
     '  done',
     '  curl -sS -o /dev/null -X POST -H "Authorization: Bearer $(gcloud auth print-access-token)" -H "x-goog-user-project: $P" -H "Content-Type: application/json" "https://aiplatform.googleapis.com/v1beta1/projects/$P:setPublisherModelConfig" -d \'{"publisherModelConfig":{"inferenceEventLoggingConfig":{"state":"ENABLED"}}}\' || true',
-    '  echo "    ✓ $P 완료"',
+    '  echo "    [OK] $P done"',
     'done',
   ];
   if (d.capsScanAllProjects !== true) {
@@ -2124,7 +2134,7 @@ function _buildDynamicProjectsCommand(d, selectedPids) {
     if (hubProj) {
       lines.push(
         '',
-        '# Caps API 자동 프로젝트 탐색 활성화',
+        '# Enable automatic project discovery in Caps API',
         `gcloud run services update ${svc} --project=${hubProj} --region=${region} --update-env-vars=SCAN_ALL_PROJECTS=true`,
         `gcloud run jobs update ${job} --project=${hubProj} --region=${region} --update-env-vars=SCAN_ALL_PROJECTS=true`,
       );

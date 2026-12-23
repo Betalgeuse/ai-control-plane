@@ -85,7 +85,10 @@ class Client:
             else:
                 self.cookies.pop(name.strip(), None)
         conn.close()
-        return resp.status, (json.loads(raw) if raw[:1] == b"{" else raw)
+        parsed = json.loads(raw) if raw[:1] == b"{" else raw
+        if isinstance(parsed, dict) and isinstance(parsed.get("data"), dict) and parsed["data"].get("csrfToken"):
+            self.csrf = parsed["data"]["csrfToken"]
+        return resp.status, parsed
 
     def login(self, password, username="admin"):
         return self.call("POST", "/api/v1/auth/login", {"username": username, "password": password})

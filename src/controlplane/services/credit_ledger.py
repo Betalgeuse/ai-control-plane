@@ -62,17 +62,19 @@ class Cycle:
         return timeutil.get_zone(self.tz)
 
     def week(self, t):
-        """(start, end) aware UTC datetimes of the weekly cycle containing t."""
+        """(start, end) aware UTC datetimes of the weekly cycle containing t (fold=0 boundaries, UTC comparison)."""
         zone = self._zone()
-        start = timeutil._calendar_start("weekly", t.astimezone(zone), self.weekday, self.at)  # pylint: disable=protected-access
-        # Aware arithmetic with zoneinfo is wall clock: the next reset keeps its local time across DST changes.
-        return start.astimezone(UTC), (start + dt.timedelta(days=7)).astimezone(UTC)
+        aware = t if t.tzinfo is not None else t.replace(tzinfo=UTC)
+        start = timeutil._calendar_start("weekly", aware.astimezone(zone), self.weekday, self.at)  # pylint: disable=protected-access
+        end = timeutil._next_start("weekly", start)  # pylint: disable=protected-access
+        return start.astimezone(UTC), end.astimezone(UTC)
 
     def month(self, t):
-        """(start, end) aware UTC datetimes of the calendar month containing t."""
+        """(start, end) aware UTC datetimes of the calendar month containing t (fold=0 boundaries, UTC comparison)."""
         zone = self._zone()
-        start = timeutil._calendar_start("monthly", t.astimezone(zone), 0, "00:00")  # pylint: disable=protected-access
-        end = (start + dt.timedelta(days=32)).replace(day=1)
+        aware = t if t.tzinfo is not None else t.replace(tzinfo=UTC)
+        start = timeutil._calendar_start("monthly", aware.astimezone(zone), 0, "00:00")  # pylint: disable=protected-access
+        end = timeutil._next_start("monthly", start, day=1)  # pylint: disable=protected-access
         return start.astimezone(UTC), end.astimezone(UTC)
 
 

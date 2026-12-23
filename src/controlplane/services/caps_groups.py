@@ -1152,6 +1152,7 @@ def list_groups(ctx):
             "currency": str(policy.get("currency") or "USD").upper(),
             "capScope": policy.get("cap_scope") or "total",
             "enforcementMode": policy.get("enforcement_mode") or "manual",
+            "groupResolution": str(policy.get("group_resolution") or "priority"),
             "features": pub_features,
         },
         "iamGroups": all_iam_emails,
@@ -1168,6 +1169,29 @@ def list_groups(ctx):
     }
 
 
+def groups_viewer_view(data):
+    """GET /api/v1/governance/antigravity/groups for viewers and guests: strips IAM project/role details and SA."""
+    if not isinstance(data, dict):
+        return data
+    out = dict(data)
+    out["capsServiceAccount"] = None
+    groups = data.get("groups")
+    if isinstance(groups, list):
+        redacted = []
+        for g in groups:
+            if isinstance(g, dict):
+                item = dict(g)
+                if "iamProjects" in item:
+                    item["iamProjects"] = []
+                if "iamRoles" in item:
+                    item["iamRoles"] = []
+                redacted.append(item)
+            else:
+                redacted.append(g)
+        out["groups"] = redacted
+    return out
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # Write paths: group CRUD, members/exclusions, sync, group caps, group block/unblock
 # ---------------------------------------------------------------------------------------------------------------
@@ -1175,9 +1199,11 @@ def list_groups(ctx):
 def _fw_call(fw, method, template, group_id=None, body=None, ok_statuses=()):
     path = template.replace("{group_id}", CapsClient.quote(group_id)) if group_id is not None else template
     body = fw.confirmed(body)
+    params = fw.write_params(method)
     rec = {"method": method, "path": template, "target": group_id}
     try:
-        data, request_id = fw.client.write_ex(method, path, body)
+        kwargs = {"params": params} if params else {}
+        data, request_id = fw.client.write_ex(method, path, body, **kwargs)
     except CapsApiError as err:
         rec.update(status=err.status, code=err.code, requestId=err.request_id)
         fw.calls.append(rec)
@@ -1530,7 +1556,7 @@ def _is_caps_groups_supported(ctx, client):
     except CapsApiError as err:
         if err.status == 404:
             return False
-        raise
+        raise caps_client.api_error_for(err) from err
 
 
 def save_group(ctx):
@@ -1647,7 +1673,12 @@ def save_group(ctx):
     if is_update and cap_rule is not None:
         impact = caps_policy.confirm_change(ctx, "group", gid, "PUT", cap_rule, caps_rules.decoded(stored_rule))
     elif is_update and remove_rule:
-        impact = caps_policy.confirm_change(ctx, "group", gid, "DELETE")
+        try:
+            stored_rule = _stored_group_rule(client, gid)
+        except CapsApiError as err:
+            raise fw.fail(action, gid, err)
+        if stored_rule is not None:
+            impact = caps_policy.confirm_change(ctx, "group", gid, "DELETE")
     try:
         if is_update:
             if group_payload:
@@ -1727,8 +1758,14 @@ def delete_group(ctx):
         stored = _stored_group_rule(client, gid)
     except CapsApiError as err:
         raise fw.fail("group_delete", gid, err)
+    impact = None
     if stored and caps_rules.decoded(stored).get("type") != "block":   # members fall back to other caps
-        caps_policy.confirm_change(ctx, "group", gid, "DELETE")
+        try:
+            impact = caps_policy.confirm_change(ctx, "group_delete", gid, "DELETE")
+        except ApiError as err:
+            if err.code != "bad_request" or "change.target" not in (err.message or ""):
+                raise
+            impact = caps_policy.confirm_change(ctx, "group", gid, "DELETE")
     try:
         del_res = _fw_call(fw, "DELETE", GROUP_PATH, gid)
     except CapsApiError as err:
@@ -1873,14 +1910,17 @@ def save_group_cap(ctx):
         return {"id": gid, "capRule": _public_cap_rule(rule), "removed": remove, "mode": "local_fanout",
                 "run": run, "auditLogged": audited}
 
+    impact = None
     try:
         if remove:
-            caps_policy.confirm_change(ctx, "group", gid, "DELETE")
+            stored = _stored_group_rule(client, gid)
+            if stored is not None:
+                impact = caps_policy.confirm_change(ctx, "group", gid, "DELETE")
             cap_res = _fw_call(fw, "DELETE", CAPS_GROUP_PATH, gid, ok_statuses=(404,))
         else:
             stored = _stored_group_rule(client, gid)
             rule = _clean_cap_rule(merge_rule_input(rule_raw, stored))
-            caps_policy.confirm_change(ctx, "group", gid, "PUT", rule, caps_rules.decoded(stored))
+            impact = caps_policy.confirm_change(ctx, "group", gid, "PUT", rule, caps_rules.decoded(stored))
             cap_res = _put_group_cap_compat(fw, gid, rule)
     except CapsApiError as err:
         raise fw.fail(action, gid, err)
@@ -1888,7 +1928,8 @@ def save_group_cap(ctx):
     caps_governance.after_write(ctx)
     run = caps_governance.request_enforcement(ctx) if caps_governance._auto_mode(ctx) else None
     audited = fw.audit(action, {"result": "success", "target": gid, "mode": "caps_api",
-                                "rule": rule, "run": (run or {}).get("via")})
+                                "rule": rule, "run": (run or {}).get("via"),
+                                **({"impact": impact} if impact else {})})
     return {"id": gid, "capRule": _public_cap_rule(rule), "removed": remove, "mode": "caps_api",
             "reconciliation": reconciliation, "run": run, "auditLogged": audited}
 
@@ -2044,15 +2085,29 @@ def _over_without_rule(email, row, fallback):
     cannot (the rule counts other services, or a group pool is shared), the rule is kept: its details show the impact."""
     rule = caps_rules.decoded((row or {}).get("rule"))
     usage = (row or {}).get("usage") if isinstance((row or {}).get("usage"), dict) else {}
-    if not rule or rule.get("type") == "block" or not (usage.get("requests") or usage.get("total_tokens")):
+    if not rule or rule.get("type") == "block":
         return False
     policy, groups_by_id, member_groups = fallback
     groups = [groups_by_id.get(g["id"]) or {} for g in member_groups.get(email) or ()]
     rules = [g["capRule"] for g in groups if isinstance(g.get("capRule"), dict)]
+    has_usage = bool(usage.get("requests") or usage.get("total_tokens"))
+    strictest = policy.get("group_resolution") == "strictest"
+    if not has_usage:
+        if caps_governance.is_service_account(email):
+            return (any(r.get("type") == "block" and r.get("serviceAccountAction") == "block" for r in rules) or
+                    any((g.get("block") or {}).get("service_account_action") == "block" for g in groups))
+        if any(bool(g.get("block")) for g in groups):
+            return True
+        if strictest and any(r.get("type") == "block" for r in rules):
+            return True
+        first = rules[0] if rules else None
+        return bool(first and first.get("type") == "block")
     if caps_governance.is_service_account(email):
         if policy.get("service_account_caps") != "inherit":
             return (any(r.get("serviceAccountAction") == "block" for r in rules) or
                     any((g.get("block") or {}).get("service_account_action") == "block" for g in groups))
+    elif any(bool(g.get("block")) for g in groups):
+        return True
     if rule.get("metered_services") or any(r.get("pool") == "shared" or r.get("meteredServices") or r.get("projectCaps")
                                            or r.get("serviceCaps") for r in rules):
         return True
@@ -2141,11 +2196,10 @@ def bulk_user_action(ctx):
     for email in emails:
         uid = uid_for(email)
         if act == "block":
-            if email == ctx.identity.email:
-                results.append({"email": email, "uid": uid, "status": "skipped", "message": "Cannot block your own account."})
-                continue
-            if is_admin_email(email, admins):
-                results.append({"email": email, "uid": uid, "status": "skipped", "message": "Cannot bulk-block a dashboard administrator."})
+            try:
+                caps_governance._refuse_lockout(ctx, email)
+            except ApiError as err:
+                results.append({"email": email, "uid": uid, "status": "skipped", "message": err.message})
                 continue
         if stopped is not None:
             results.append({"email": email, "uid": uid, "status": "failed", "message": stopped})

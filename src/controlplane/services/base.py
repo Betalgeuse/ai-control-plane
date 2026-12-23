@@ -5,11 +5,15 @@ from __future__ import annotations
 import copy
 import datetime as dt
 import decimal
+import http.client
 import logging
 import os
 import re
+import socket
+import ssl
 import threading
 import time
+import urllib.error
 import urllib.parse
 
 from .. import config
@@ -103,6 +107,30 @@ def _is_service_disabled_err(err):
     return ("SERVICE_DISABLED" in text or "has not been used in project" in text or "it is disabled" in text)
 
 
+_DE_DISABLED_PHRASES = (
+    "not activated", "not enabled", "has not been enabled", "has not been used",
+    "it is disabled", "is disabled", "service_disabled", "api_disabled",
+    "enable discovery engine", "activate discovery engine", "activate the api",
+    "enable the api", "api is not enabled",
+)
+
+
+def is_discovery_engine_disabled(err):
+    """True only when a Discovery Engine error specifically indicates the API is not enabled/activated
+    (never for generic 400 FAILED_PRECONDITION validation/state errors)."""
+    if not isinstance(err, GcpError):
+        return False
+    kind = getattr(err, "kind", "")
+    reason = str(getattr(err, "reason", "") or "")
+    text = str(getattr(err, "message", "") or "")
+    low = ("%s %s" % (text, reason)).lower()
+    if (err.status == 400 or kind == "invalid") and reason == "FAILED_PRECONDITION":
+        return any(phrase in low for phrase in _DE_DISABLED_PHRASES)
+    return (err.status == 403 or kind == "denied") and (
+        "SERVICE_DISABLED" in text or "SERVICE_DISABLED" in reason
+        or "has not been used in project" in low or "it is disabled" in low)
+
+
 def _is_refresh_requested(ctx):
     params = getattr(ctx, "params", None) or {}
     return str(params.get("refresh") or params.get("fresh") or "").strip().lower() in ("1", "true", "yes")
@@ -132,16 +160,28 @@ def _neg_store(ctx):
 
 
 def clear_rest_negative_cache(ctx, project=None):
+    """Clears all three negative-cache layers (base._neg_store, de_disabled TTL entries, and Gcp._neg_cache)."""
     store = _neg_store(ctx)
-    if store is None:
-        return
-    lock, data = store
-    with lock:
-        if not project:
-            data.clear()
-            return
-        for key in [k for k in data if project in k or ("/projects/%s/" % project) in str(k[-1])]:
-            del data[key]
+    if store is not None:
+        lock, data = store
+        with lock:
+            if not project:
+                data.clear()
+            else:
+                for key in [k for k in data if project in k or ("/projects/%s/" % project) in str(k[-1])]:
+                    del data[key]
+    cache = getattr(getattr(ctx, "app", None), "cache", None)
+    if cache is not None:
+        if not project and hasattr(cache, "clear"):
+            cache.clear("de_disabled")
+        elif project and hasattr(cache, "clear_matching"):
+            cache.clear_matching(lambda k: isinstance(k, tuple) and len(k) >= 2 and k[0] == "de_disabled" and k[1] == project)
+    try:
+        gcp = getattr(ctx, "gcp", None)
+    except AttributeError:
+        gcp = None
+    if gcp is not None and hasattr(gcp, "clear_negative_cache"):
+        gcp.clear_negative_cache()
 
 
 def _lookup_rest_negative(ctx, url):
@@ -190,8 +230,9 @@ def _remember_rest_negative(ctx, url, err):
     if project and host and _is_service_disabled_err(err):
         key = ("service_disabled", host, project)
         ttl = NEGATIVE_DISABLED_TTL
-    elif (project and err.status == 400 and err.reason == "FAILED_PRECONDITION"
-          and base_service == "discoveryengine.googleapis.com"):
+    elif (project and base_service == "discoveryengine.googleapis.com"
+          and err.status == 400 and err.reason == "FAILED_PRECONDITION"
+          and is_discovery_engine_disabled(err)):
         key = ("precondition", host, project, location or "")
         ttl = NEGATIVE_DISABLED_TTL
     elif (err.status == 404 or err.kind == "not_found") and path.endswith("/projectOverageConfig"):
@@ -315,6 +356,159 @@ def warn_rest_truncated(ctx, source, shown, total, what):
     )
 
 
+# ---------------------------------------------------------------------------
+# Pinned outbound HTTPS (prevents DNS-rebinding TOCTOU, enforces TLS 1.2 + SNI)
+# ---------------------------------------------------------------------------
+
+MAX_PINNED_ADDRS = 4
+_REDIRECT_STRIP_HEADERS = frozenset({"authorization", "cookie", "proxy-authorization"})
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPS connection to a pre-resolved, pre-validated IP address with TLS SNI verified against `host`."""
+
+    def __init__(self, host, pinned_ip, **kwargs):
+        super().__init__(host, **kwargs)
+        self._pinned_ip = pinned_ip
+
+    def connect(self):
+        sock = socket.create_connection((self._pinned_ip, self.port), self.timeout)
+        try:
+            self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+        except Exception:
+            sock.close()
+            raise
+
+
+class PinnedHTTPSResponse:
+    """Context-managed HTTPS response backed by a DNS-pinned connection."""
+
+    def __init__(self, conn, resp):
+        self._conn = conn
+        self._resp = resp
+        self.status = int(resp.status)
+        self.reason = resp.reason
+        self.headers = resp.headers
+
+    def read(self, amt=None):
+        return self._resp.read() if amt is None else self._resp.read(amt)
+
+    def close(self):
+        try:
+            self._resp.close()
+        finally:
+            self._conn.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
+        return False
+
+
+def _tls_context():
+    ctx = ssl.create_default_context()
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    return ctx
+
+
+def _validate_https_target(url, allowed_hosts=None):
+    if not isinstance(url, str) or config.CONTROL_RE.search(url):
+        raise ValueError("URL is invalid")
+    parsed = urllib.parse.urlsplit(url)
+    host = (parsed.hostname or "").lower().rstrip(".")
+    try:
+        port = parsed.port
+    except ValueError as err:
+        raise ValueError("URL port is invalid") from err
+    if parsed.scheme != "https" or not host or parsed.username or parsed.password or port not in (None, 443):
+        raise ValueError("URL scheme, credentials, host or port is not allowed")
+    if allowed_hosts is not None and host not in allowed_hosts:
+        raise ValueError("URL host is not in the configured allowlist")
+    return parsed, host, port or 443
+
+
+def open_pinned_https(url, *, method="GET", body=None, headers=None, timeout=15.0,
+                      allowed_hosts=None, allow_redirects=False, max_redirects=5, check_status=True):
+    """Opens an outbound HTTPS URL pinned to verified public IPs (no DNS rebinding TOCTOU, TLS 1.2+ with SNI)."""
+    hosts = frozenset(str(h).lower().rstrip(".") for h in allowed_hosts) if allowed_hosts is not None else None
+    current_url = url
+    cur_method = method.upper()
+    cur_body = body
+    cur_headers = dict(headers or {})
+    total_timeout = max(0.2, float(timeout))
+    deadline = time.monotonic() + total_timeout
+    ssl_ctx = _tls_context()
+
+    for hop in range(max(0, int(max_redirects)) + 1):
+        parsed, host, port = _validate_https_target(current_url, hosts)
+        addrs = config.resolve_public_ips(host, port=port)
+        if not addrs:
+            raise ValueError("URL host does not resolve to a public address")
+        candidates = addrs[:MAX_PINNED_ADDRS]
+        conn = None
+        last_err = None
+        for idx, addr in enumerate(candidates):
+            remaining = max(0.2, deadline - time.monotonic())
+            left = len(candidates) - idx
+            per_addr = total_timeout if len(candidates) == 1 else max(0.2, remaining / left)
+            cand = _PinnedHTTPSConnection(host, addr, port=port, timeout=per_addr, context=ssl_ctx)
+            try:
+                cand.connect()
+                conn = cand
+                break
+            except OSError as err:
+                last_err = err
+                try:
+                    cand.close()
+                except Exception:  # pylint: disable=broad-except
+                    pass
+        if conn is None:
+            raise last_err if last_err is not None else OSError("failed to connect to %s" % host)
+        try:
+            if conn.sock is not None:
+                conn.sock.settimeout(max(0.2, deadline - time.monotonic()))
+            path = parsed.path or "/"
+            if parsed.query:
+                path += "?" + parsed.query
+            req_headers = dict(cur_headers)
+            if not any(k.lower() == "host" for k in req_headers):
+                req_headers["Host"] = host
+            conn.request(cur_method, path, body=cur_body, headers=req_headers)
+            resp = conn.getresponse()
+            status = int(resp.status)
+            if 300 <= status < 400:
+                location = resp.getheader("Location") or ""
+                resp.close()
+                conn.close()
+                conn = None
+                if not allow_redirects:
+                    raise ValueError("redirect blocked (HTTP %s)" % status)
+                if hop >= max_redirects:
+                    raise ValueError("too many redirects")
+                if not location:
+                    raise ValueError("redirect missing Location header")
+                current_url = urllib.parse.urljoin(current_url, location)
+                cur_headers = {k: v for k, v in cur_headers.items() if k.lower() not in _REDIRECT_STRIP_HEADERS}
+                if status == 303 and cur_method not in ("GET", "HEAD"):
+                    cur_method = "GET"
+                    cur_body = None
+                continue
+            if check_status and status >= 400:
+                reason, resp_headers = resp.reason, resp.headers
+                resp.close()
+                conn.close()
+                conn = None
+                raise urllib.error.HTTPError(config.redact_url(current_url), status, reason, resp_headers, None)
+            return PinnedHTTPSResponse(conn, resp)
+        except Exception:
+            if conn is not None:
+                conn.close()
+            raise
+    raise ValueError("too many redirects")
+
+
 def request_get(ctx, url, **kwargs):
     """GET via ctx.gcp.request with spoke negative caching (403/404/SERVICE_DISABLED)."""
     cached_err = _lookup_rest_negative(ctx, url)
@@ -327,6 +521,19 @@ def request_get(ctx, url, **kwargs):
         raise
 
 
+_READONLY_POST_SUFFIXES = (":getIamPolicy", ":testIamPermissions", ":query", ":search", ":list", ":get")
+
+
+def _is_mutating_rest(method, url):
+    if method == "GET":
+        return False
+    if method == "POST":
+        path = urllib.parse.urlsplit(url or "").path or ""
+        if path.endswith(_READONLY_POST_SUFFIXES):
+            return False
+    return True
+
+
 def paginate(ctx, url, **kwargs):
     """Paginates a Google Cloud REST list endpoint with spoke negative caching (403/404/SERVICE_DISABLED)."""
     method = kwargs.get("method", "GET")
@@ -334,7 +541,7 @@ def paginate(ctx, url, **kwargs):
         cached_err = _lookup_rest_negative(ctx, url)
         if cached_err is not None:
             raise cached_err
-    else:
+    elif _is_mutating_rest(method, url):
         _, _, proj, _, _ = _url_scope(url)
         if proj:
             clear_rest_negative_cache(ctx, project=proj)
@@ -792,15 +999,24 @@ class Ctx:
             return value
         client = getattr(getattr(self, "app", None), "caps_client", None)
         if client is not None and getattr(client, "configured", False):
+            ap = ""
+            usrc = ""
             cache = getattr(self.app, "cache", None)
             if cache is not None and hasattr(cache, "get"):
                 hit, got = cache.get(("caps_api_health",))
                 if hit and isinstance(got, dict):
+                    usrc = str(got.get("usageSource") or got.get("usage_source") or "").strip().lower()
                     ap = got.get("auditProject") or got.get("audit_project") or ""
-                    if config.valid_project(ap):
-                        return ap
-            ap = getattr(client, "audit_project", "") or ""
+            if not usrc:
+                usrc = str(getattr(client, "usage_source", "") or "").strip().lower()
+            if usrc == "logging":
+                return ""
+            if not ap:
+                ap = getattr(client, "audit_project", "") or ""
             if config.valid_project(ap):
+                # A single-project hub reporting itself as audit_project is not a multi-project central sink.
+                if ap == self.project and len(self.all_projects) <= 1:
+                    return ""
                 return ap
         return ""
 
@@ -862,9 +1078,10 @@ class Ctx:
             if cached_err is not None:
                 raise cached_err
         else:
-            _, _, proj, _, _ = _url_scope(url)
-            if proj:
-                clear_rest_negative_cache(self, project=proj)
+            if _is_mutating_rest(method, url):
+                _, _, proj, _, _ = _url_scope(url)
+                if proj:
+                    clear_rest_negative_cache(self, project=proj)
         try:
             return self.gcp.request(method, url, quota_project=self.quota_project, **kwargs)[0]
         except GcpError as err:
@@ -1078,7 +1295,9 @@ class Ctx:
             return None
         scoped = copy.copy(src)
         scope_type = self.ws.get("scope_type") or "projects"
-        org_wide = (scope_type == "organization"
+        scope_filter = str(self.ws.get("scope_filter") or "none").strip().lower()
+        filtered_org = (scope_type == "organization" and scope_filter not in ("", "none"))
+        org_wide = ((scope_type == "organization" and not filtered_org)
                     or (scope_type == "projects" and bool(self.ws.get("scan_all_projects", True))))
         if self.selected_project == "all" and org_wide:
             scoped.project_filter = None
@@ -1120,7 +1339,7 @@ class Ctx:
         """Runs composite tasks (that themselves run queries) on the orchestrator pool."""
         return self.gcp.run_parallel(tasks, pool=self.gcp.orchestrator)
 
-    def memo(self, name, key, fn, ttl=None):
+    def memo(self, name, key, fn, ttl=None, fresh=None):
         """Caches fn(child_ctx) per settings version and replays its warnings and sources."""
         def compute():
             child = self.child()
@@ -1129,8 +1348,11 @@ class Ctx:
 
         ttl = ttl if ttl is not None else int(self.settings["server"].get("cache_ttl_seconds") or 0)
         cache_key = ("memo", name, self.version, self.selected_project, key)
-        (value, warnings, sources), _ = self.app.cache.get_or_compute(
-            cache_key, ttl, compute, cacheable=lambda v: not any(w["code"] in TRANSIENT_CODES for w in v[1]))
+        want_fresh = _is_refresh_requested(self) if fresh is None else bool(fresh)
+        kwargs = {"cacheable": lambda v: not any(w["code"] in TRANSIENT_CODES for w in v[1])}
+        if want_fresh:
+            kwargs["fresh"] = True
+        (value, warnings, sources), _ = self.app.cache.get_or_compute(cache_key, ttl, compute, **kwargs)
         for w in warnings:
             self.warn(w["source"], w["code"], w["message"])
         with self._lock:

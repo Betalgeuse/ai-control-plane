@@ -27,7 +27,7 @@ def audit_fields(src, alias="t"):
                    "protoPayload.requestMetadata.callerIp", cast="STRING"),
         "agent": expr(alias, s, "protopayload_auditlog.requestMetadata.callerSuppliedUserAgent",
                       "protoPayload.requestMetadata.callerSuppliedUserAgent", cast="STRING"),
-        "response": expr(alias, s, "protopayload_auditlog.responseJson", cast="STRING"),
+        "response": expr(alias, s, "protopayload_auditlog.responseJson", "protoPayload.responseJson", cast="STRING"),
         "ts": "%s.%s" % (alias, quote_ident(src.time_column())),
     }
 
@@ -42,10 +42,10 @@ def nb_ctes(src, start_param="prev_start_ts"):
         src.cte("da_src", start=start_param),
         ("nb AS (SELECT %s AS ts, LOWER(%s) AS email, %s AS method, "
          "REGEXP_EXTRACT(%s, r'notebooks/([^/]+)') AS notebook, "
-         "IF(%s = '%s' AND %s, CONCAT(IFNULL(%s, ''), '|', IFNULL(%s, ''), '|', CAST(%s AS STRING)), NULL) AS prompt_key "
-         "FROM da_src t WHERE %s = 'discoveryengine.googleapis.com' AND STARTS_WITH(%s, 'google.cloud.notebooklm.') "
-         "AND %s)" % (f["ts"], f["principal"], f["method"], resource, f["method"], PROMPT_METHOD, ok_cond, resource,
-                      f["principal"], f["ts"], f["service"], f["method"], human_sql("LOWER(%s)" % f["principal"]))),
+         "IF(LOWER(%s) = '%s' AND %s, CONCAT(LOWER(IFNULL(%s, '')), '|', LOWER(IFNULL(%s, '')), '|', CAST(%s AS STRING)), NULL) AS prompt_key "
+         "FROM da_src t WHERE LOWER(%s) = 'discoveryengine.googleapis.com' AND STARTS_WITH(LOWER(%s), 'google.cloud.notebooklm.') "
+         "AND %s)" % (f["ts"], f["principal"], f["method"], resource, f["method"], PROMPT_METHOD.lower(), ok_cond,
+                      resource, f["principal"], f["ts"], f["service"], f["method"], human_sql("LOWER(%s)" % f["principal"]))),
     ]
     return ctes
 
@@ -88,7 +88,7 @@ def summary(ctx):
     def top():
         ctes = nb_ctes(src, start_param="start_ts")
         sql = ("WITH %s\nSELECT email, COUNT(DISTINCT prompt_key) AS prompts, COUNT(DISTINCT notebook) AS notebooks, "
-               "MAX(ts) AS last_active FROM nb GROUP BY email ORDER BY prompts DESC, email LIMIT 25"
+               "MAX(ts) AS last_active FROM nb GROUP BY email HAVING prompts > 0 ORDER BY prompts DESC, email LIMIT 25"
                % ",\n".join(ctes))
         return ctx.query(sql, range_params(rng, with_prev=False), "notebooklm")
 
@@ -110,7 +110,7 @@ def summary(ctx):
     if ok:
         out["topUsers"] = [{"uid": uid_for(r["email"]), "email": r["email"], "prompts": to_int(r.get("prompts")),
                             "notebooks": to_int(r.get("notebooks")), "lastActive": iso(r.get("last_active"))}
-                           for r in rows if r.get("email")]
+                           for r in rows if r.get("email") and to_int(r.get("prompts")) > 0]
     else:
         ctx.warn_error(src.label, rows, "Gemini Notebook audit logs")
     return out

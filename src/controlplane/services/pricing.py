@@ -17,6 +17,7 @@ is unavailable the affected models stay unpriced and a warning says why.
 from __future__ import annotations
 
 import logging
+import math
 import re
 import statistics
 from dataclasses import dataclass, field
@@ -154,27 +155,38 @@ def model_cached_token_sku(description, service=None, unit=None, pricing_unit=No
 # Billing export: effective prices
 # ---------------------------------------------------------------------------
 
-def effective_prices(rows):
+def effective_prices(rows, ctx=None, source_label="bigquery:billing"):
     """({key: {"input": per_million, "output": per_million}}, currency, usd_rate) from billing rows
     {sku, service, unit, pricing_unit, amount, cost, currency, fx}. Prices are in the billing currency;
     usd_rate is the average USD-to-billing-currency rate of the rows (currency_conversion_rate)."""
-    buckets = {}
-    currency = None
-    rates = []
+    matched = []
     for row in rows or []:
         hit = model_token_sku(row.get("sku"), row.get("service"), row.get("unit"), row.get("pricing_unit"))
         amount = to_float(row.get("amount")) or 0.0
         cost = to_float(row.get("cost")) or 0.0
         if not hit or amount <= 0 or cost <= 0:
             continue
+        matched.append((hit, row))
+    from . import finops
+    norm_rows, currency = finops.normalize_currency_rows(
+        ctx, [r for _, r in matched], ("cost",), source_label=source_label, row_fx_field="fx")
+    buckets = {}
+    rates = []
+    for row in norm_rows:
+        hit = model_token_sku(row.get("sku"), row.get("service"), row.get("unit"), row.get("pricing_unit"))
+        if not hit:
+            continue
+        amount = to_float(row.get("amount")) or 0.0
+        cost = to_float(row.get("cost")) or 0.0
+        if amount <= 0 or cost <= 0:
+            continue
         key, direction, prod, mrank = hit
         rank = (1 if prod else 0, mrank)
         agg = buckets.setdefault((key, direction, rank), [0.0, 0.0])
         agg[0] += cost
         agg[1] += amount
-        currency = currency or row.get("currency")
-        rate = to_float(row.get("fx"))
-        if rate:
+        rate = to_float(row.get("_fx_primary")) if "_fx_primary" in row else to_float(row.get("fx"))
+        if rate and math.isfinite(rate) and rate > 0:
             rates.append(rate)
     best_rank = {}
     for key, direction, rank in buckets:
@@ -196,8 +208,8 @@ def billing_price_rows(ctx, src):
     null = "CAST(NULL AS STRING)"
     rng = timeutil.parse_range({}, ctx.tz_name, BILLING_DAYS)
     sql = ("WITH %s\nSELECT %s AS sku, %s AS service, %s AS unit, %s AS pricing_unit, SUM(IFNULL(%s, 0)) AS amount, "
-           "SUM(IFNULL(%s, 0)) AS cost, ANY_VALUE(%s) AS currency, AVG(%s) AS fx\nFROM bil b WHERE %s AND %s\n"
-           "GROUP BY sku, service, unit, pricing_unit"
+           "SUM(IFNULL(%s, 0)) AS cost, %s AS currency, AVG(%s) AS fx\nFROM bil b WHERE %s AND %s\n"
+           "GROUP BY sku, service, unit, pricing_unit, currency"
            % (src.cte("bil", start="start_ts"), f["sku"], f["service"] or null, f["unit"] or null,
               f["pricing_unit"] or null, f["amount"], f["cost"], f["currency"] or null, rate, ai_clause(f),
               excluded_clause(f)))
@@ -386,7 +398,8 @@ def build_price_table(ctx, currency):
     src = ctx.billing_source()
     if src is not None:
         try:
-            billing, billing_currency, billing_rate = effective_prices(billing_price_rows(ctx, src))
+            billing, billing_currency, billing_rate = effective_prices(
+                billing_price_rows(ctx, src), ctx=ctx, source_label=src.label)
             ctx.add_source(src.label)
         except GcpError as err:
             ctx.warn_error(src.label, err, "Prices from the billing export")
@@ -405,15 +418,22 @@ def build_price_table(ctx, currency):
     table, warning = combine(cap_currency, billing, billing_currency, billing_rate, catalog, usd_rate, effective)
     p_cfg = ((getattr(ctx, "settings", None) or {}).get("pricing")) or {}
     table.aliases = pricing_sync.model_aliases(ctx) if hasattr(ctx, "settings") else {}
-    ovr_factor = 1.0 if cap_currency == "USD" else (usd_rate or None)
+    overrides = [item for item in (p_cfg.get("model_overrides") or [])
+                 if models.normalize_model_id(item.get("model"))]
+    ovr_factor = (1.0 if cap_currency == "USD"
+                  else (float(usd_rate) if (usd_rate and math.isfinite(usd_rate) and usd_rate > 0) else None))
     if ovr_factor:
-        for item in p_cfg.get("model_overrides") or []:
+        for item in overrides:
             mkey = models.normalize_model_id(item.get("model"))
             if mkey:
                 entry = {d: float(item[d]) * ovr_factor for d in ("input", "output", "cached")
                          if to_float(item.get(d)) is not None}
                 if entry:
                     table.prices[mkey] = dict(entry, source="override")
+    elif overrides and cap_currency != "USD":
+        ctx.warn("pricing:fx", "overrides_skipped_no_fx",
+                 "%d model price override(s) in USD were skipped because no USD/%s exchange rate is available."
+                 % (len(overrides), cap_currency))
     if warning:
         ctx.warn("pricing:fx", "fx_unavailable", warning)
     if not table.prices:

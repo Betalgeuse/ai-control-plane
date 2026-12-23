@@ -328,7 +328,7 @@ class FrontendDefectRegressionTest(unittest.TestCase):
         # DEF-F-16: currency mismatch guard and non-default currency option
         self.assertIn("spentInCapCcy = pCcy === pSpentCcy", agy)
         self.assertIn("spentInCapCurrency: isNum(p.spentInCapCurrency) ? p.spentInCapCurrency : null", agy)
-        self.assertIn("currencyChoices = baseCurrencies.includes(ccyUpper)", agy)
+        self.assertIn("currencyChoices = currencyCodes(ccyUpper)", agy)
         # P2: hidden timeIn skipped for wtu_cycle/rolling in editPolicy only
         edit_credit = agy.split("async function editCreditPolicy(", 1)[1].split("async function editPolicy(", 1)[0]
         self.assertNotIn("needsTime", edit_credit)

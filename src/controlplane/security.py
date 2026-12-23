@@ -365,8 +365,11 @@ RATE_LIMITS = {"general": 600, "general_account": 1800, "ai": 20, "governance": 
 
 
 class RateLimiter:
-    def __init__(self, limits=None):
+    MAX_BUCKETS = 50000
+
+    def __init__(self, limits=None, max_buckets=None):
         self.limits = dict(limits or RATE_LIMITS)
+        self.max_buckets = int(self.MAX_BUCKETS if max_buckets is None else max_buckets)
         self._lock = threading.Lock()
         self._buckets = {}
         self._last_prune = time.monotonic()
@@ -377,12 +380,19 @@ class RateLimiter:
         rate = limit / 60.0
         now = time.monotonic()
         with self._lock:
-            tokens, last = self._buckets.get((key, bucket), (float(limit), now))
+            entry_key = (key, bucket)
+            if entry_key not in self._buckets and len(self._buckets) >= self.max_buckets:
+                self._prune(now)
+                if len(self._buckets) >= self.max_buckets:
+                    drop = max(1, self.max_buckets // 4)
+                    for k in sorted(self._buckets, key=lambda item: self._buckets[item][1])[:drop]:
+                        del self._buckets[k]
+            tokens, last = self._buckets.get(entry_key, (float(limit), now))
             tokens = min(float(limit), tokens + (now - last) * rate)
             if tokens < 1.0:
-                self._buckets[(key, bucket)] = (tokens, now)
+                self._buckets[entry_key] = (tokens, now)
                 return False, max(1, int(math.ceil((1.0 - tokens) / rate)))
-            self._buckets[(key, bucket)] = (tokens - 1.0, now)
+            self._buckets[entry_key] = (tokens - 1.0, now)
             if now - self._last_prune > 60:
                 self._prune(now)
             return True, 0
@@ -482,8 +492,17 @@ class LoginThrottle:
                 for key in [k for k, v in self._failures.items() if not v or now - v[-1] >= horizon]:
                     del self._failures[key]
                 if len(self._failures) >= self.MAX_KEYS:
-                    # Still full of live counters (a flood of distinct account names): drop the oldest quarter.
-                    for key in sorted(self._failures, key=lambda k: self._failures[k][-1])[:self.MAX_KEYS // 4]:
+                    # Still full of live counters: evict unlocked per-client buckets before per-account buckets so a
+                    # flood of distinct client IPs or dummy names cannot evict an active account lockout.
+                    def _evict_priority(k):
+                        stamps = self._failures[k]
+                        is_acct = k[0] == "a"
+                        window = self.account_window if is_acct else self.client_window
+                        limit = self.per_account if is_acct else self.per_client
+                        live = sum(1 for t in stamps if now - t < window)
+                        locked = live >= limit
+                        return (locked, is_acct, stamps[-1] if stamps else 0.0)
+                    for key in sorted(self._failures, key=_evict_priority)[:max(1, self.MAX_KEYS // 4)]:
                         del self._failures[key]
             for key, limit, window in self._keys(account, client):
                 stamps = self._recent(key, window, now)

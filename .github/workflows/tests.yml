@@ -30,6 +30,13 @@ jobs:
         run: PYTHONPATH=tests/freshclock:src:. python -m unittest discover -s tests/unit
       - name: Shell scripts parse
         run: for f in scripts/*.sh scripts/lib/*.sh scripts/git-hooks/pre-push; do bash -n "$f"; done
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.9.5"
+          terraform_wrapper: false
+      - name: Terraform format check
+        run: terraform fmt -check -recursive -diff
       - name: Prepublish scan (secrets, e-mail addresses, Cloud Run URLs, local paths)
         run: python scripts/prepublish_scan.py
       - name: AI Analyst golden dataset (offline validation, no network)

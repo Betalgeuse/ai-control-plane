@@ -15,6 +15,7 @@ store every 30 seconds for multi-instance consistency.
 
 from __future__ import annotations
 
+import collections
 import copy
 try:
     import fcntl
@@ -46,8 +47,9 @@ OAUTH_CLIENT_ID_RE = re.compile(r"^[0-9]{6,32}-[a-z0-9]{8,64}\.apps\.googleuserc
 SECRET_VERSION_RE = re.compile(r"^projects/[A-Za-z0-9._:-]{1,64}/secrets/[A-Za-z0-9_-]{1,255}/versions/[0-9]{1,12}\Z")
 EMPTY_AUTH = {"requests": [], "lastLogin": {}, "revoked": {}, "accounts": {}, "blocked": {}}
 EMPTY_GOVERNANCE = {"exceptions": [], "suspensions": [], "notified": {}, "lastRun": None, "lastScheduledRun": None}
-EMPTY_PRICING = {"syncedAt": None, "syncedBy": None, "trigger": None, "fx": None, "models": {}, "unitPrices": [],
-                 "sources": [], "alerts": [], "lastError": None, "catalogServices": [], "storage": None}
+EMPTY_PRICING = {"syncedAt": None, "syncedBy": None, "lastAttemptAt": None, "trigger": None, "fx": None, "models": {},
+                 "unitPrices": [], "sources": [], "alerts": [], "lastError": None, "catalogServices": [],
+                 "storage": None}
 EMPTY_DOC = {"version": 1, "overrides": {}, "connectors": [], "updatedAt": None, "updatedBy": None,
              "auth": EMPTY_AUTH, "governance": EMPTY_GOVERNANCE, "pricing": EMPTY_PRICING}
 MAX_ACCESS_REQUESTS = 200
@@ -92,17 +94,23 @@ def sanitize_auth(auth):
         requests.append({"email": email, "name": str(item.get("name") or "")[:120],
                          "requestedAt": str(item.get("requestedAt") or "")[:40]})
     requests = requests[-MAX_ACCESS_REQUESTS:]
-    last_login = {}
-    for email, when in list((auth.get("lastLogin") or {}).items())[-MAX_AUTH_ENTRIES:]:
+    last_login_items = []
+    for email, when in (auth.get("lastLogin") or {}).items():
         if _valid_account_key(email) and isinstance(when, str):
-            last_login[email] = when[:40]
-    revoked = {}
+            last_login_items.append((email, when[:40]))
+    last_login_items.sort(key=lambda kv: (kv[1], kv[0]))
+    last_login = dict(last_login_items[-MAX_AUTH_ENTRIES:])
+
+    revoked_items = []
     floor = int(time.time() * 1000) - REVOCATION_RETENTION_MS
-    for email, epoch in list((auth.get("revoked") or {}).items())[-MAX_AUTH_ENTRIES:]:
-        if _valid_account_key(email) and isinstance(epoch, int) and epoch > floor:
-            revoked[email] = epoch
-    accounts = {}
-    for acct, meta in list((auth.get("accounts") or {}).items())[-MAX_AUTH_ENTRIES:]:
+    for email, epoch in (auth.get("revoked") or {}).items():
+        if _valid_account_key(email) and isinstance(epoch, int) and not isinstance(epoch, bool) and epoch > floor:
+            revoked_items.append((email, epoch))
+    revoked_items.sort(key=lambda kv: (kv[1], kv[0]))
+    revoked = dict(revoked_items[-MAX_AUTH_ENTRIES:])
+
+    account_items = {}
+    for acct, meta in (auth.get("accounts") or {}).items():
         key = str(acct or "").strip().lower()
         if not _valid_account_key(key) or not isinstance(meta, dict):
             continue
@@ -110,19 +118,33 @@ def sanitize_auth(auth):
         pw_hash = str(meta.get("passwordHash") or "")[:256]
         name = str(meta.get("name") or "")[:120]
         updated_at = str(meta.get("updatedAt") or "")[:40]
-        accounts[key] = {"role": role, "passwordHash": pw_hash, "name": name, "updatedAt": updated_at}
-    blocked = {}
-    for email, meta in list((auth.get("blocked") or {}).items())[-MAX_AUTH_ENTRIES:]:
+        account_items[key] = {"role": role, "passwordHash": pw_hash, "name": name, "updatedAt": updated_at}
+    if len(account_items) > MAX_AUTH_ENTRIES:
+        admin_entry = account_items.pop("admin", None)
+        limit = MAX_AUTH_ENTRIES - (1 if admin_entry is not None else 0)
+        kept_accts = sorted(account_items.items(), key=lambda kv: (kv[1].get("updatedAt") or "", kv[0]))[-limit:]
+        accounts = dict(kept_accts)
+        if admin_entry is not None:
+            accounts["admin"] = admin_entry
+    else:
+        accounts = account_items
+
+    blocked_items = {}
+    for email, meta in (auth.get("blocked") or {}).items():
         key = str(email or "").strip().lower()
         if not _valid_account_key(key) or not isinstance(meta, dict):
             continue
-        blocked[key] = {
+        blocked_items[key] = {
             "at": str(meta.get("at") or "")[:40],
             "by": str(meta.get("by") or "")[:254],
             "note": str(meta.get("note") or "")[:200],
             "removedRoles": _clean_roles(meta.get("removedRoles")),
             "restoreRoles": _clean_roles(meta.get("restoreRoles")),
         }
+    if len(blocked_items) > MAX_AUTH_ENTRIES:
+        blocked = dict(sorted(blocked_items.items(), key=lambda kv: (kv[1].get("at") or "", kv[0]))[-MAX_AUTH_ENTRIES:])
+    else:
+        blocked = blocked_items
     out = {"requests": requests, "lastLogin": last_login, "revoked": revoked, "accounts": accounts, "blocked": blocked}
     oauth = auth.get("oauth")
     if isinstance(oauth, dict) and OAUTH_CLIENT_ID_RE.match(str(oauth.get("clientId") or "")) and \
@@ -402,6 +424,7 @@ def sanitize_pricing(state):
     return {
         "syncedAt": _opt_str(state.get("syncedAt"), 40),
         "syncedBy": _opt_str(state.get("syncedBy"), 200),
+        "lastAttemptAt": _opt_str(state.get("lastAttemptAt"), 40),
         "trigger": _opt_str(state.get("trigger"), 40),
         "fx": _sanitize_fx(state.get("fx")),
         "models": models,
@@ -682,12 +705,19 @@ class AuxDocStore:
 
     NAME_RE = re.compile(r"^[a-z][a-z0-9_]{1,40}\Z")
     READ_TTL = 10.0
+    MAX_CACHE_ENTRIES = 128
 
     def __init__(self, settings_store):
         self.base = settings_store
         self._memory = {}
-        self._cache = {}
+        self._cache = collections.OrderedDict()
         self._lock = threading.Lock()
+
+    def _cache_put(self, name, doc, generation, now):
+        self._cache[name] = (copy.deepcopy(doc), generation, now)
+        self._cache.move_to_end(name)
+        while len(self._cache) > self.MAX_CACHE_ENTRIES:
+            self._cache.popitem(last=False)
 
     def _store(self, name):
         if not isinstance(name, str) or not self.NAME_RE.match(name):
@@ -704,7 +734,7 @@ class AuxDocStore:
     def durable(self):
         return bool(getattr(self.base, "durable", False))
 
-    def load(self, name, fresh=False):
+    def load(self, name, fresh=False, cache=True):
         """Returns (doc, generation); a missing document is ({}, 0)."""
         store = self._store(name)
         if store is None:
@@ -712,20 +742,23 @@ class AuxDocStore:
                 doc, generation = self._memory.get(name, ({}, 0))
                 return copy.deepcopy(doc), generation
         now = time.monotonic()
-        with self._lock:
-            hit = self._cache.get(name)
-        if hit and not fresh and now - hit[2] < self.READ_TTL:
-            return copy.deepcopy(hit[0]), hit[1]
+        if cache and not fresh:
+            with self._lock:
+                hit = self._cache.get(name)
+                if hit and now - hit[2] < self.READ_TTL:
+                    self._cache.move_to_end(name)
+                    return copy.deepcopy(hit[0]), hit[1]
         doc, generation = store.load()
         doc = doc if generation and isinstance(doc, dict) else {}
-        with self._lock:
-            self._cache[name] = (copy.deepcopy(doc), generation, now)
+        if cache:
+            with self._lock:
+                self._cache_put(name, doc, generation, now)
         return doc, generation
 
-    def mutate(self, name, fn, attempts=4):
+    def mutate(self, name, fn, attempts=4, cache=True):
         """Applies fn(doc) to the current document, saves it and returns fn's result."""
         for _ in range(attempts):
-            doc, generation = self.load(name, fresh=True)
+            doc, generation = self.load(name, fresh=True, cache=cache)
             result = fn(doc)
             store = self._store(name)
             try:
@@ -737,7 +770,10 @@ class AuxDocStore:
                 else:
                     new_gen = store.save(doc, generation)
                     with self._lock:
-                        self._cache[name] = (copy.deepcopy(doc), new_gen, time.monotonic())
+                        if cache:
+                            self._cache_put(name, doc, new_gen, time.monotonic())
+                        else:
+                            self._cache.pop(name, None)
                 return result
             except StoreConflict:
                 with self._lock:

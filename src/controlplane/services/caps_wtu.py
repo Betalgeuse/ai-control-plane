@@ -22,7 +22,11 @@ from . import caps_governance
 POOLS_PATH = "/v1/wtu/pools"
 QUOTA_STATUS_PATH = "/v1/users/{email}/quota-status"
 ENDPOINTS = (("GET", POOLS_PATH), ("GET", QUOTA_STATUS_PATH))
-_AS_OF_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?(\.\d+)?(Z|[+-]\d{2}:\d{2})\Z")
+_AS_OF_RE = re.compile(
+    r"^\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])"
+    r"[Tt](?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?(?:\.\d{1,9})?"
+    r"(?:[Zz]|[+-](?:[01]\d|2[0-3]):[0-5]\d)\Z"
+)
 _EMAIL_RE = re.compile(r"^[^@\s]{1,128}@[A-Za-z0-9.-]{1,253}\Z")
 
 
@@ -49,7 +53,7 @@ def pools(ctx):
     query = {"include": "users"}
     as_of = str(params.get("as_of") or "").strip()
     if as_of:
-        if not _AS_OF_RE.match(as_of):
+        if not _AS_OF_RE.match(as_of) or _parse(as_of) is None:
             raise ApiError("bad_request", "as_of must be an RFC 3339 time, e.g. 2026-12-04T09:00:00Z.")
         query["as_of"] = as_of
     fresh = (
@@ -118,10 +122,18 @@ WEEK = dt.timedelta(days=7)
 def _parse(ts):
     if not ts:
         return None
+    text = str(ts).strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    # Truncate sub-microsecond fractional digits (up to 9 allowed by RFC 3339) for Python fromisoformat.
+    text = re.sub(r"\.(\d{6})\d+", r".\1", text)
     try:
-        return dt.datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+        parsed = dt.datetime.fromisoformat(text)
     except ValueError:
         return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed
 
 
 def _iso(t):
@@ -135,6 +147,8 @@ def cycle_preview(ctx, settings):
     params = _params(ctx)
     ag = ((settings or {}).get("governance") or {}).get("antigravity") or {}
     edition = str(params.get("wtuEdition") or ag.get("wtu_edition") or "auto").lower()
+    location = str(params.get("wtuLocation") if params.get("wtuLocation") is not None
+                   else ag.get("wtu_location") or "").strip().lower()
     anchor = str(params.get("wtuAnchorProject") if params.get("wtuAnchorProject") is not None
                  else ag.get("wtu_anchor_project") or "").strip().lower()
     if anchor and not config.valid_project(anchor):
@@ -152,6 +166,8 @@ def cycle_preview(ctx, settings):
             cands = [p for p in item.get("pools") or [] if p.get("window_start")]
             if edition in ("plus", "standard"):
                 cands = [p for p in cands if p.get("edition") == edition] or cands
+            if location:
+                cands = [p for p in cands if str(p.get("location") or "").strip().lower() == location] or cands
             cands.sort(key=lambda p: (not p.get("active"), p.get("edition") != "plus",
                                       -(p.get("utilization_pct") or 0.0)))
             if cands:
@@ -163,8 +179,9 @@ def cycle_preview(ctx, settings):
         pool = None
     start = _parse((pool or {}).get("window_start"))
     if start is not None:
-        while start + WEEK <= now:
-            start += WEEK
+        weeks = int((now - start) // WEEK)
+        if weeks >= 1:
+            start += weeks * WEEK
         periods = [{"start": _iso(start + i * WEEK), "end": _iso(start + (i + 1) * WEEK)} for i in range(3)]
         # The pool clock is an absolute instant (UTC); `timezone` is the zone the page renders it in. It used to be
         # fixed to UTC, so the preview read 15:05 while the header (workspace zone) read 00:05 the next day (QA WS4-02).

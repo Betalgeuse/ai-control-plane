@@ -19,12 +19,14 @@ The control plane is a backend-for-frontend here: the browser never talks to the
 
 from __future__ import annotations
 
+import calendar
 import concurrent.futures
 import contextvars
 import email.utils
 import hashlib
 import json
 import logging
+import math
 import os
 import random
 import re
@@ -143,21 +145,22 @@ def _asks_fresh(params):
     return isinstance(params, dict) and _param_text(params.get("fresh")).lower() in ("true", "1")
 
 
-def _retry_after(headers):
+def _retry_after(headers, cap=MAX_RETRY_AFTER):
     """Seconds from a Retry-After header (delta seconds or HTTP date), capped, or None."""
     raw = (headers.get("Retry-After") if headers is not None else None) or ""
     raw = raw.strip()
     if not raw:
         return None
     if raw.isdigit():
-        return min(MAX_RETRY_AFTER, int(raw))
+        return min(cap, int(raw))
     try:
         when = email.utils.parsedate_to_datetime(raw)
     except (TypeError, ValueError):
         return None
     if when is None:
         return None
-    return max(0.0, min(MAX_RETRY_AFTER, when.timestamp() - time.time()))
+    ts = calendar.timegm(when.utctimetuple()) if when.tzinfo is None else when.timestamp()
+    return max(0.0, min(cap, ts - time.time()))
 
 
 class CapsClient:
@@ -359,13 +362,13 @@ class CapsClient:
         out["truncated"] = truncated
         return CapsReply(out, stale, age)
 
-    def write(self, method, path, body=None, headers=None, *, invalidate=True):
+    def write(self, method, path, body=None, headers=None, *, params=None, invalidate=True):
         """PUT / POST / DELETE: one attempt (never retried), 180 s timeout, raises CapsApiError on any failure
         (fail closed). Unless invalidate=False (read-only POSTs such as policy preview or dryRun PUTs), the read cache
         is invalidated."""
-        return self.write_ex(method, path, body=body, headers=headers, invalidate=invalidate)[0]
+        return self.write_ex(method, path, body=body, headers=headers, params=params, invalidate=invalidate)[0]
 
-    def write_ex(self, method, path, body=None, headers=None, *, invalidate=True):
+    def write_ex(self, method, path, body=None, headers=None, *, params=None, invalidate=True):
         """write() that also returns the Caps request id: (data, request_id). request_id is the X-Request-Id answer
         header (the id the Caps API logs the call under), or None without one. A failed call raises CapsApiError whose
         request_id is set the same way."""
@@ -375,7 +378,7 @@ class CapsClient:
         self._require(path)
         meta = {}
         try:
-            data = self._call(method, path, body=body, headers=headers, meta=meta)
+            data = self._call(method, path, params=params, body=body, headers=headers, meta=meta)
             return data, meta.get("request_id")
         finally:
             if invalidate:
@@ -439,7 +442,7 @@ class CapsClient:
                 req_headers[name] = value
         payload = None
         if body is not None:
-            payload = json.dumps(body).encode("utf-8")
+            payload = json.dumps(body, allow_nan=False).encode("utf-8")
             req_headers["Content-Type"] = "application/json"
         read = method == "GET"
         attempts = (self.max_retries + 1) if read else 1
@@ -513,8 +516,8 @@ class CapsClient:
         code = str(info.get("code") or "http_%d" % err.code)
         out = CapsApiError(err.code, code, info.get("message") or "The Caps API request failed (HTTP %d)." % err.code,
                            str(info.get("type") or "api_error"))
-        seconds = str((err.headers.get("Retry-After") if err.headers is not None else None) or "").strip()
-        out.retry_after = min(3600, int(seconds)) if seconds.isdigit() else None
+        ra = _retry_after(err.headers, cap=3600)
+        out.retry_after = int(math.ceil(ra)) if ra is not None else None
         out.details = {k: v for k, v in info.items() if k not in ("code", "message", "type", "details")}
         if isinstance(info.get("details"), dict):
             out.details.update(info["details"])
@@ -551,7 +554,10 @@ def api_error_for(err, saving=False):
     if isinstance(err, CapsApiError) and err.status == 409 and err.code in PASSED_CODES:
         return ApiError(err.code, PASSED_CODES[err.code] or "Caps API: %s" % err.message, details=err.details)
     if isinstance(err, CapsApiError) and err.status in caller:
-        return ApiError(caller[err.status], "Caps API: %s" % err.message)
+        details = dict(err.details) if isinstance(err.details, dict) else {}
+        if err.code and "code" not in details:
+            details["code"] = err.code
+        return ApiError(caller[err.status], "Caps API: %s" % err.message, details=details or None)
     if isinstance(err, CapsApiError) and err.status in (401, 403):
         # Same (translated) message for the page; the log names the real cause for the operator.
         LOG.warning("caps api refused the control plane key status=%d code=%s (check CAPS_API_KEY and its "

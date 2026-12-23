@@ -7,6 +7,7 @@ import { fmt, DASH } from '../core/format.js';
 import { pageHeader, kpi, card, dataTable, userCell } from '../core/components.js';
 import { lineChart, barChart, fromTimeline, TONES } from '../core/charts.js';
 import { pageFlow, fetchRange, rangeText, deltaOf, chartCard, mountCharts, openUserDrawer } from './_shared.js';
+import { isAgentIdentity } from './_accounts.js';
 
 export default async function render(ctx) {
   const header = pageHeader({
@@ -47,7 +48,7 @@ export default async function render(ctx) {
             { key: 'lastActive', label: t('Last active'), render: (r) => (r.lastActive ? fmt.relative(r.lastActive) : DASH), value: (r) => r.lastActive },
           ],
           rows: d.topUsers, pageSize: 10, exportName: 'notebooklm-users', initialSort: { key: 'prompts', dir: 'desc' },
-          onRowClick: (r) => r.uid && openUserDrawer(r.uid, { email: r.email }),
+          onRowClick: (r) => r.uid && !isAgentIdentity(r.email) && openUserDrawer(r.uid, { email: r.email }),
         }),
       }));
       return null;

@@ -4,7 +4,7 @@
  * BigQuery routing cost controls, official prices and exchange rates), governance policy,
  * access control and deployment information.
  */
-import { h, mount, append, debounce } from '../core/dom.js';
+import { h, mount, append, debounce, safeImageUrl } from '../core/dom.js';
 import { icon } from '../core/icons.js';
 import { t, getLocale } from '../core/i18n.js';
 import { fmt, isNum, DASH, initials } from '../core/format.js';
@@ -18,7 +18,7 @@ import {
 import { errorText, serverText, writeErrorToast } from '../core/messages.js';
 import { fxRateText, fxSourceLabel, pricingSyncText } from './finops.js';
 import { openCapsOnboardingModal } from './_shared.js';
-import { saveGovernance } from './_accounts.js';
+import { saveGovernance, showInlineWriteError } from './_accounts.js';
 
 const TABS = [
   ['general', 'General', 'grid'],
@@ -328,6 +328,7 @@ function sectionForm(ctx, { title, subtitle, section, data, fields, editable, ex
         const pick = h('input', { type: 'color', class: 'color-swatch-input', value: /^#[0-9A-Fa-f]{6}$/.test(cur || '') ? cur : '#2563EB', disabled: !editable || null, 'aria-label': f.label });
         pick.addEventListener('input', () => { txt.value = pick.value.toUpperCase(); set(txt.value); });
         txt.addEventListener('input', () => { if (/^#[0-9A-Fa-f]{6}$/.test(txt.value)) pick.value = txt.value; set(txt.value); });
+        check = () => (!txt.value.trim() || /^#[0-9A-Fa-f]{6}$/.test(txt.value.trim()) ? '' : t('Enter a 6-digit hex color such as #2563EB.'));
         control = h('div', { class: 'input-group' }, pick, txt);
         break;
       }
@@ -372,8 +373,9 @@ function sectionForm(ctx, { title, subtitle, section, data, fields, editable, ex
       alertPermissionRequired({ action: `${t('Save changes')}: ${title}` });
       return;
     }
+    err.className = 'field-error';
     err.textContent = '';
-    entries.forEach((e) => { e.fieldErr.textContent = ''; });
+    entries.forEach((e) => { e.fieldErr.className = 'field-error'; e.fieldErr.textContent = ''; });
     if (!Object.keys(values).length) { toast({ title: t('No changes to save'), tone: 'info', timeout: 2500 }); return; }
     const invalid = [];
     entries.forEach((e) => {
@@ -412,10 +414,10 @@ function sectionForm(ctx, { title, subtitle, section, data, fields, editable, ex
       const m = /^Invalid value for (\S+): /.exec((e && e.message) || '');
       const target = m ? entries.find((x) => x.f.path.join('.') === m[1]) : null;
       if (target) {
-        target.fieldErr.textContent = errorText(e);
+        showInlineWriteError(target.fieldErr, e);
         target.el.scrollIntoView({ block: 'center' });
       } else {
-        err.textContent = errorText(e);
+        showInlineWriteError(err, e);
       }
     }
   });
@@ -589,7 +591,7 @@ function general(ctx, panel, data, editable) {
     title: t('Branding'), subtitle: t('Customer identity and visual defaults.'), section: 'branding', data, editable,
     fields: [
       { path: ['organization_name'], label: t('Organization name'), maxlength: 80 },
-      { path: ['logo_url'], label: t('Logo URL'), help: t('HTTPS URL or /assets/ path. Leave empty to use the generated monogram.'), mono: true, placeholder: 'https://' },
+      { path: ['logo_url'], label: t('Logo URL'), help: t('HTTPS URL or /assets/ path. Leave empty to use the generated monogram.'), mono: true, placeholder: 'https://', check: (v) => (!v || safeImageUrl(v) ? '' : t('Enter an https URL or a /assets/ path, or leave it empty.')) },
       { path: ['accent_color'], label: t('Accent color'), type: 'color' },
       { path: ['default_locale'], label: t('Default language'), type: 'select', options: [{ value: 'en', label: 'English' }, { value: 'ko', label: '\ud55c\uad6d\uc5b4' }] },
       { path: ['default_theme'], label: t('Default theme'), type: 'select', options: [{ value: 'system', label: t('System') }, { value: 'light', label: t('Light') }, { value: 'dark', label: t('Dark') }] },
@@ -957,7 +959,7 @@ function scopeCard(ctx, data, editable) {
       await afterSave(ctx);
     } catch (e) {
       setBusy(save, false);
-      err.textContent = errorText(e);
+      showInlineWriteError(err, e);
     }
   });
   const reset = editable && SCOPE_KEYS.some((k) => overrides[k] !== undefined) ? button({ label: t('Reset to defaults'), variant: 'ghost', icon: 'refresh' }) : null;
@@ -1560,16 +1562,16 @@ function governance(ctx, panel, data, editable) {
     { path: ['request_cap'], label: t('Request cap per user'), type: 'number', min: 0, step: 10, emptyZero: true, placeholder: t('0 = No limit (unlimited)'), help: t('0 = No limit (unlimited)') },
     { path: ['cost_cap'], label: t('Cost cap per person'), type: 'number', min: 0, step: 'any', emptyZero: true, placeholder: t('0 = No limit (unlimited)'), help: t('Amount in the currency below. 0 = No limit (unlimited).') },
     { path: ['currency'], label: t('Currency'), type: 'currency', emptyLabel: t('Billing account currency'), tip: t('Cost caps and estimates are shown in this currency') },
-    { path: ['period'], label: t('Settlement period'), type: 'select', options: [['daily', 'Daily'], ['weekly', 'Weekly'], ['monthly', 'Monthly'], ['custom', 'Custom cycle'], ['all', 'Last 90 days']].map(([v, l]) => ({ value: v, label: t(l) })) },
+    { path: ['period'], label: t('Settlement period'), type: 'select', options: [['daily', 'Daily'], ['weekly', 'Weekly'], ['monthly', 'Monthly'], ['custom', 'Custom cycle'], ['wtu_cycle', 'With GE weekly quota reset'], ['all', 'Last 90 days']].map(([v, l]) => ({ value: v, label: t(l) })) },
     { path: ['window'], label: t('Window'), type: 'select', options: [{ value: 'calendar', label: t('Calendar (fixed reset)') }, { value: 'rolling', label: t('Rolling') }] },
     { path: ['reset_timezone'], label: t('Reset time zone'), type: 'timezone', keep: [workspaceTz], help: t('Empty uses the workspace time zone') },
     { path: ['reset_weekday'], label: t('Weekly reset day'), type: 'select', numeric: true, options: ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'].map((d, i) => ({ value: String(i), label: t(d) })), tip: t('Used for weekly fixed caps (every 7 days).') },
     { path: ['reset_day'], label: t('Monthly start day'), type: 'number', min: 1, max: 31, integer: true, tip: t('Day of the month (1-31) when monthly cap periods begin. Shorter months use their last day.') },
     { path: ['cycle_days'], label: t('Cycle length (days)'), type: 'number', min: 1, max: 92, integer: true, tip: t('Used when the settlement period is Custom cycle (1-92 days).') },
     { path: ['cycle_start'], label: t('Custom cycle start date'), type: 'date', tip: t('Anchor date (YYYY-MM-DD) for custom cycles.') },
-    { path: ['reset_time'], label: t('Reset time'), mono: true, placeholder: '00:00', help: t('HH:MM in the reset time zone') },
+    { path: ['reset_time'], label: t('Reset time'), mono: true, placeholder: '00:00', help: t('HH:MM in the reset time zone'), check: (v) => (!v || /^([01]\d|2[0-3]):[0-5]\d$/.test(v) ? '' : t('Enter the reset time as HH:MM, for example 09:00.')) },
     { path: ['usage_source'], label: t('FinOps token readings'), type: 'select', options: [{ value: 'auto', label: t('Automatic') }, { value: 'bigquery', label: t('BigQuery log sink') }, { value: 'logging', label: t('Cloud Logging API') }] },
-    { path: ['webhook_url'], label: t('Notification webhook'), mono: true, tip: t('HTTPS Slack or Google Chat webhook for budget threshold alerts.'), placeholder: 'https://chat.googleapis.com/...' },
+    { path: ['webhook_url'], label: t('Notification webhook'), mono: true, tip: t('HTTPS Slack or Google Chat webhook for budget threshold alerts.'), placeholder: 'https://chat.googleapis.com/...', check: (v) => (!v || isHttpsUrl(v) ? '' : t('Enter an https address or leave it empty.')) },
   ];
   panel.append(sectionForm(ctx, {
     title: t('AI usage cap policy'), subtitle: t('Synced to the Caps API policy on save; the Caps API evaluates and enforces the caps.'), section: 'governance', data, editable,
@@ -1730,7 +1732,7 @@ function enforcementForm(ctx, data, editable) {
   const caps = (store.boot && store.boot.capsApi) || {};
   let capsText = t('Not configured: set CAPS_API_BASE_URL and the API key secret (CAPS_API_KEY)');
   if (caps.configured) {
-    capsText = caps.reachable === false ? t('Configured, not reachable (see the Health page)')
+    capsText = caps.reachable === false ? t('Configured, not reachable (check Data source health in the top bar)')
       : (caps.version ? t('Connected, version {v}', { v: caps.version }) : t('Configured'));
   }
   const have = Array.isArray(caps.capabilities) ? caps.capabilities : [];
@@ -2194,7 +2196,7 @@ export function openChangePasswordDialog(account) {
       toast({ title: t('Password changed'), text: t('Other sessions of this account were signed out.'), tone: 'success', timeout: 6000 });
     } catch (e) {
       setBusy(saveBtn, false);
-      errEl.textContent = errorText(e);
+      showInlineWriteError(errEl, e);
       const msg = String((e && e.message) || '').toLowerCase();
       (msg.includes('current') ? currentIn : newIn).focus();
     }
@@ -2272,7 +2274,7 @@ function openPasswordModal(account, onSaved) {
       if (onSaved) onSaved(res.data);
     } catch (e) {
       setBusy(saveBtn, false);
-      errEl.textContent = errorText(e);
+      showInlineWriteError(errEl, e);
     }
   });
   pwInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') saveBtn.click(); });
@@ -2583,7 +2585,7 @@ export function accessMembers(ctx = {}, editable = true) {
         markChanged();
       } catch (e) {
         setBusy(connectBtn, false);
-        formErr.textContent = errorText(e);
+        showInlineWriteError(formErr, e);
       }
     });
     [idInput, secretInput].forEach((el) => el.addEventListener('keydown', (e) => { if (e.key === 'Enter') connectBtn.click(); }));
@@ -2675,7 +2677,7 @@ export function accessMembers(ctx = {}, editable = true) {
     if (members.includes('*')) {
       const ok = await confirmDialog({
         title: t('Approve every Google account'),
-        message: t('Any signed-in Google account will be able to access this dashboard as Viewer. Continue?'),
+        message: t('Any signed-in Google account will be able to access this dashboard as {role}. Continue?', { role: newRole === 'admin' ? t('Administrator') : t('Viewer') }),
         confirmLabel: t('Approve'),
         tone: 'danger',
       });

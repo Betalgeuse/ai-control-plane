@@ -59,6 +59,7 @@ def _prev_caps_facts(ctx, prev):
     sources = (data.get("telemetry") or {}).get("token_sources") or {}
     platform = sources.get("gemini_platform") or sources.get("vertex_ai")
     rows = []
+    has_row_attribution = False
     for item in data.get("data") or ():
         if not isinstance(item, dict):
             continue
@@ -73,10 +74,18 @@ def _prev_caps_facts(ctx, prev):
         if not model or surface not in ("antigravity", "gemini_platform", "vertex_ai"):
             continue
         total = to_int(item.get("total_tokens"))
-        if "email" in item and not item.get("email"):
+        if "email" in item or "user" in item:
+            has_row_attribution = True
+            principal = item.get("email") if "email" in item else item.get("user")
+            attr_total = total if principal else 0
+        elif str(item.get("attribution") or "").strip().lower() == "unattributed":
+            has_row_attribution = True
             attr_total = 0
-        else:
+        elif "unattributed_tokens" in item:
+            has_row_attribution = True
             attr_total = max(0, total - to_int(item.get("unattributed_tokens")))
+        else:
+            attr_total = total
         rows.append({
             "model": model,
             "surface": "gemini_platform" if surface == "vertex_ai" else surface,
@@ -84,7 +93,12 @@ def _prev_caps_facts(ctx, prev):
             "total": total,
             "attributedTotal": attr_total,
         })
-    return {"rows": rows, "platformTokens": platform == "logs"}
+    # Caps API /v1/usage/facts drops person-less Antigravity rows upstream; only fall back to /v1/usage/users when
+    # the response itself signals unattributed tokens in summary without per-row attribution fields (avoiding a
+    # second full-user scan on every 90-day Overview load).
+    summary_obj = data.get("summary") if isinstance(data.get("summary"), dict) else {}
+    has_attribution = has_row_attribution or to_int(summary_obj.get("unattributed_tokens")) <= 0
+    return {"rows": rows, "platformTokens": platform == "logs", "hasAttribution": has_attribution}
 
 
 def people_with_requests(usage):
@@ -156,8 +170,21 @@ def _prev_period_totals(ctx, prev, need_models, need_agy):
         agy_total = None
         if need_caps_agy and caps_data is not None:
             # Align previous-period Antigravity total with current-period usage_object (attributed rows only).
-            agy_total = sum(r.get("attributedTotal", r["total"]) for r in caps_data["rows"]
-                            if r["surface"] == "antigravity")
+            # /v1/usage/facts grouped by model,surface,project lacks attribution fields; read usage_object when
+            # non-zero Antigravity rows have no attribution metadata.
+            if caps_data.get("hasAttribution", True):
+                agy_total = sum(r.get("attributedTotal", r["total"]) for r in caps_data["rows"]
+                                if r["surface"] == "antigravity")
+            else:
+                raw_agy = sum(r["total"] for r in caps_data["rows"] if r["surface"] == "antigravity")
+                if raw_agy == 0:
+                    agy_total = 0
+                else:
+                    prev_agy = caps_usage.usage_object(c, prev)
+                    if prev_agy is not None and prev_agy.ok:
+                        agy_total = sum(u["tokens"] for u in prev_agy.users.values())
+                    else:
+                        agy_total = None
 
         if not need_models:
             return {"modelTokens": None, "agyTokens": agy_total}

@@ -22,8 +22,8 @@ import {
   actionCell, quotaCostCell, extractQuota, ruleSourceLabel, quotaMiniBar, costBasisBadge, policySourceBadges, openCapsOnboardingModal, meteringColumns, meteringLine, sumMetering, withMetering,
 } from './_shared.js';
 import {
-  SERVICE_SETTING, blockAccount, confirmPending, editAccountCap, identityBadges, identityCell, isAccount, isAccountEmail, isAgentIdentity,
-  groupWarningFields, personFineFields, policyServicesField, resolutionText, patiently, postAction, postConfirmed, stoppedByCap, unmeteredNote, saveGovernance, serviceChecks, serviceNames, ON_LIMIT_LABELS,
+  SERVICE_SETTING, blockAccount, blocksAccounts, confirmPending, editAccountCap, identityBadges, identityCell, isAccount, isAccountEmail, isAgentIdentity,
+  groupWarningFields, personFineFields, policyServicesField, resolutionText, patiently, postAction, postConfirmed, showInlineWriteError, stoppedByCap, unmeteredNote, saveGovernance, serviceChecks, serviceNames, ON_LIMIT_LABELS,
 } from './_accounts.js';
 import { capRequestsCard } from './_cap_requests.js';
 
@@ -75,6 +75,7 @@ let activeTab = 'usage';
 let nextStatusFresh = false;
 
 function rerenderFresh(ctx) {
+  if (ctx && ctx.signal && ctx.signal.aborted) return;
   nextStatusFresh = true;
   ctx.rerender();
 }
@@ -333,12 +334,24 @@ function parseProjectList(raw) {
   return [...new Set(list)];
 }
 
+function scheduleAbortable(signal, ms, fn) {
+  if (signal && signal.aborted) return null;
+  const onAbort = () => clearTimeout(id);
+  const id = setTimeout(() => {
+    if (signal && typeof signal.removeEventListener === 'function') signal.removeEventListener('abort', onAbort);
+    if (signal && signal.aborted) return;
+    fn();
+  }, ms);
+  if (signal && typeof signal.addEventListener === 'function') signal.addEventListener('abort', onAbort, { once: true });
+  return id;
+}
+
 function scheduleJobRefresh(ctx, run) {
   if (!run || !run.started || run.via !== 'job') return;
   [30000, 75000].forEach((ms) => {
-    setTimeout(() => {
+    scheduleAbortable(ctx && ctx.signal, ms, () => {
       if (window.location.hash.startsWith('#/antigravity') && !document.querySelector('dialog[open]')) ctx.rerender();
-    }, ms);
+    });
   });
 }
 
@@ -642,6 +655,7 @@ function compactControlBar(ctx, s) {
   const rt = enforcement.realtime || {};
   const mode = policy.enforcementMode || 'manual';
   const credit = isCredit(policy);
+  const ccy = ccyOf(policy);
   const last = enforcement.lastRun;
   const control = segmented([
     { value: 'manual', label: t('Manual review'), title: t('Over-cap users wait for an administrator decision. Caps set to Block still suspend automatically.') },
@@ -704,9 +718,9 @@ function compactControlBar(ctx, s) {
   const methodTitle = rt.configured ? `${backendSub(backendOf(s)) || ''} ${realtimeSub(rt)}`.trim() : backendSub(backendOf(s));
   const lastRunText = last ? `${fmt.relative(last.at)} \u00b7 ${t(statusLabel(last.result))}` : t('Not run yet');
   const lastTone = !last ? 'neutral' : (last.result === 'failed' || last.result === 'aborted' ? 'danger' : (last.result === 'partial' ? 'warn' : 'emerald'));
-  const quotaModeValue = policy.excludeIncludedQuota ? t('Exempt ($0)') : t('Bill all usage');
+  const quotaModeValue = policy.excludeIncludedQuota ? t('Exempt ({zero})', { zero: fmt.currency(0, ccy) }) : t('Bill all usage');
   const quotaModeTitle = policy.excludeIncludedQuota
-    ? t('Overage-only mode: Regular Quota tokens are waived ($0); only Overage counts toward cost caps.')
+    ? t('Overage-only mode: Regular Quota tokens are waived ({zero}); only Overage counts toward cost caps.', { zero: fmt.currency(0, ccy) })
     : t('Bill-all mode (default): both Regular Quota and Overage tokens are billed at list price and counted toward cost caps.');
 
   return h('section', { class: ['agy-control-bar', 'ag-ctrl-bar', mode === 'auto' ? 'is-auto' : 'is-manual'], 'aria-label': t('Cap policy') },
@@ -961,11 +975,11 @@ function renderStatus(ctx, body, s, hooks) {
       if (totQb.hasOverage) {
         costMetaText = isNum(savedVal) && savedVal > 0
           ? t('Included {tok} (~{saved} saved) \u00b7 Overage {ov}', { tok: fmt.compact(totQb.includedTokens), saved: money(savedVal, ccy), ov: money(totQb.overageCost || 0, ccy) })
-          : t('Included {tok} ($0) \u00b7 Overage {ov}', { tok: fmt.compact(totQb.includedTokens), ov: money(totQb.overageCost || 0, ccy) });
+          : t('Included {tok} ({zero}) \u00b7 Overage {ov}', { tok: fmt.compact(totQb.includedTokens), zero: fmt.currency(0, ccy), ov: money(totQb.overageCost || 0, ccy) });
       } else {
         costMetaText = isNum(savedVal) && savedVal > 0
-          ? t('Regular {tok} ($0 · ~{v} saved)', { tok: fmt.compact(totQb.includedTokens), v: money(savedVal, ccy) })
-          : t('Regular {tok} ($0)', { tok: fmt.compact(totQb.includedTokens) });
+          ? t('Regular {tok} ({zero} · ~{v} saved)', { tok: fmt.compact(totQb.includedTokens), zero: fmt.currency(0, ccy), v: money(savedVal, ccy) })
+          : t('Regular {tok} ({zero})', { tok: fmt.compact(totQb.includedTokens), zero: fmt.currency(0, ccy) });
       }
     } else if (totQb.hasOverage) {
       costMetaText = isNum(totQb.includedBilledCost) && isNum(totQb.overageCost)
@@ -1001,7 +1015,7 @@ function renderStatus(ctx, body, s, hooks) {
         ? h('div', { class: 'cell-stack', style: 'width:100%' }, h('span', null, costMetaText), quotaMiniBar(totQb, ccy, { kpi: true }), meteringLine(totals), accountsNote)
         : h('div', { class: 'cell-stack' }, h('span', null, costMetaText), meteringLine(totals), accountsNote),
       tip: effectiveWaivedMode
-        ? t('Overage-only mode: seat-included Regular Quota is waived ($0) and shown separately. Only billable Overage counts toward cost caps.')
+        ? t('Overage-only mode: seat-included Regular Quota is waived ({zero}) and shown separately. Only billable Overage counts toward cost caps.', { zero: fmt.currency(0, ccy) })
         : t('Bill-all mode (default): both Regular Quota and Overage tokens are billed at list price and counted toward cost caps.'),
     });
 
@@ -1180,9 +1194,18 @@ function renderStatus(ctx, body, s, hooks) {
   const budgetCell = (u) => {
     const own = u.exception && u.exception.type === 'limit' && isNum(u.exception.paidBudget);
     const b = u.credit ? u.credit.budget : (u.caps ? u.caps.paidBudget : null);
+    const label = h('div', { class: 'cell-stack' }, h('span', { class: own ? 'fw-600' : '' }, budgetText(b)), h('span', { class: 'cell-sub' }, own ? t('Individual') : ruleSourceLabel(u.ruleSource, u.groups)));
+    if (u.protected) return label;
     return h('div', { class: 'row nowrap cap-cell' },
-      h('div', { class: 'cell-stack' }, h('span', { class: own ? 'fw-600' : '' }, budgetText(b)), h('span', { class: 'cell-sub' }, own ? t('Individual') : ruleSourceLabel(u.ruleSource, u.groups))),
-      button({ icon: 'edit', size: 'sm', title: t('Change paid budget'), onClick: () => { if (requireAdmin(t('Change paid budget'))) editPersonCap(ctx, s, u); } }));
+      label,
+      button({
+        icon: 'edit', size: 'sm', title: t('Change paid budget'),
+        onClick: () => {
+          if (!requireAdmin(t('Change paid budget'))) return;
+          if (isAccount(u)) editAccountCap(u, accountOptions(ctx, s, u));
+          else editPersonCap(ctx, s, u);
+        },
+      }));
   };
   const creditColumns = (visibleRows) => [
     ...(admin ? [makeSelectColumn(visibleRows)] : []),
@@ -1414,11 +1437,11 @@ function renderStatus(ctx, body, s, hooks) {
         if (hQb.hasOverage) {
           histIncText = isNum(savedVal) && savedVal > 0
             ? ` \u00b7 ${t('Included {tok} (~{saved} saved) \u00b7 Overage {ov}', { tok: fmt.compact(hQb.includedTokens), saved: money(savedVal, histCcy), ov: money(hQb.overageCost || 0, histCcy) })}`
-            : ` \u00b7 ${t('Included {tok} ($0) \u00b7 Overage {ov}', { tok: fmt.compact(hQb.includedTokens), ov: money(hQb.overageCost || 0, histCcy) })}`;
+            : ` \u00b7 ${t('Included {tok} ({zero}) \u00b7 Overage {ov}', { tok: fmt.compact(hQb.includedTokens), zero: fmt.currency(0, histCcy), ov: money(hQb.overageCost || 0, histCcy) })}`;
         } else {
           histIncText = isNum(savedVal) && savedVal > 0
-            ? ` \u00b7 ${t('Regular {tok} ($0 · ~{v} saved)', { tok: fmt.compact(hQb.includedTokens), v: money(savedVal, histCcy) })}`
-            : ` \u00b7 ${t('Regular {tok} ($0)', { tok: fmt.compact(hQb.includedTokens) })}`;
+            ? ` \u00b7 ${t('Regular {tok} ({zero} · ~{v} saved)', { tok: fmt.compact(hQb.includedTokens), zero: fmt.currency(0, histCcy), v: money(savedVal, histCcy) })}`
+            : ` \u00b7 ${t('Regular {tok} ({zero})', { tok: fmt.compact(hQb.includedTokens), zero: fmt.currency(0, histCcy) })}`;
         }
       } else if (hQb.hasOverage) {
         histIncText = isNum(hQb.includedBilledCost) && isNum(hQb.overageCost)
@@ -1519,7 +1542,7 @@ function renderStatus(ctx, body, s, hooks) {
     historySeq += 1;
     peopleSub.textContent = currentSubtitle();
     const noCurrentActivity = isNum(totals.requests) && totals.requests === 0 && isNum(prereq.recentRequests) && prereq.recentRequests > 0;
-    if (Array.isArray(s.users) && !s.users.length && noCurrentActivity) {
+    if (Array.isArray(s.users) && !s.users.length && !accountsList.length && noCurrentActivity) {
       const actions = [
         button({ label: t('View last 30 days'), size: 'sm', variant: 'primary', onClick: () => selectPeriod('days:30') }),
       ];
@@ -1752,7 +1775,7 @@ function renderStatus(ctx, body, s, hooks) {
         [t('Request cap'), policy.requestCap ? h('span', { class: 'fw-600' }, fmt.int(policy.requestCap)) : unlimitedBadge()],
         [t('Regular quota billing'), h('div', { class: 'row wrap' },
           policy.excludeIncludedQuota
-            ? badge(t('Exempt ($0; Overage only)'), 'success', { size: 'sm' })
+            ? badge(t('Exempt ({zero}; Overage only)', { zero: fmt.currency(0, ccy) }), 'success', { size: 'sm' })
             : badge(t('Bill all usage (default)'), 'info', { size: 'sm' }),
           policy.quotaToggleSupported === false
             ? h('span', { class: 'cell-sub', title: t('Runtime Regular Quota switching requires Caps API v1.5.0+.') }, t('Caps API v1.5+ required to switch'))
@@ -1798,30 +1821,39 @@ function renderStatus(ctx, body, s, hooks) {
     row3.append(auditCard, prereqCard);
     panels.operations.append(row3);
 
-    load(auditHost, () => api.get('/api/v1/governance/audit-log', { limit: 50 }, { signal: ctx.signal }), (res) => {
-      const raw = res.data.items;
-      const items = raw || [];
-      const auditWarnings = warningsNotice(res.meta && res.meta.warnings);
-      let content;
-      if (raw === null || raw === undefined) {
-        content = emptyState({ icon: 'alert-triangle', tone: 'warning', title: t('Audit log unavailable'), body: t('The administrative audit log could not be read. Grant the service identity roles/logging.viewer.'), compact: true });
-      } else if (items.length) {
-        content = dataTable({
-          columns: [
-            { key: 'time', label: t('Time'), render: (r) => fmt.dateTime(r.time, true), value: (r) => r.time },
-            { key: 'actor', label: t('Actor'), render: (r) => h('span', { class: 'truncate' }, r.actor || DASH) },
-            { key: 'action', label: t('Action'), render: (r) => actionCell(r.action) },
-            { key: 'target', label: t('Target'), render: (r) => h('span', { class: 'truncate' }, r.target || DASH) },
-            { key: 'tool', label: t('Source'), render: (r) => badge(r.tool || DASH, r.tool === 'control-plane' ? 'accent' : 'neutral', { size: 'sm' }) },
-            { key: 'result', label: t('Result'), render: (r) => statusBadge(r.result, { size: 'sm' }) },
-          ],
-          rows: items, pageSize: 8, searchable: false, exportName: 'antigravity-audit-log',
-        });
-      } else {
-        content = emptyState({ icon: 'file-text', title: t('No administrative actions'), body: t('Enforcement runs, review decisions, exception rules and allow or disallow actions are recorded here.'), compact: true });
-      }
-      append(auditHost, [auditWarnings && raw ? h('div', { class: 'card-body flush-top' }, auditWarnings) : null, content]);
-    }, { skeletonKind: 'table', signal: ctx.signal });
+    if (!admin) {
+      append(auditHost, [emptyState({
+        icon: 'lock',
+        compact: true,
+        title: t('Administrator access required'),
+        body: t('Only administrators can view the administrative audit log.'),
+      })]);
+    } else {
+      load(auditHost, () => api.get('/api/v1/governance/audit-log', { limit: 50 }, { signal: ctx.signal }), (res) => {
+        const raw = res.data.items;
+        const items = raw || [];
+        const auditWarnings = warningsNotice(res.meta && res.meta.warnings);
+        let content;
+        if (raw === null || raw === undefined) {
+          content = emptyState({ icon: 'alert-triangle', tone: 'warning', title: t('Audit log unavailable'), body: t('The administrative audit log could not be read. Grant the service identity roles/logging.viewer.'), compact: true });
+        } else if (items.length) {
+          content = dataTable({
+            columns: [
+              { key: 'time', label: t('Time'), render: (r) => fmt.dateTime(r.time, true), value: (r) => r.time },
+              { key: 'actor', label: t('Actor'), render: (r) => h('span', { class: 'truncate' }, r.actor || DASH) },
+              { key: 'action', label: t('Action'), render: (r) => actionCell(r.action) },
+              { key: 'target', label: t('Target'), render: (r) => h('span', { class: 'truncate' }, r.target || DASH) },
+              { key: 'tool', label: t('Source'), render: (r) => badge(r.tool || DASH, r.tool === 'control-plane' ? 'accent' : 'neutral', { size: 'sm' }) },
+              { key: 'result', label: t('Result'), render: (r) => statusBadge(r.result, { size: 'sm' }) },
+            ],
+            rows: items, pageSize: 8, searchable: false, exportName: 'antigravity-audit-log',
+          });
+        } else {
+          content = emptyState({ icon: 'file-text', title: t('No administrative actions'), body: t('Enforcement runs, review decisions, exception rules and allow or disallow actions are recorded here.'), compact: true });
+        }
+        append(auditHost, [auditWarnings && raw ? h('div', { class: 'card-body flush-top' }, auditWarnings) : null, content]);
+      }, { skeletonKind: 'table', signal: ctx.signal });
+    }
   };
 
   const syncTabs = (id) => {
@@ -2071,7 +2103,7 @@ function billingReportCard(ctx) {
     } else {
       content = dataTable({
         columns: creditCaps ? [
-          { key: 'email', label: t('User'), render: (u) => userCell(u.email) },
+          { key: 'email', label: t('User'), render: (u) => identityCell(u) },
           {
             key: 'models', label: t('Models & cost'), sortable: false,
             render: (u) => modelCostCell(u.byModel, 'USD'),
@@ -2086,7 +2118,7 @@ function billingReportCard(ctx) {
           { key: 'budget', label: t('Paid budget'), align: 'num', render: (u) => budgetText(u.budget), value: (u) => u.budget, csv: (u) => (isNum(u.budget) ? u.budget : '') },
           ...meteringColumns(rows, { exportOnly: true }),
         ] : [
-          { key: 'email', label: t('User'), render: (u) => userCell(u.email) },
+          { key: 'email', label: t('User'), render: (u) => identityCell(u) },
           {
             key: 'models', label: t('Models & cost'), sortable: false,
             render: (u) => modelCostCell(u.byModel, ccy),
@@ -2119,11 +2151,13 @@ function billingReportCard(ctx) {
         : (state.credit ? h('p', { class: 'muted' }, t('Credit: {v} per person per month (Gemini Enterprise Antigravity credit, Settings > Governance).', { v: money(r.creditPerUser, ccy) })) : null));
     mount(host, notice ? h('div', { class: 'card-body flush-top' }, notice) : null, content, foot);
   }
+  const nextSignal = createScopedReloadSignal(ctx.signal);
   function refresh() {
-    load(host, () => api.get('/api/v1/governance/antigravity/billing-report', { month: state.month }, { signal: ctx.signal }), (res) => {
+    const signal = nextSignal();
+    load(host, () => api.get('/api/v1/governance/antigravity/billing-report', { month: state.month }, { signal }), (res) => {
       lastRes = res;
       renderBody();
-    }, { skeletonKind: 'table', signal: ctx.signal });
+    }, { skeletonKind: 'table', signal });
   }
   refresh();
   return out;
@@ -2808,7 +2842,7 @@ export function externalChangeBanner(c) {
     title: t('The deny policy was changed outside this Caps API'),
     text: h('div', { class: 'stack-sm' },
       h('span', null, t('Suspensions of {n} people or service accounts were missing at {p} attachment points, first {first}, last {last}. Enforcement runs apply them again, but until then access was open.', {
-        n: fmt.int(c.people), p: fmt.int(names.length || c.attachments), first: fmt.dateTime(c.firstSeenAt), last: fmt.dateTime(c.lastSeenAt),
+        n: fmt.int(c.people), p: fmt.int(Array.isArray(c.attachments) ? names.length : c.attachments), first: fmt.dateTime(c.firstSeenAt), last: fmt.dateTime(c.lastSeenAt),
       })),
       h('span', null, t('Usually a second Caps API manages the same project with the same deny policy ID. Exclude the project from one of them, or set a different DENY_POLICY_ID for each.')),
       names.length ? h('div', { class: 'chips' }, names.map((a) => h('span', { class: 'chip cell-mono' }, a))) : null,
@@ -2828,17 +2862,21 @@ function enforcementStatusCard(ctx, s, hooks) {
     actions: refreshBtn,
     body: host,
   });
-  const refresh = () => load(host, () => api.get('/api/v1/governance/antigravity/enforcement', null, { signal: ctx.signal }), (res) => {
-    const e = res.data || {};
-    if (hooks) {
-      hooks.enforcement = e;
-      if (hooks.onEnforcement) hooks.onEnforcement(e);
-    }
-    renderEnforcementStatus(ctx, host, e, (res.meta && res.meta.warnings) || [], (s && s.enforcement && s.enforcement.realtime) || null, () => {
-      refresh();
-      ctx.rerender();
-    });
-  }, { skeletonKind: 'lines', signal: ctx.signal });
+  const nextSignal = createScopedReloadSignal(ctx.signal);
+  const refresh = () => {
+    const signal = nextSignal();
+    return load(host, () => api.get('/api/v1/governance/antigravity/enforcement', null, { signal }), (res) => {
+      const e = (res && res.data) || {};
+      if (hooks) {
+        hooks.enforcement = e;
+        if (hooks.onEnforcement) hooks.onEnforcement(e);
+      }
+      renderEnforcementStatus(ctx, host, e, (res && res.meta && res.meta.warnings) || [], (s && s.enforcement && s.enforcement.realtime) || null, () => {
+        refresh();
+        ctx.rerender();
+      });
+    }, { skeletonKind: 'lines', signal });
+  };
   refreshBtn.addEventListener('click', () => refresh());
   if (hooks) hooks.refresh = refresh;
   refresh();
@@ -2856,7 +2894,7 @@ function jobStarted(ctx, r, hooks) {
     tone: 'success',
     timeout: 9000,
   });
-  const later = (ms, fn) => setTimeout(() => { if (!ctx.signal.aborted) fn(); }, ms);
+  const later = (ms, fn) => scheduleAbortable(ctx && ctx.signal, ms, fn);
   if (hooks && hooks.refresh) later(10000, () => hooks.refresh());
   later(60000, () => { if (!document.querySelector('dialog[open]')) ctx.rerender(); });
 }
@@ -2879,13 +2917,13 @@ function queueCard(ctx, s) {
     content = emptyState({ icon: 'check-circle', compact: true, title: manual ? t('No users awaiting review') : t('No suspensions planned'), body: t('No enforceable user is over the cap in this period.') });
   } else {
     const columns = isCredit(policy) ? [
-      { key: 'email', label: t('User'), render: (r) => userCell(r.email, r.exception ? t('Individual cap') : null) },
+      { key: 'email', label: t('User'), render: (r) => identityCell(r, r.exception ? t('Individual cap') : null) },
       { key: 'estimatedCost', label: t('This week'), align: 'num', render: (r) => usd(r.estimatedCost), value: (r) => r.estimatedCost },
       { key: 'freeWeek', label: t('Free credit this week'), align: 'num', render: (r) => creditWeekCell(r.credit), value: (r) => (r.credit ? r.credit.freeUsedWeek : null) },
       { key: 'paidMonth', label: t('Paid this month'), align: 'num', render: (r) => paidMonthCell(r.credit), value: (r) => (r.credit ? r.credit.paidMonth : null) },
       { key: 'overCapReasons', label: t('Why'), sortable: false, render: (r) => reasonBadges(r.overCapReasons), csv: (r) => (r.overCapReasons || []).join('|') },
     ] : [
-      { key: 'email', label: t('User'), render: (r) => userCell(r.email, r.exception ? t('Individual cap') : null) },
+      { key: 'email', label: t('User'), render: (r) => identityCell(r, r.exception ? t('Individual cap') : null) },
       { key: 'tokens', label: t('Tokens'), align: 'num', render: (r) => capValue(r.tokens, r.caps && r.caps.tokenCap, fmt.compact), value: (r) => r.tokens },
       { key: 'requests', label: t('Requests'), align: 'num', render: (r) => capValue(r.requests, r.caps && r.caps.requestCap, fmt.int), value: (r) => r.requests },
       { key: 'estimatedCost', label: t('Estimated cost'), align: 'num', render: (r) => capValue(r.estimatedCost, r.caps && r.caps.costCap, (v) => money(v, ccy)), value: (r) => r.estimatedCost },
@@ -2973,26 +3011,30 @@ async function decide(ctx, rows, decision, backend, policy = {}) {
   if (!ok) return;
   try {
     const res = await postAction('/api/v1/governance/antigravity/review', { decision, uids: rows.map((r) => r.uid) });
-    const results = res.data.results || [];
-    const done = results.filter((r) => r.status === 'applied').length;
+    const results = (res.data && res.data.results) || [];
+    const isUnk = (r) => Boolean(r && (r.status === 'unknown' || r.resultUnknown === true));
+    const done = results.filter((r) => r && r.status === 'applied').length;
     // queued: recorded; the enforcement job (or the next run) applies it.
-    const queued = results.filter((r) => r.status === 'queued');
-    const other = results.filter((r) => r.status !== 'applied' && r.status !== 'queued');
+    const queued = results.filter((r) => r && r.status === 'queued');
+    const unknown = results.filter(isUnk);
+    const other = [...unknown, ...results.filter((r) => r && r.status !== 'applied' && r.status !== 'queued' && !isUnk(r))];
     let heading;
-    if (suspend) heading = reset ? t('{n} users suspended until {time}', { n: done, time: reset }) : t('{n} users suspended until the period resets', { n: done });
+    if (unknown.length && !done && !queued.length) heading = t('{n} decisions have an unknown result; reload and check before retrying', { n: fmt.int(unknown.length) });
+    else if (unknown.length) heading = t('{n} applied, {u} unknown result', { n: fmt.int(done), u: fmt.int(unknown.length) });
+    else if (queued.length && !done) heading = t('{n} decisions recorded; the enforcement job applies them', { n: queued.length });
+    else if (suspend) heading = reset ? t('{n} users suspended until {time}', { n: done, time: reset }) : t('{n} users suspended until the period resets', { n: done });
     else heading = until ? t('{n} users allowed until {time}', { n: done, time: until }) : t('{n} users allowed for this period', { n: done });
-    if (queued.length && !done) heading = t('{n} decisions recorded; the enforcement job applies them', { n: queued.length });
     const notes = queued.length ? [serverText(queued[0].message)] : [];
     toast({
       title: heading,
       text: notes.concat(other.map((r) => `${r.email || r.uid}: ${serverText(r.message)}`)).join(' ') || null,
-      tone: other.length ? 'warning' : 'success', timeout: other.length || queued.length ? 9000 : 4800,
+      tone: other.length ? 'warning' : 'success', timeout: unknown.length ? 12000 : (other.length || queued.length ? 9000 : 4800),
     });
     if (queued.length) {
       [30000, 90000, 150000].forEach((ms) => {
-        setTimeout(() => {
+        scheduleAbortable(ctx && ctx.signal, ms, () => {
           if (window.location.hash.startsWith('#/antigravity') && !document.querySelector('dialog[open]')) rerenderFresh(ctx);
-        }, ms);
+        });
       });
     }
     rerenderFresh(ctx);
@@ -3015,7 +3057,7 @@ function suspendedCard(ctx, s) {
     content = emptyState({ icon: 'user-check', compact: true, title: t('No suspended users'), body: t('Users suspended for exceeding a cap appear here with the time their access returns.') });
   } else {
     const columns = [
-      { key: 'email', label: t('User'), render: (u) => userCell(u.email) },
+      { key: 'email', label: t('User'), render: (u) => identityCell(u) },
       { key: 'since', label: t('Suspended since'), render: (u) => (u.suspension && u.suspension.since ? fmt.dateTime(u.suspension.since) : h('span', { class: 'text-muted', title: t('Suspended before suspension records were kept') }, DASH)), value: (u) => (u.suspension ? u.suspension.since : null) },
       {
         key: 'restoreAt', label: t('Access returns'),
@@ -3050,7 +3092,7 @@ function exceptionsCard(ctx, s) {
   } else {
     const added = (r) => [r.createdAt ? t('Added {time}', { time: fmt.dateTime(r.createdAt) }) : null, r.createdBy].filter(Boolean).join(' \u00b7 ');
     const columns = [
-      { key: 'email', label: t('User'), render: (r) => userCell(r.email, null, { compact: true }) },
+      { key: 'email', label: t('User'), render: (r) => identityCell(r, null, { compact: true }) },
       {
         key: 'type', label: t('Rule'),
         render: (r) => (r.type === 'limit'
@@ -3284,7 +3326,7 @@ async function editException(ctx, s, existing) {
       rerenderFresh(ctx);
     } catch (e) {
       setBusy(save, false);
-      err.textContent = errorText(e);
+      showInlineWriteError(err, e);
     }
   });
 }
@@ -3700,7 +3742,7 @@ async function savePolicy(ctx, m, save, err, values) {
     ctx.rerender();
   } catch (e) {
     setBusy(save, false);
-    err.textContent = errorText(e);
+    showInlineWriteError(err, e);
   }
 }
 
@@ -3722,14 +3764,14 @@ function scopeToolbar(...children) {
 
 function createScopedReloadSignal(parentSignal) {
   let current = null;
+  if (parentSignal && typeof parentSignal.addEventListener === 'function') {
+    parentSignal.addEventListener('abort', () => { if (current) current.abort(); }, { once: true });
+  }
   return () => {
     if (current) current.abort();
     const ac = new AbortController();
     current = ac;
-    if (parentSignal) {
-      if (parentSignal.aborted) ac.abort();
-      else parentSignal.addEventListener('abort', () => ac.abort(), { once: true });
-    }
+    if (parentSignal && parentSignal.aborted) ac.abort();
     return ac.signal;
   };
 }
@@ -4342,7 +4384,7 @@ async function editPolicy(ctx, policy) {
       reset_time: at, cap_model: state.model,
     };
     if (state.period === 'wtu_cycle') {
-      if (state.wtuAnchor && !/^[a-z][a-z0-9-]{4,61}[a-z0-9]$/.test(state.wtuAnchor)) {
+      if (state.wtuAnchor && !/^(?:(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}:)?[a-z][a-z0-9-]{4,61}[a-z0-9]$/.test(state.wtuAnchor)) {
         err.textContent = t('Enter a valid project ID, or leave it empty.');
         return;
       }
@@ -4432,7 +4474,7 @@ async function editPersonBudget(ctx, s, user) {
       ctx.rerender();
     } catch (e) {
       setBusy(save, false);
-      err.textContent = errorText(e);
+      showInlineWriteError(err, e);
     }
   });
 }
@@ -4541,7 +4583,7 @@ async function editPersonCap(ctx, s, user) {
       rerenderFresh(ctx);
     } catch (e) {
       setBusy(save, false);
-      err.textContent = errorText(e);
+      showInlineWriteError(err, e);
     }
   });
 }
@@ -5157,7 +5199,10 @@ function groupsSection(ctx, s) {
   const host = h('div', { class: 'stack-lg' }, skeleton('table'));
   let latestData = null;
 
-  const refresh = () => load(host, () => api.get('/api/v1/governance/antigravity/groups', null, { signal: ctx.signal }), (res) => {
+  const nextSignal = createScopedReloadSignal(ctx.signal);
+  const refresh = () => {
+    const signal = nextSignal();
+    return load(host, () => api.get('/api/v1/governance/antigravity/groups', null, { signal }), (res) => {
     const d = res.data || {};
     latestData = d;
     const groups = Array.isArray(d.groups) ? d.groups : [];
@@ -5412,7 +5457,8 @@ function groupsSection(ctx, s) {
         tableNode),
     });
     mount(host, grpCard);
-  }, { skeletonKind: 'table', signal: ctx.signal });
+  }, { skeletonKind: 'table', signal });
+  };
 
   refresh();
   return host;
@@ -6001,29 +6047,38 @@ async function openGroupModal(ctx, s, { existing = null, prefill = null, policy 
       if (!res) { setBusy(saveBtn, false); return; }
       const pending = res.data && res.data.rulePending;
       let capMissing = Boolean(pending);
-      if (pending && pending.preview.token && await confirmPending(pending)) {
-        const again = await postConfirmed('/api/v1/governance/antigravity/groups', { update: true, id: gid, capRule, previewToken: pending.preview.token, confirmServiceAccountImpact: Boolean(pending.preview.confirmation) || undefined });
+      if (pending && pending.preview && pending.preview.token && await confirmPending(pending)) {
+        const again = await postConfirmed('/api/v1/governance/antigravity/groups', {
+          update: true,
+          id: gid,
+          capRule,
+          previewToken: pending.preview.token,
+          ...(blocksAccounts(pending.preview) ? { confirmServiceAccountImpact: true } : {}),
+        });
         if (again) { res = again; capMissing = false; }
-      } else if (pending && !pending.preview.token) {
+      } else if (pending && pending.preview && !pending.preview.token) {
         await confirmPending(pending);
       }
-      if (capMissing) toast({ title: t('The group is saved, its cap is not'), text: name, tone: 'warning', timeout: 9000 });
       const sa = res.data && res.data.serviceAccounts;
       if (sa && sa.unconfirmed.length) toast({ title: t('These service accounts only get an alert'), text: t('{list} joined without a confirmation, so the group does not block them.', { list: sa.unconfirmed.join(', ') }), tone: 'warning', timeout: 12000 });
       const run = res && res.data && res.data.run;
       const note = reconciliationNote(res && res.data && res.data.reconciliation, run);
-      toast({
-        title: isUpdate ? t('Group updated') : t('Group created'),
-        text: note || t('{name} (priority #{p}) saved with {n} effective members.', { name, p: fmt.int(prio), n: fmt.int((res.data && res.data.group && res.data.group.memberCount) || state.members.size) }),
-        tone: 'success',
-        timeout: note ? 9000 : 5000,
-      });
+      if (capMissing) {
+        toast({ title: t('The group is saved, its cap is not'), text: note || name, tone: 'warning', timeout: 9000 });
+      } else {
+        toast({
+          title: isUpdate ? t('Group updated') : t('Group created'),
+          text: note || t('{name} (priority #{p}) saved with {n} effective members.', { name, p: fmt.int(prio), n: fmt.int((res.data && res.data.group && res.data.group.memberCount) || state.members.size) }),
+          tone: 'success',
+          timeout: note ? 9000 : 5000,
+        });
+      }
       scheduleJobRefresh(ctx, run);
       m.close();
       if (onSaved) onSaved();
     } catch (e) {
       setBusy(saveBtn, false);
-      err.textContent = errorText(e);
+      showInlineWriteError(err, e);
     }
   });
 }
@@ -6099,7 +6154,7 @@ async function openBulkAssignGroupModal(ctx, s, emails, onDone) {
       if (onDone) onDone();
     } catch (e) {
       setBusy(applyBtn, false);
-      err.textContent = errorText(e);
+      showInlineWriteError(err, e);
     }
   });
 }
@@ -6177,7 +6232,7 @@ async function openBulkCapModal(ctx, s, emails, onDone) {
       if (onDone) onDone();
     } catch (e) {
       setBusy(applyBtn, false);
-      err.textContent = errorText(e);
+      showInlineWriteError(err, e);
     }
   });
 }
@@ -6613,8 +6668,13 @@ function normalizeProjectCapItem(raw, defaultCcy) {
   const amount = isNum(p.amount) ? p.amount : (isNum(p.cap) ? p.cap : null);
   const hasCap = typeof p.hasCap === 'boolean' ? p.hasCap : (isNum(amount) && amount > 0);
   const spent = isNum(p.spent) ? p.spent : 0;
-  let pct = isNum(p.utilizationPct) ? p.utilizationPct : (hasCap && amount > 0 ? (spent / amount) * 100 : 0);
-  if (!Number.isFinite(pct) || pct < 0) pct = 0;
+  const capCcyNorm = String(p.currency || defaultCcy || 'USD').toUpperCase();
+  const spentCcyNorm = String(p.spentCurrency || capCcyNorm).toUpperCase();
+  const sameCcy = capCcyNorm === spentCcyNorm;
+  let pct = isNum(p.utilizationPct)
+    ? p.utilizationPct
+    : (hasCap && amount > 0 && sameCcy ? (spent / amount) * 100 : null);
+  if (pct !== null && (!Number.isFinite(pct) || pct < 0)) pct = 0;
   // A cap lifted for this period is not paused, even while its deny policy is still being removed (releasing).
   const lifted = Boolean(p.lifted);
   const releasing = Boolean(p.releasing);
@@ -6623,7 +6683,7 @@ function normalizeProjectCapItem(raw, defaultCcy) {
   if (!state) {
     if (paused) state = 'paused';
     else if (!hasCap) state = 'uncapped';
-    else if (pct >= 80) state = 'warning';
+    else if (isNum(pct) && pct >= 80) state = 'warning';
     else state = 'active';
   }
   const services = Array.isArray(p.services) ? p.services.filter(Boolean) : [];
@@ -6648,6 +6708,7 @@ function normalizeProjectCapItem(raw, defaultCcy) {
     action: hasCap ? (p.action || 'hard_cap') : null,
     currency: p.currency || defaultCcy || 'USD',
     spentCurrency: p.spentCurrency || null,
+    breakdownCurrency: p.breakdownCurrency || null,
     spentInCapCurrency: isNum(p.spentInCapCurrency) ? p.spentInCapCurrency : null,
     services,
     topModels,
@@ -6815,33 +6876,38 @@ function projectAccountsNote(p, ccy, users) {
 }
 
 /** Hierarchical Project Drill-Down Modal: By model, By group (expandable to members), By user. */
-function openProjectDrilldownModal(ctx, p, ccy, s, activeRange = null, singleProject = false) {
+function openProjectDrilldownModal(ctx, p, capCcy, s, activeRange = null, singleProject = false, spentCcy = null) {
+  const capCur = String(capCcy || 'USD').toUpperCase();
+  const spentCur = String(spentCcy || (p && p.spentCurrency) || capCur).toUpperCase();
+  const breakdownCur = String((p && p.breakdownCurrency) || spentCur).toUpperCase();
   const { topModels, groups, users } = resolveProjectDrilldown(p, s, singleProject);
-  const pct = p.hasCap && isNum(p.amount) ? p.utilizationPct : 0;
+  const pct = p.hasCap && isNum(p.amount) && isNum(p.utilizationPct) ? p.utilizationPct : null;
   const isPaused = p.paused || p.state === 'paused';
   const isProv = p.state === 'provisioning';
-  const tone = isProv ? 'info' : (isPaused || pct >= 100 ? 'danger' : (pct >= 80 ? 'warn' : (p.hasCap ? 'emerald' : 'neutral')));
+  const tone = isProv ? 'info' : (isPaused || (isNum(pct) && pct >= 100) ? 'danger' : (isNum(pct) && pct >= 80 ? 'warn' : (p.hasCap && isNum(pct) ? 'emerald' : 'neutral')));
   const drawerRange = activeRange && activeRange.start && activeRange.end
     ? { start: activeRange.start, end: activeRange.end, key: `custom:${activeRange.start}..${activeRange.end}`, scope: 'antigravity' }
     : capDrawerRange(s && s.policy);
 
   const totalTokens = isNum(p.tokens) ? p.tokens : topModels.reduce((acc, m) => acc + (m.tokens || 0), 0);
   const totalUserCost = users.reduce((acc, u) => acc + (u.cost || 0), 0);
-  const shownSpent = isNum(p.spent) && p.spent > 0 ? p.spent : totalUserCost;
+  const hasDirectSpent = isNum(p.spent) && p.spent > 0;
+  const shownSpent = hasDirectSpent ? p.spent : totalUserCost;
+  const shownSpentCur = hasDirectSpent ? spentCur : breakdownCur;
 
   const rangePill = activeRange && activeRange.start && activeRange.end
     ? badge(`${activeRange.start} ~ ${activeRange.end}`, 'info', { size: 'sm' })
     : badge(t('Current month'), 'neutral', { size: 'sm' });
 
   const summaryHero = h('div', { class: 'ag-drill-hero' },
-    agRing(p.hasCap ? pct : 0, tone, p.hasCap && isNum(p.amount) ? agPctText(pct) : '\u2014', 'sm'),
+    agRing(p.hasCap && isNum(pct) ? pct : 0, tone, p.hasCap && isNum(p.amount) && isNum(pct) ? agPctText(pct) : '\u2014', 'sm'),
     h('div', { class: 'ag-drill-summary' },
       h('div', { class: 'ag-drill-stat' },
         h('span', { class: 'ag-drill-stat-label' }, activeRange ? t('Spend in range') : t('Spent this month')),
-        h('span', { class: 'ag-drill-stat-val' }, fmt.currency(shownSpent, ccy)), meteringLine(p)),
+        h('span', { class: 'ag-drill-stat-val' }, fmt.currency(shownSpent, shownSpentCur)), meteringLine(p)),
       h('div', { class: 'ag-drill-stat' },
         h('span', { class: 'ag-drill-stat-label' }, t('Monthly hard cap')),
-        h('span', { class: ['ag-drill-stat-val', p.hasCap ? '' : 'muted'] }, p.hasCap && isNum(p.amount) ? fmt.currency(p.amount, ccy) : t('Uncapped'))),
+        h('span', { class: ['ag-drill-stat-val', p.hasCap ? '' : 'muted'] }, p.hasCap && isNum(p.amount) ? fmt.currency(p.amount, capCur) : t('Uncapped'))),
       h('div', { class: 'ag-drill-stat' },
         h('span', { class: 'ag-drill-stat-label' }, t('Tokens')),
         h('span', { class: 'ag-drill-stat-val' }, totalTokens > 0 ? fmt.compact(totalTokens) : DASH)),
@@ -6861,7 +6927,7 @@ function openProjectDrilldownModal(ctx, p, ccy, s, activeRange = null, singlePro
   };
 
   const renderModelsTab = () => {
-    const bars = drillModelBarsList(topModels, ccy, {
+    const bars = drillModelBarsList(topModels, breakdownCur, {
       emptyTitle: t('No model usage recorded in this project'),
       emptyBody: t('Model costs appear once users run Antigravity or AI API calls in this project.'),
     });
@@ -6891,7 +6957,7 @@ function openProjectDrilldownModal(ctx, p, ccy, s, activeRange = null, singlePro
           h('div', { class: 'ag-drill-group-metrics' },
             share !== null ? h('span', { class: 'ag-drill-share' }, fmt.pct(share, 1)) : null,
             g.tokens > 0 ? h('span', { class: 'cell-sub tabular' }, t('{n} tokens', { n: fmt.compact(g.tokens) })) : null,
-            withMetering(h('span', { class: 'fw-600 tabular' }, money(g.spent || 0, ccy)), g),
+            withMetering(h('span', { class: 'fw-600 tabular' }, money(g.spent || 0, breakdownCur)), g),
             h('span', { class: 'ag-drill-chev', 'aria-hidden': 'true' }, icon('chevron-down', { size: 14 })))),
         h('div', { class: 'ag-drill-group-body' },
           gUsers.length ? h('div', { class: 'ag-drill-member-list' }, gUsers.map((gu) => h('button', {
@@ -6901,10 +6967,10 @@ function openProjectDrilldownModal(ctx, p, ccy, s, activeRange = null, singlePro
           },
           h('div', { class: 'ag-drill-member-left' },
             identityCell(gu, null, { compact: true }),
-            gu.models && gu.models.length ? compactModelPills(gu.models, ccy, 3) : null),
+            gu.models && gu.models.length ? compactModelPills(gu.models, breakdownCur, 3) : null),
           h('div', { class: 'ag-drill-member-right' },
             gu.tokens > 0 ? h('span', { class: 'cell-sub tabular' }, fmt.compact(gu.tokens)) : null,
-            withMetering(h('span', { class: 'fw-600 tabular' }, money(gu.spent || 0, ccy)), gu)))))
+            withMetering(h('span', { class: 'fw-600 tabular' }, money(gu.spent || 0, breakdownCur)), gu)))))
             : h('p', { class: 'muted' }, t('No active member details available for this group.'))));
       return detailsEl;
     }));
@@ -6913,7 +6979,7 @@ function openProjectDrilldownModal(ctx, p, ccy, s, activeRange = null, singlePro
 
   const renderUsersTab = () => {
     if (!users.length) {
-      mount(subHost, unmeteredNote(p), noIdentityNote(p, ccy), emptyState({
+      mount(subHost, unmeteredNote(p), noIdentityNote(p, breakdownCur), emptyState({
         icon: 'user',
         compact: true,
         title: t('No user activity recorded in this project'),
@@ -6921,7 +6987,7 @@ function openProjectDrilldownModal(ctx, p, ccy, s, activeRange = null, singlePro
       return;
     }
     const totCost = users.reduce((acc, u) => acc + (u.cost || 0), 0);
-    mount(subHost, unmeteredNote(p), noIdentityNote(p, ccy), dataTable({
+    mount(subHost, unmeteredNote(p), noIdentityNote(p, breakdownCur), dataTable({
       columns: [
         {
           key: 'email', label: t('User'),
@@ -6930,7 +6996,7 @@ function openProjectDrilldownModal(ctx, p, ccy, s, activeRange = null, singlePro
         },
         {
           key: 'models', label: t('Models & cost'), sortable: false,
-          render: (u) => (u.models && u.models.length ? modelCostCell(u.models, ccy) : h('span', { class: 'text-muted' }, DASH)),
+          render: (u) => (u.models && u.models.length ? modelCostCell(u.models, breakdownCur) : h('span', { class: 'text-muted' }, DASH)),
           csv: (u) => (u.models || []).map((x) => `${x.model}:${isNum(x.cost) ? x.cost : x.tokens}`).join('|'),
         },
         {
@@ -6942,7 +7008,7 @@ function openProjectDrilldownModal(ctx, p, ccy, s, activeRange = null, singlePro
         },
         {
           key: 'cost', label: t('Estimated cost'), align: 'num',
-          render: (u) => withMetering(h('span', { class: 'fw-600 tabular' }, money(u.cost || 0, ccy)), u),
+          render: (u) => withMetering(h('span', { class: 'fw-600 tabular' }, money(u.cost || 0, breakdownCur)), u),
           value: (u) => u.cost || 0,
         },
         ...meteringColumns(users, { exportOnly: true }),
@@ -6984,7 +7050,7 @@ function openProjectDrilldownModal(ctx, p, ccy, s, activeRange = null, singlePro
       h('p', { class: 'cell-sub' }, t('The project cap counts all usage of {services} in this project this month. A personal cap counts one identity over its own period, and only the services of the cap policy ({personal}). The two amounts can differ.', {
         services: p.services.length ? p.services.map(shortServiceName).join(', ') : t('every AI service'), personal: serviceNames(((s && s.policy) || {}).meteredServices || ['antigravity']),
       })),
-      projectAccountsNote(p, ccy, users), drillTabs, subHost]),
+      projectAccountsNote(p, spentCur, users), drillTabs, subHost]),
     footer: (el) => append(el, [button({ label: t('Close'), variant: 'primary', onClick: () => m.close() })]),
   });
 }
@@ -7220,21 +7286,22 @@ function projectCapsTabSection(ctx, s) {
     } else {
       const singleProject = items.length === 1;
       const order = { paused: 0, provisioning: 1, warning: 2, active: 3, uncapped: 4 };
-      const sorted = [...items].sort((a, b) => (((a.state in order) ? order[a.state] : 5) - ((b.state in order) ? order[b.state] : 5)) || (b.utilizationPct - a.utilizationPct));
+      const sorted = [...items].sort((a, b) => (((a.state in order) ? order[a.state] : 5) - ((b.state in order) ? order[b.state] : 5)) || ((isNum(b.utilizationPct) ? b.utilizationPct : -1) - (isNum(a.utilizationPct) ? a.utilizationPct : -1)));
       gridEl = h('div', { class: 'ag-pcard-grid' }, sorted.map((p, i) => {
         const pCcy = String(p.currency || ccy).toUpperCase();
         const pSpentCcy = String(p.spentCurrency || pCcy).toUpperCase();
+        const pBreakdownCcy = String(p.breakdownCurrency || pSpentCcy).toUpperCase();
         const isPaused = p.paused || p.state === 'paused';
         const isProv = p.state === 'provisioning';
-        const pct = p.hasCap && isNum(p.amount) ? p.utilizationPct : 0;
-        const tone = isProv ? 'info' : (isPaused || pct >= 100 ? 'danger' : (pct >= 80 ? 'warn' : (p.hasCap ? 'emerald' : 'neutral')));
+        const pct = p.hasCap && isNum(p.amount) && isNum(p.utilizationPct) ? p.utilizationPct : null;
+        const tone = isProv ? 'info' : (isPaused || (isNum(pct) && pct >= 100) ? 'danger' : (isNum(pct) && pct >= 80 ? 'warn' : (p.hasCap && isNum(pct) ? 'emerald' : 'neutral')));
         const spentInCapCcy = pCcy === pSpentCcy ? p.spent : (isNum(p.spentInCapCurrency) ? p.spentInCapCurrency : null);
         const remaining = p.hasCap && isNum(p.amount) && isNum(spentInCapCcy) ? Math.max(0, p.amount - spentInCapCcy) : null;
         const drill = resolveProjectDrilldown(p, s, singleProject);
-        const openDetails = () => openProjectDrilldownModal(ctx, p, pCcy, s, activeRng, singleProject);
+        const openDetails = () => openProjectDrilldownModal(ctx, p, pCcy, s, activeRng, singleProject, pSpentCcy);
 
         const fill = h('span', { class: ['ag-bar-fill', `tone-${tone}`, isProv ? 'is-prov' : ''] });
-        fill.style.setProperty('--w', `${isProv ? 100 : Math.max(0, Math.min(100, pct))}%`);
+        fill.style.setProperty('--w', `${isProv ? 100 : (isNum(pct) ? Math.max(0, Math.min(100, pct)) : 0)}%`);
 
         const actions = [
           button({
@@ -7288,14 +7355,14 @@ function projectCapsTabSection(ctx, s) {
         const topModelsRow = drill.topModels.length
           ? h('div', { class: 'ag-pcard-models' },
             h('span', { class: 'ag-pcard-models-label' }, icon('cpu', { size: 11 }), t('Top models')),
-            compactModelPills(drill.topModels, pCcy, 3))
+            compactModelPills(drill.topModels, pBreakdownCcy, 3))
           : null;
 
         const card$ = h('article', { class: ['ag-pcard', `state-${p.state}`, `tone-${tone}`] },
           h('span', { class: 'ag-pcard-beam', 'aria-hidden': 'true' }),
           headEl,
           h('div', { class: 'ag-pcard-body' },
-            agRing(p.hasCap ? pct : 0, tone, p.hasCap && isNum(p.amount) ? agPctText(pct) : '\u2014', 'md'),
+            agRing(p.hasCap && isNum(pct) ? pct : 0, tone, p.hasCap && isNum(p.amount) && isNum(pct) ? agPctText(pct) : '\u2014', 'md'),
             h('div', { class: 'ag-pcard-stats' },
               h('div', { class: 'ag-pcard-stat' },
                 h('span', { class: 'ag-pcard-stat-label' }, activeRng ? t('Spend in range') : t('Spent this month')),
@@ -7331,12 +7398,14 @@ function projectCapsTabSection(ctx, s) {
     mount(contentHost, notice, kpis, gridEl);
   };
 
+  const nextSignal = createScopedReloadSignal(ctx.signal);
   const fetchProjects = () => {
     const rng = activeRangeObj();
     const params = rng ? { start: rng.start, end: rng.end } : null;
-    load(contentHost, () => api.get('/api/v1/governance/antigravity/project-caps', params, { signal: ctx.signal }), renderData, {
+    const signal = nextSignal();
+    load(contentHost, () => api.get('/api/v1/governance/antigravity/project-caps', params, { signal }), renderData, {
       skeletonKind: 'cards',
-      signal: ctx.signal,
+      signal,
     });
   };
 
@@ -7370,10 +7439,9 @@ function openProjectCapModal(ctx, proj, defaultCcy, onDone, { accountChoice = fa
     placeholder: '100',
     attrs: { min: 0.01, step: 'any' },
   });
-  const baseCurrencies = ['USD', 'KRW', 'EUR', 'JPY'];
   const ccyUpper = String(currency || 'USD').trim().toUpperCase();
   currency = ccyUpper;
-  const currencyChoices = baseCurrencies.includes(ccyUpper) ? baseCurrencies : [ccyUpper, ...baseCurrencies];
+  const currencyChoices = currencyCodes(ccyUpper);
   const ccySel = selectInput(
     currencyChoices.map((c) => ({ value: c, label: c })),
     currency,
@@ -7470,7 +7538,7 @@ function openProjectCapModal(ctx, proj, defaultCcy, onDone, { accountChoice = fa
       if (onDone) onDone();
     } catch (e) {
       setBusy(saveBtn, false);
-      err.textContent = errorText(e);
+      showInlineWriteError(err, e);
     }
   });
 }

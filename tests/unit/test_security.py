@@ -161,10 +161,12 @@ class HeadersTest(unittest.TestCase):
         self.assertNotIn("nonce-", https_headers["Content-Security-Policy"])
 
     def test_https_detection(self):
-        # X-Forwarded-Proto is trusted only behind Cloud Run (K_SERVICE set).
+        # X-Forwarded-Proto is trusted only behind Cloud Run (K_SERVICE set); rightmost value is set by the proxy.
         self.assertFalse(httpkit.request_is_https({"X-Forwarded-Proto": "https"}, {}))
         self.assertTrue(httpkit.request_is_https({"X-Forwarded-Proto": "https"}, {"K_SERVICE": "svc"}))
-        self.assertTrue(httpkit.request_is_https({"X-Forwarded-Proto": "https, http"}, {"K_SERVICE": "svc"}))
+        self.assertFalse(httpkit.request_is_https({"X-Forwarded-Proto": "https, http"}, {"K_SERVICE": "svc"}))
+        self.assertTrue(httpkit.request_is_https({"X-Forwarded-Proto": "http, https"}, {"K_SERVICE": "svc"}))
+        self.assertTrue(httpkit.request_is_https({}, {}, is_tls=True))
         self.assertFalse(httpkit.request_is_https({}, {"K_SERVICE": "svc"}))
 
 

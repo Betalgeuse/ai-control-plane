@@ -9,7 +9,7 @@ Google Cloud의 생성형 AI 사용 현황, 비용, 보안, 접근 통제를 하
 Gemini Enterprise · Gemini Platform · Gemini Notebook · Antigravity · Model Armor · FinOps
 
 [![CI Tests](https://github.com/ldu1225/ai-control-plane/actions/workflows/tests.yml/badge.svg)](https://github.com/ldu1225/ai-control-plane/actions/workflows/tests.yml)
-[![Release](https://img.shields.io/badge/release-v2.11.0-18181B?style=flat-square)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/release-v2.11.1-18181B?style=flat-square)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-Apache%202.0-18181B?style=flat-square)](LICENSE)
 [![Cloud Run](https://img.shields.io/badge/Google%20Cloud-Cloud%20Run-18181B?style=flat-square&logo=googlecloud&logoColor=white)](#3-빠른-시작-명령-한-번으로-배포)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-18181B?style=flat-square&logo=python&logoColor=white)](#2-아키텍처)
@@ -1115,6 +1115,8 @@ Caps API 프로젝트 하드 캡은 그 프로젝트의 모든 주체를 막습�
 
 **BigQuery 없이 설치한 Caps API**: Gemini Enterprise 요청 수를 볼 수 없고 조회 기간이 로그 보존 기간까지라는 안내가 나옵니다.
 
+**안정성 강화 (v2.11.1, Caps API 1.10.1 권장)**: BigQuery 없이 Cloud Logging 전용으로 설치된 허브나 Gemini Enterprise가 없는 프로젝트에서도 정책 미리보기 저장이 막히지 않도록 개선했으며, `scripts/deploy.sh` 자동 업그레이드 핀을 `Caps API 1.10.1`로 맞췄습니다. 시간대 동기화(`POST /api/v1/system/caps-timezone`) 역시 Caps API 1.9.0 이상에서 영향 미리보기 확인을 거칩니다.
+
 ---
 
 ## 9. 설정 구조 (config.yaml, 환경 변수, 화면 설정)
@@ -1222,7 +1224,7 @@ Caps API 프로젝트 하드 캡은 그 프로젝트의 모든 주체를 막습�
 # 1. 이미지 빌드
 gcloud artifacts repositories create ai-control-plane --repository-format=docker --location=REGION --project=PROJECT_ID
 gcloud builds submit --project=PROJECT_ID --region=REGION \
-  --tag REGION-docker.pkg.dev/PROJECT_ID/ai-control-plane/ai-control-plane:2.11.0 .
+  --tag REGION-docker.pkg.dev/PROJECT_ID/ai-control-plane/ai-control-plane:2.11.1 .
 
 # 2. 변수 파일 작성 후 적용 (terraform.tfvars는 Git 제외)
 cd terraform
@@ -1619,7 +1621,8 @@ Git이 공개할 파일을 검사해 비밀 정보(개인 키, API 키, OAuth �
 | `POST /api/v1/users/access-action` | 관리자 | 전체 AI 접근 차단과 복원(Caps API 차단·해제) |
 | `GET /api/v1/governance/antigravity/status`, `/billing-report`, `/enforcement`, `/period-preview` | 로그인 | Antigravity 한도 상태(검토 대기열, 정지, 예외 규칙), 월간 사용 리포트(Caps API 정산 장부), 집행 카드(Caps API 정책, 프로젝트 한도), 정산 기간 미리 보기 |
 | `GET /api/v1/governance/antigravity/usage` | 로그인 | Antigravity 과거 사용량(읽기 전용, Caps API `GET /v1/usage/users?surface=antigravity`). 매개변수는 하나만: `month=YYYY-MM`(최근 24개월), `start`·`end=YYYY-MM-DD`(최대 366일), `days=N`(1~365, 기본 30). 미래 날짜는 `400 bad_request`. 응답: `period`, `start`, `end`, `timezone`, `currency`, `usageSource`, `totals`, `users[]`(사람별 `byModel`) |
-| `GET /api/v1/governance/audit-log`, `GET /api/v1/governance/antigravity/agent-activity` | 로그인 | 감사 로그, 클라우드에서 에이전트가 실행한 작업 |
+| `GET /api/v1/governance/audit-log` | 관리자 | 감사 로그 |
+| `GET /api/v1/governance/antigravity/agent-activity` | 로그인 | 클라우드에서 에이전트가 실행한 작업 |
 | `POST /api/v1/governance/antigravity/user-action`, `/review`, `/exceptions`, `/exceptions/delete` | 관리자 | 개별 허용·차단, 검토 결정, 예외 규칙(모두 Caps API로) |
 | `POST /api/v1/governance/antigravity/enforce` | 관리자 | 지금 집행 실행(Caps API `POST /v1/caps/enforce`, `dryRun: false`). 스케줄러 OIDC 호출은 `410 Gone` |
 | `POST /api/v1/governance/antigravity/cap`, `/setup`, `/usage-event` | - | 삭제된 기능(일괄 정지, 마커 역할 생성, Pub/Sub 사용 이벤트). `410 Gone` |
@@ -1632,7 +1635,8 @@ Git이 공개할 파일을 검사해 비밀 정보(개인 키, API 키, OAuth �
 | `GET /api/v1/budgets/spend-caps`, `POST /api/v1/budgets/spend-caps/apply`, `POST /api/v1/budgets/spend-caps/lift` | 관리자 | 프로젝트 하드 캡 조회, 적용, 해제(Caps API `/v1/caps/projects`) |
 | `GET /api/v1/scope/projects` | 로그인 | 워크스페이스 범위의 프로젝트 |
 | `GET /api/v1/scope/candidates` | 관리자 | 범위 선택용 프로젝트·폴더·조직 검색 |
-| `GET /api/v1/telemetry/discover`, `/connectors`, `/connectors/data`, `/routing` | 로그인 | 텔레메트리 확장 소스 탐지, 대시보드, 데이터, 라우팅 상태 |
+| `GET /api/v1/telemetry/discover`, `/routing` | 관리자 | 텔레메트리 확장 소스 탐지, 라우팅 상태 |
+| `GET /api/v1/telemetry/connectors`, `/connectors/data` | 로그인 | 텔레메트리 확장 대시보드, 데이터 |
 | `POST /api/v1/telemetry/connectors`, `/connectors/delete`, `/sources/override`, `/profiles/refresh`, `/groups/dashboard`, `/sinks`, `/routing/estimate`, `/routing/routes`, `/routing/routes/action` | 관리자 | 대시보드와 소스 관리, Gemini 분석 갱신, 라우팅 비용 추정과 경로 생성·변경 |
 | `POST /api/v1/telemetry/routing/enforce` | 관리자 또는 OIDC | 라우팅 일일 예산 점검 |
 | `POST /api/v1/system/maintenance` | 관리자 또는 OIDC | 유지관리 실행 |

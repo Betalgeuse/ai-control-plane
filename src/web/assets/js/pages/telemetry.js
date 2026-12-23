@@ -17,6 +17,7 @@ import {
 import { errorText, serverText } from '../core/messages.js';
 import { barChart, hbarList, mapList, sparkline, fromTimeline, TONES, colorAt } from '../core/charts.js';
 import { rangeText, chartCard, mountCharts, pageSkeleton, deltaOf } from './_shared.js';
+import { showInlineWriteError } from './_accounts.js';
 import { cardTitle, cardWhat, cardGroup, cardFieldLabel, shortValue, statusText } from '../core/telemetry_view.js';
 import { loadLayouts, isPinned, togglePin, canEditLayouts } from '../core/widgets.js';
 
@@ -187,8 +188,8 @@ async function renderList(ctx) {
 
   const connectorsWarnSlot = h('div');
   const connectorsSlot = card({ title: t('My dashboards'), body: skeleton('block', 96) });
-  const routingPlaceholder = card({ title: t('BigQuery Log Router & cost controls'), body: skeleton('lines') });
-  const pending = card({ title: t('Data you can add'), body: skeleton('block') });
+  const routingPlaceholder = admin ? card({ title: t('BigQuery Log Router & cost controls'), body: skeleton('lines') }) : null;
+  const pending = admin ? card({ title: t('Data you can add'), body: skeleton('block') }) : null;
   mount(body, connectorsWarnSlot, howItWorks(), connectorsSlot, routingPlaceholder, pending);
 
   let latestRoutingNode = routingPlaceholder;
@@ -206,7 +207,7 @@ async function renderList(ctx) {
       connectorsSlot.replaceWith(card({ body: errorState(err, { onRetry: () => ctx.rerender() }) }));
     });
 
-  const routingTask = api.get('/api/v1/telemetry/routing', null, { signal: ctx.signal })
+  const routingTask = !admin ? Promise.resolve() : api.get('/api/v1/telemetry/routing', null, { signal: ctx.signal })
     .then((rRes) => {
       if (ctx.signal.aborted) return;
       ctx.routing = rRes.data;
@@ -222,7 +223,7 @@ async function renderList(ctx) {
       latestRoutingNode = errNode;
     });
 
-  const discoveryTask = api.get('/api/v1/telemetry/discover', ctx.refresh ? { refresh: 1 } : null, { signal: ctx.signal })
+  const discoveryTask = !admin ? Promise.resolve() : api.get('/api/v1/telemetry/discover', ctx.refresh ? { refresh: 1 } : null, { signal: ctx.signal })
     .then((dRes) => {
       if (ctx.signal.aborted) return;
       discoveryDone = true;
@@ -470,12 +471,16 @@ function routingSection(ctx, routing, env) {
       h('span', { class: 'muted tabular' }, `${fmt.pct(gbToday / dailyBudget)} ${t('of daily total budget')}`))
     : null;
 
-  const runAction = async (route, action, confirmOpts) => {
+  const busyRoutes = new Set();
+  const runAction = async (route, action, confirmOpts, btn = null) => {
     if (!requireAdmin(t('Manage BigQuery route'))) return;
+    if (busyRoutes.has(route.id)) return;
     if (confirmOpts) {
       const ok = await confirmDialog(confirmOpts);
       if (!ok) return;
     }
+    busyRoutes.add(route.id);
+    if (btn) setBusy(btn, true);
     try {
       const res = await api.post('/api/v1/telemetry/routing/routes/action', { id: route.id, action });
       if (ctx.onBootChange && res.data && res.data.routing) {
@@ -489,9 +494,12 @@ function routingSection(ctx, routing, env) {
         });
       }
       toast({ title: t('Route updated'), text: route.title || route.sink, tone: 'success' });
-      ctx.rerender();
+      if (!ctx.signal.aborted) ctx.rerender();
     } catch (err) {
       toast({ title: t('Action failed'), text: errorText(err), tone: 'danger' });
+    } finally {
+      busyRoutes.delete(route.id);
+      if (btn) setBusy(btn, false);
     }
   };
 
@@ -544,20 +552,24 @@ function routingSection(ctx, routing, env) {
       },
       {
         key: 'actions', label: '', sortable: false,
-        render: (r) => h('div', { class: 'row wrap' },
-          r.status === 'active'
-            ? button({ label: t('Pause'), size: 'xs', variant: 'ghost', onClick: () => runAction(r, 'pause') })
-            : button({ label: t('Resume'), size: 'xs', variant: 'primary', onClick: () => runAction(r, 'resume') }),
-          button({ label: t('Edit'), size: 'xs', variant: 'ghost', onClick: () => { if (requireAdmin(t('Edit BigQuery route'))) openRouteModal(ctx, { route: r, env }); } }),
-          button({
+        render: (r) => {
+          const toggleBtn = r.status === 'active'
+            ? button({ label: t('Pause'), size: 'xs', variant: 'ghost', onClick: () => runAction(r, 'pause', null, toggleBtn) })
+            : button({ label: t('Resume'), size: 'xs', variant: 'primary', onClick: () => runAction(r, 'resume', null, toggleBtn) });
+          const deleteBtn = button({
             label: t('Delete'), size: 'xs', variant: 'ghost',
             onClick: () => runAction(r, 'delete', {
               title: t('Delete BigQuery route'),
               message: t('Deletes Log Router sink {sink} in project {project}. Existing tables in BigQuery are kept.', { sink: r.sink, project: r.project }),
               confirmLabel: t('Delete route'),
               tone: 'danger',
-            }),
-          })),
+            }, deleteBtn),
+          });
+          return h('div', { class: 'row wrap' },
+            toggleBtn,
+            button({ label: t('Edit'), size: 'xs', variant: 'ghost', onClick: () => { if (requireAdmin(t('Edit BigQuery route'))) openRouteModal(ctx, { route: r, env }); } }),
+            deleteBtn);
+        },
       },
     ],
     rows: routes,
@@ -1008,7 +1020,7 @@ function openOverrideModal(ctx, s) {
         ctx.rerender();
       } catch (err) {
         setBusy(resetBtn, false);
-        errEl.textContent = errorText(err);
+        showInlineWriteError(errEl, err);
       }
     });
   }
@@ -1033,7 +1045,7 @@ function openOverrideModal(ctx, s) {
       ctx.rerender();
     } catch (err) {
       setBusy(saveBtn, false);
-      errEl.textContent = errorText(err);
+      showInlineWriteError(errEl, err);
     }
   });
 }
@@ -1110,20 +1122,27 @@ function openRouteModal(ctx, { source = null, group = null, route = null, env = 
   });
 
   let estSeq = 0;
+  let estAc = null;
+  let modalClosed = false;
   const runEstimate = debounce(async () => {
+    if (modalClosed) return;
     const seq = ++estSeq;
+    if (estAc) estAc.abort();
     if (!st.logs.length && !st.filter.trim()) {
+      estAc = null;
       mount(estimateHost, h('div', { class: 'muted' }, t('Select at least one log or enter a filter to estimate volume and BigQuery cost.')));
       return;
     }
+    const ac = new AbortController();
+    estAc = ac;
     try {
       const res = await api.post('/api/v1/telemetry/routing/estimate', {
         id: st.id,
         logs: st.logs,
         filter: st.filter.trim(),
         policy: policyPayload(),
-      });
-      if (seq !== estSeq) return;
+      }, { signal: ac.signal });
+      if (modalClosed || seq !== estSeq || ac.signal.aborted) return;
       const d = res.data || {};
       const est = d.estimate || {};
       const checks = d.checks || {};
@@ -1143,7 +1162,7 @@ function openRouteModal(ctx, { source = null, group = null, route = null, env = 
         mount(filterPreviewHost, field({ label: t('Generated Log Router filter'), control: codeBlock(d.filter, { wrap: true }) }));
       }
     } catch (err) {
-      if (seq !== estSeq) return;
+      if (modalClosed || seq !== estSeq || isAbort(err)) return;
       mount(estimateHost, h('div', { class: 'muted' }, errorText(err)));
     }
   }, 240);
@@ -1257,6 +1276,12 @@ function openRouteModal(ctx, { source = null, group = null, route = null, env = 
       runEstimate();
     },
     footer: (el) => append(el, [button({ label: t('Cancel'), onClick: () => modal.close() }), saveBtn]),
+    onClose: () => {
+      modalClosed = true;
+      estSeq += 1;
+      if (runEstimate.cancel) runEstimate.cancel();
+      if (estAc) estAc.abort();
+    },
   });
 
   saveBtn.addEventListener('click', async () => {
@@ -1331,7 +1356,7 @@ function openRouteModal(ctx, { source = null, group = null, route = null, env = 
       }
     } catch (err) {
       setBusy(saveBtn, false);
-      errEl.textContent = errorText(err);
+      showInlineWriteError(errEl, err);
     }
   });
 }
@@ -1437,7 +1462,7 @@ async function renderConnector(ctx, id) {
     return null;
   }
   if (ctx.signal.aborted) return null;
-  const d = res.data;
+  const d = (res && res.data) || {};
   const c = d.connector || {};
   const cat = c.catalog || null;
   const m = c.mapping || {};
@@ -1453,13 +1478,22 @@ async function renderConnector(ctx, id) {
   const toggle = switchInput({
     checked: c.enabled, label: t('Enabled'),
     onChange: async (v, input) => {
-      if (!requireAdmin(t('Enabled'))) { input.checked = !v; return; }
+      if (!requireAdmin(t('Enabled'))) {
+        input.checked = !v;
+        input.setAttribute('aria-checked', !v ? 'true' : 'false');
+        return;
+      }
+      input.disabled = true;
       try {
         await api.post('/api/v1/telemetry/connectors', { ...c, enabled: v });
+        c.enabled = v;
         toast({ title: v ? t('Dashboard turned on') : t('Dashboard turned off'), tone: 'success' });
       } catch (err) {
         input.checked = !v;
+        input.setAttribute('aria-checked', !v ? 'true' : 'false');
         toast({ title: t('Update failed'), text: errorText(err), tone: 'danger' });
+      } finally {
+        input.disabled = false;
       }
     },
   });
@@ -1512,7 +1546,7 @@ async function renderConnector(ctx, id) {
   const notice = warningsNotice(((res.meta && res.meta.warnings) || []).filter((w) => !(sample && w.code === 'truncated')));
   if (notice) body.append(notice);
 
-  const k = d.kpis || {};
+  const k = (d && d.kpis) || {};
   body.append(h('div', { class: 'kpi-grid' }, [
     kpi({
       label: t('Events'), value: isNum(k.events && k.events.value) ? `${fmt.compact(k.events.value)}${plus}` : DASH, delta: deltaOf(k.events), goodWhen: null,
@@ -1666,6 +1700,7 @@ async function openConnectorForm(ctx, existing, table, logFilter) {
     renderMapping();
   };
   const save = button({ label: existing ? t('Save connector') : t('Create connector'), variant: 'primary' });
+  const discoverAc = new AbortController();
   const m = openModal({
     title: existing ? t('Edit connector') : t('Custom connector'),
     subtitle: t('Map the source fields once; the control plane builds a standard dashboard for it.'),
@@ -1680,11 +1715,13 @@ async function openConnectorForm(ctx, existing, table, logFilter) {
       h('label', { class: 'row' }, switchInput({ checked: st.enabled, label: t('Enable connector'), onChange: (v) => { st.enabled = v; } }), h('span', null, t('Enable connector and show it on dashboards'))),
       err]),
     footer: (el) => append(el, [button({ label: t('Cancel'), onClick: () => m.close() }), save]),
+    onClose: () => discoverAc.abort(),
   });
   renderSource();
   if (!ctx.discovery) {
-    api.get('/api/v1/telemetry/discover').then((res) => {
-      discovery = res.data || { tables: [], logs: [] };
+    api.get('/api/v1/telemetry/discover', null, { signal: discoverAc.signal }).then((res) => {
+      if (discoverAc.signal.aborted || !m.dialog.isConnected) return;
+      discovery = (res && res.data) || { tables: [], logs: [] };
       ctx.discovery = discovery;
       tables = getTables();
       if (st.source === 'bigquery') renderSource();
@@ -1714,7 +1751,7 @@ async function openConnectorForm(ctx, existing, table, logFilter) {
       else ctx.rerender();
     } catch (e) {
       setBusy(save, false);
-      err.textContent = errorText(e);
+      showInlineWriteError(err, e);
     }
   });
 }

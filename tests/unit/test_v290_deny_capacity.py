@@ -44,10 +44,10 @@ class CapacityViewTest(unittest.TestCase):
 
 class Version290Test(unittest.TestCase):
     def test_version_and_texts(self):
-        self.assertEqual(controlplane.__version__, "2.11.0")
+        self.assertEqual(controlplane.__version__, "2.11.1")
         with open(os.path.join(ROOT, "CHANGELOG.md"), encoding="utf-8") as fh:
             text = fh.read()
-            self.assertIn("## 2.11.0", text)
+            self.assertIn("## 2.11.1", text)
             self.assertIn("## 2.9.2", text)
             self.assertIn("## 2.9.1", text)
             self.assertIn("## 2.9.0", text)

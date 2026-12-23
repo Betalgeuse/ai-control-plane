@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 
-from .. import config, timeutil
+from .. import config, identity, timeutil
 from ..gcp import GcpError
 from ..httpkit import ApiError
 from ..schema import quote_ident
@@ -94,7 +94,7 @@ def _long_ctes_with_sources(ctx, start_param="start_ts", caps_api=False):
             if caps_a["token"]:
                 ctes += c
                 ctes.append("act_tok AS (SELECT token, ANY_VALUE(email) AS email FROM act WHERE token IS NOT NULL "
-                            "AND email IS NOT NULL GROUP BY token)")
+                            "AND email IS NOT NULL AND NOT is_auto GROUP BY token)")
                 labels.append(osrc.label)
                 parts.append("SELECT t.email AS email, 'armorBlocks' AS metric, 1 AS value, o.ts AS ts "
                              "FROM ops o JOIN act_tok t ON t.token = o.token WHERE o.blocked")
@@ -292,9 +292,12 @@ def caps_access_state(email, internal, ctx=None):
 
 
 def _identity(key):
-    """Whether a usage key names someone: an email or subject with an @, or an agent that runs with its own identity."""
+    """Whether a usage key names someone: a person key (email or WIF subject), a principal with an @, or an agent that
+    runs with its own identity."""
+    if not isinstance(key, str) or not key:
+        return False
     from . import caps_governance
-    return "@" in key or caps_governance.principal_type(key) == "agent_identity"
+    return identity.is_person_key(key) or "@" in key or caps_governance.principal_type(key) == "agent_identity"
 
 
 ACCOUNT_FIELDS = ("protected", "protectedReason", "onLimit", "meteredServices", "unappliedServices",
@@ -576,7 +579,11 @@ def _hinted_email(ctx, uid):
     if not isinstance(raw, str):
         return None
     email = raw.strip().lower()
-    if not email or len(email) > 320 or not config.EMAIL_RE.match(email) or uid_for(email) != uid:
+    if not email:
+        return None
+    is_email = len(email) <= 320 and bool(config.EMAIL_RE.match(email))
+    is_wif = len(email) <= 700 and identity.is_workforce_key(email) and identity.is_person_key(email)
+    if not (is_email or is_wif) or uid_for(email) != uid:
         return None
     return email
 

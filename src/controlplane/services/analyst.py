@@ -39,10 +39,35 @@ class GuardError(ValueError):
 # SQL guard
 # ---------------------------------------------------------------------------
 
-def strip_sql(sql):
-    """Removes comments and string literals; replaces backtick identifiers with placeholders.
+_IDENT_SENTINEL_RE = re.compile(r"\x01\d+\x01")
+# Dataset-scoped INFORMATION_SCHEMA views allowed by the analyst SQL guard (no routines, privileges, jobs or views).
+SAFE_INFORMATION_SCHEMA_VIEWS = frozenset({"TABLES", "COLUMNS", "PARTITIONS", "COLUMN_FIELD_PATHS"})
+_DATE_SHARD_RE = re.compile(r"^(.+?)_?(?:19|20)\d{6}\Z")
 
-    Returns (text, identifiers). Raises GuardError on unterminated constructs."""
+
+def _line_end(sql, start):
+    """Index of the earliest CR or LF at or after `start`, or len(sql) when none exists."""
+    end_n = sql.find("\n", start)
+    end_r = sql.find("\r", start)
+    if end_n == -1:
+        return len(sql) if end_r == -1 else end_r
+    return end_n if (end_r == -1 or end_n < end_r) else end_r
+
+
+def _prompt_safe(text, limit=120):
+    """Sanitizes untrusted workspace metadata (org name, connector name, patterns) before prompt interpolation."""
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", str(text or ""))
+    cleaned = cleaned.replace("`", "").strip()
+    return cleaned[:limit]
+
+
+def strip_sql(sql):
+    """Removes comments and string literals; replaces backtick identifiers with control-char placeholders.
+
+    Normalizes CRLF and bare CR to LF before scanning (GoogleSQL ends single-line comments on bare CR).
+    Validates that characters outside comments, string literals and backtick identifiers are plain ASCII
+    before placeholder substitution so control-char sentinels (or raw `__ID0__`) can never be spoofed.
+    Returns (text, identifiers). Raises GuardError on unterminated constructs or disallowed characters."""
     out = []
     idents = []
     i = 0
@@ -51,8 +76,7 @@ def strip_sql(sql):
         ch = sql[i]
         nxt = sql[i + 1] if i + 1 < n else ""
         if ch == "-" and nxt == "-" or ch == "#":
-            end = sql.find("\n", i)
-            i = n if end == -1 else end
+            i = _line_end(sql, i)
             out.append(" ")
             continue
         if ch == "/" and nxt == "*":
@@ -71,12 +95,14 @@ def strip_sql(sql):
                     raise GuardError("unterminated string literal")
                 # In BigQuery Standard SQL, backslash escapes the quote delimiter in both regular and raw strings.
                 if sql[k] == "\\":
+                    if not triple and k + 1 < n and sql[k + 1] in ("\n", "\r"):
+                        raise GuardError("unterminated string literal")
                     k += 2
                     continue
                 if sql.startswith(quote, k):
                     k += len(quote)
                     break
-                if not triple and sql[k] == "\n":
+                if not triple and sql[k] in ("\n", "\r"):
                     raise GuardError("unterminated string literal")
                 k += 1
             out.append("''")
@@ -94,15 +120,23 @@ def strip_sql(sql):
                     break
                 k += 1
             idents.append(sql[i + 1:k])
-            out.append(" __ID%d__ " % (len(idents) - 1))
+            out.append(" \x01%d\x01 " % (len(idents) - 1))
             i = k + 1
             continue
+        if ch == "\r":
+            out.append("\n")
+            i += 2 if nxt == "\n" else 1
+            continue
+        # Outside string literals, comments and backtick identifiers GoogleSQL is plain ASCII. Check BEFORE
+        # emitting placeholders so raw sentinel bytes (\x01) or zero-width/non-ASCII chars are always rejected.
+        if not (ch in ("\t", "\n") or 0x20 <= ord(ch) <= 0x7e):
+            raise GuardError("unsupported character outside string literals")
         out.append(ch)
         i += 1
     return "".join(out), idents
 
 
-_TOKEN_RE = re.compile(r"\s*(?:(__ID\d+__)|([A-Za-z_][A-Za-z0-9_\-]*)|(\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)|(\S))", re.S)
+_TOKEN_RE = re.compile(r"\s*(?:(\x01\d+\x01)|([A-Za-z_][A-Za-z0-9_\-]*)|(\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)|(\S))", re.S)
 
 
 def _tokens(text):
@@ -127,7 +161,13 @@ def _tokens(text):
 def _resolve(tok, idents):
     kind, value = tok
     if kind == "ID":
-        return idents[int(value[4:-2])]
+        try:
+            idx = int(value[1:-1])
+        except ValueError as err:
+            raise GuardError("invalid identifier placeholder") from err
+        if idx < 0 or idx >= len(idents):
+            raise GuardError("invalid identifier placeholder")
+        return idents[idx]
     return value
 
 
@@ -287,8 +327,28 @@ def check_routines(text, idents):
         i = max(j, i + 1)
 
 
+def _split_ref(ref):
+    """Splits a dotted table reference while preserving a leading domain-scoped project ID (`example.com:proj`)."""
+    raw = (ref or "").strip()
+    if not raw:
+        return []
+    if ":" in raw:
+        head, sep, tail = raw.partition(":")
+        if not head or not tail or "/" in head or " " in head or ":" in tail:
+            raise GuardError("invalid table reference")
+        if "." in head:
+            tail_parts = [p for p in tail.split(".") if p]
+            if not tail_parts:
+                raise GuardError("invalid table reference")
+            return [head + sep + tail_parts[0]] + tail_parts[1:]
+        raise GuardError("legacy colon table references are not allowed")
+    return [p for p in raw.split(".") if p]
+
+
 def check_ref(ref, allowlist, default_project):
-    parts = [p for p in ref.split(".") if p]
+    parts = _split_ref(ref)
+    if not parts:
+        raise GuardError("empty table reference")
     lowered = [p.lower() for p in parts]
     if any(p.startswith("region-") for p in lowered):
         raise GuardError("region-qualified INFORMATION_SCHEMA is not allowed")
@@ -296,6 +356,8 @@ def check_ref(ref, allowlist, default_project):
         k = lowered.index("information_schema")
         if k == 0:
             raise GuardError("unqualified INFORMATION_SCHEMA is not allowed")
+        if k + 1 != len(parts) - 1 or parts[k + 1].upper() not in SAFE_INFORMATION_SCHEMA_VIEWS:
+            raise GuardError("INFORMATION_SCHEMA view %s is not allowed" % (parts[k + 1] if k + 1 < len(parts) else ""))
         dataset = parts[k - 1]
         project = parts[k - 2] if k >= 2 else default_project
     elif len(parts) == 1:
@@ -304,22 +366,19 @@ def check_ref(ref, allowlist, default_project):
         project, dataset = default_project, parts[0]
     else:
         project, dataset = parts[0], parts[1]
-    if (project.lower(), dataset) not in allowlist:
+    proj_l = (project or "").strip().lower()
+    if not proj_l or not dataset or (proj_l, dataset) not in allowlist:
         raise GuardError("table %s is not in an allowed dataset" % ".".join(parts[:3]))
 
 
 def guard_sql(sql, allowlist, default_project):
-    """Validates analyst SQL. Returns the SQL with trailing semicolons removed or raises GuardError."""
+    """Validates analyst SQL. Returns normalized SQL (CRLF/CR -> LF, trailing semicolons removed) or raises GuardError."""
     if not isinstance(sql, str) or not sql.strip():
         raise GuardError("empty query")
     if len(sql) > 20000:
         raise GuardError("query too long")
-    text, idents = strip_sql(sql)
-    # Outside string literals, comments and backtick identifiers GoogleSQL is plain ASCII. Other characters (no-break
-    # or zero-width spaces, control characters) could separate tokens for BigQuery but not for this guard, or the
-    # reverse.
-    if re.search(r"[^\x09\x0a\x0d\x20-\x7e]", text):
-        raise GuardError("unsupported character outside string literals")
+    normalized = sql.replace("\r\n", "\n").replace("\r", "\n")
+    text, idents = strip_sql(normalized)
     body = text.strip()
     while body.endswith(";"):
         body = body[:-1].rstrip()
@@ -327,11 +386,11 @@ def guard_sql(sql, allowlist, default_project):
         raise GuardError("multiple statements are not allowed")
     if not re.match(r"^\(*\s*(SELECT|WITH)\b", body, re.IGNORECASE):
         raise GuardError("only SELECT or WITH queries are allowed")
-    words = {w.upper() for w in re.findall(r"[A-Za-z_]+", re.sub(r"__ID\d+__", " ", body))}
+    words = {w.upper() for w in re.findall(r"[A-Za-z_]+", _IDENT_SENTINEL_RE.sub(" ", body))}
     bad = sorted(words & FORBIDDEN)
     if bad:
         raise GuardError("forbidden keyword: %s" % bad[0])
-    allow = {(p.lower(), d) for p, d in allowlist}
+    allow = {(p.strip().lower(), d) for p, d in allowlist if isinstance(p, str) and p.strip() and d}
     for ident in idents:
         if ident.count(".") >= 2 or "information_schema" in ident.lower() or ident.lower().startswith("region-"):
             check_ref(ident, allow, default_project)
@@ -344,7 +403,7 @@ def guard_sql(sql, allowlist, default_project):
     # which the checks above read as one name.
     if any("\\" in ident for ident in idents):
         raise GuardError("escape sequences in identifiers are not allowed")
-    cleaned = sql.strip()
+    cleaned = normalized.strip()
     while cleaned.endswith(";"):
         cleaned = cleaned[:-1].rstrip()
     return cleaned
@@ -354,9 +413,16 @@ def guard_sql(sql, allowlist, default_project):
 # Second control: what BigQuery itself resolves (dry run)
 # ---------------------------------------------------------------------------
 
-_SAFE_REF = re.compile(r"\A[A-Za-z0-9_\-]+(\.[A-Za-z0-9_\-*]+){1,2}\Z")
+_SAFE_REF = re.compile(r"\A(?:[A-Za-z0-9_.\-]+:)?[A-Za-z0-9_\-]+(\.[A-Za-z0-9_\-*]+){1,2}\Z")
 # BigQuery lists at most this many referenced tables for one statement; a longer list may be incomplete.
 DRY_RUN_TABLE_LIST_LIMIT = 50
+
+
+def _logical_table_key(table):
+    """Groups date-sharded tables (prefix_YYYYMMDD / prefixYYYYMMDD) under their base prefix."""
+    proj, ds, name = str(table[0]).lower(), str(table[1]), str(table[2])
+    m = _DATE_SHARD_RE.match(name)
+    return (proj, ds, m.group(1) if m else name)
 
 
 def direct_refs(sql, default_project):
@@ -365,7 +431,7 @@ def direct_refs(sql, default_project):
     text, idents = strip_sql(sql)
     out = []
     for ref in table_refs(text, idents):
-        parts = [p for p in ref.split(".") if p]
+        parts = _split_ref(ref)
         if "information_schema" in [p.lower() for p in parts]:
             continue
         if len(parts) == 2:
@@ -411,7 +477,9 @@ def verify_dry_run(ctx, sql, allowlist, max_bytes):
         raise GuardError("BigQuery resolves table %s outside the allowed datasets" % ".".join(tables[0]))
     if routines:
         raise GuardError("BigQuery resolves routine %s outside the allowed datasets" % ".".join(routines[0]))
-    if len(plan.get("tables") or []) >= DRY_RUN_TABLE_LIST_LIMIT:
+    raw_tables = plan.get("tables") or []
+    logical_tables = {_logical_table_key(t) for t in raw_tables if isinstance(t, (list, tuple)) and len(t) >= 3}
+    if len(logical_tables) >= DRY_RUN_TABLE_LIST_LIMIT:
         # A list this long may be cut short by BigQuery, so "everything is allowed" cannot be concluded from it.
         raise GuardError("the statement reads too many tables to verify (limit %d; narrow the date range for "
                          "date-sharded tables)" % DRY_RUN_TABLE_LIST_LIMIT)
@@ -467,10 +535,14 @@ SEMANTIC_NOTES = [
 
 
 def allowlist(ctx):
-    out = [(ctx.project, ctx.audit_dataset)]
+    out = []
+    if isinstance(ctx.project, str) and ctx.project.strip() and isinstance(ctx.audit_dataset, str) and ctx.audit_dataset.strip():
+        out.append((ctx.project.strip(), ctx.audit_dataset.strip()))
     central = getattr(ctx, "central_audit_project", "")
-    if isinstance(central, str) and central and (central, ctx.audit_dataset) not in out:
-        out.append((central, ctx.audit_dataset))
+    if isinstance(central, str) and central.strip() and isinstance(ctx.audit_dataset, str) and ctx.audit_dataset.strip():
+        pair = (central.strip(), ctx.audit_dataset.strip())
+        if pair not in out:
+            out.append(pair)
     if config.billing_configured(ctx.settings):
         out.append((config.billing_project(ctx.settings), ctx.ws["billing"]["dataset"]))
     for conn in ctx.settings["telemetry"].get("connectors") or []:
@@ -527,7 +599,8 @@ def schema_context(ctx):
             cols = ", ".join("%s %s" % (p, t) for p, t in src.schema.leaf_types(SCHEMA_PATHS_PER_TABLE))
             lines.append("Table `%s.%s.%s%s` (connector '%s'): %s" % (bq["project"], bq["dataset"], table,
                                                                      "_*" if src.sharded else "",
-                                                                     str(conn.get("name"))[:80], cols))
+                                                                     _prompt_safe(conn.get("name"), 80).replace("'", ""),
+                                                                     cols))
         return lines
     return ctx.memo("analyst_schema", "schema", build, ttl=600)
 
@@ -607,10 +680,13 @@ def _no_sql_answer(text, msgs):
 def _system_prompt(ctx, lines, locale, today):
     language = "Korean" if locale == "ko" else "English"
     max_rows = int(ctx.settings["analyst"]["max_rows"])
-    org = ctx.settings["branding"]["organization_name"]
+    org = _prompt_safe(ctx.settings["branding"].get("organization_name"), 120) or "this organization"
+    tz_label = _prompt_safe(ctx.tz_name, 64) or "UTC"
+    excl_list = ", ".join("'%s'" % _prompt_safe(p, 80).replace("'", "\\'") for p in ctx.excluded_patterns
+                          if _prompt_safe(p, 80))
     return "\n".join([
         "You are the data analyst of the AI Control Plane for %s. Today is %s (workspace timezone %s)." % (
-            org, today, ctx.tz_name),
+            org, today, tz_label),
         "Translate the user's question into one BigQuery Standard SQL SELECT (or WITH ... SELECT) statement.",
         "Rules: read-only; a single statement; use only the tables listed below with fully qualified backticked "
         "names; always filter by time (default: last 30 days); for date-sharded wildcard tables (_*), keep "
@@ -618,8 +694,7 @@ def _system_prompt(ctx, lines, locale, today):
         "with clear column aliases; use JSON_VALUE(TO_JSON_STRING(col), '$.path') for nested log payloads when the "
         "listed columns do not contain the field." % max_rows,
         "Billing rows whose sku.description or service.description contains any of these substrings must always be "
-        "excluded: %s. Never mention those products in the answer." % ", ".join(
-            "'%s'" % p for p in ctx.excluded_patterns),
+        "excluded: %s. Never mention those products in the answer." % excl_list,
         "For a question that asks how many or how much in total, return one row with an ungrouped COUNT or SUM "
         "(no GROUP BY), so that a period in which nothing matched returns 0 rather than no rows. For a breakdown "
         "into a few known categories (for example prompt-side and response-side), return one row with one COUNTIF "

@@ -25,7 +25,7 @@ variable "service_account_id" {
 
 variable "container_image" {
   type        = string
-  description = "Container image to deploy, for example REGION-docker.pkg.dev/PROJECT/REPOSITORY/ai-control-plane:2.11.0."
+  description = "Container image to deploy, for example REGION-docker.pkg.dev/PROJECT/REPOSITORY/ai-control-plane:2.11.1."
 }
 
 variable "audit_dataset_id" {
@@ -173,7 +173,7 @@ variable "organization_id" {
 variable "settings_bucket_name" {
   type        = string
   default     = ""
-  description = "Name of the settings bucket. Empty means PROJECT_ID-control-plane-settings."
+  description = "Name of the settings bucket. Empty means PROJECT_ID-SERVICE_NAME-settings (normalized to lowercase letters, digits and hyphens, truncated to 63 characters). Existing deployments that used the earlier PROJECT_ID-control-plane-settings default should set this explicitly to avoid replacement."
 }
 
 variable "settings_bucket_location" {
@@ -262,5 +262,153 @@ variable "enable_optional_apis" {
   type        = bool
   default     = true
   description = "Also enable the APIs of the agent detail traces (cloudtrace), Model Armor, Agent Gateway (networkservices, networksecurity) and Google spend caps (billingbudgets). Set false when an organization policy restricts one of them; those pages then report what is missing."
+}
+
+variable "audit_project_id" {
+  type        = string
+  default     = ""
+  description = "Project that holds the BigQuery audit dataset (AUDIT_PROJECT). Empty means project_id."
+}
+
+variable "scan_projects" {
+  type        = list(string)
+  default     = []
+  description = "Additional linked projects monitored together in this dashboard (SCAN_PROJECTS)."
+}
+
+variable "scan_all_projects" {
+  type        = bool
+  default     = null
+  description = "Whether to auto-discover projects across the workspace scope (SCAN_ALL_PROJECTS). Null omits the env var so config.yaml applies."
+}
+
+variable "allowed_users" {
+  type        = list(string)
+  default     = []
+  description = "Viewer emails or *@domain patterns admitted to the dashboard (ALLOWED_USERS)."
+}
+
+variable "disabled_modules" {
+  type        = list(string)
+  default     = []
+  description = "Module identifiers hidden from the dashboard UI (DISABLED_MODULES)."
+}
+
+variable "caps_api_project_id" {
+  type        = string
+  default     = ""
+  description = "Optional Google Cloud project hosting the Caps API (CAPS_API_PROJECT)."
+}
+
+variable "iap_org_domain" {
+  type        = string
+  default     = ""
+  description = "Primary domain of the project's organization shown on the sign-in screen (IAP_ORG_DOMAIN)."
+}
+
+variable "pricing_sync_time" {
+  type        = string
+  default     = ""
+  description = "Optional daily pricing sync time in HH:MM (PRICING_SYNC_TIME)."
+}
+
+variable "pricing_currency" {
+  type        = string
+  default     = ""
+  description = "Optional display currency code for pricing sync (PRICING_CURRENCY), for example USD or KRW."
+}
+
+variable "telemetry_ai_model" {
+  type        = string
+  default     = ""
+  description = "Optional Gemini model for telemetry routing helpers (TELEMETRY_AI_MODEL)."
+}
+
+variable "telemetry_dataset" {
+  type        = string
+  default     = ""
+  description = "Optional BigQuery dataset for routed telemetry logs (TELEMETRY_DATASET)."
+}
+
+variable "telemetry_dataset_location" {
+  type        = string
+  default     = ""
+  description = "Optional BigQuery location for the routed telemetry dataset (TELEMETRY_DATASET_LOCATION)."
+}
+
+variable "google_oauth_client_id" {
+  type        = string
+  default     = ""
+  description = "Optional Google OAuth client id (GOOGLE_OAUTH_CLIENT_ID)."
+}
+
+variable "google_oauth_redirect_uri" {
+  type        = string
+  default     = ""
+  description = "Optional Google OAuth redirect URI (GOOGLE_OAUTH_REDIRECT_URI)."
+}
+
+variable "google_oauth_start_url" {
+  type        = string
+  default     = ""
+  description = "Optional Google OAuth start URL (GOOGLE_OAUTH_START_URL)."
+}
+
+variable "guest_access" {
+  type        = bool
+  default     = false
+  description = "Enable read-only redacted guest access (GUEST_ACCESS, demo use only)."
+}
+
+variable "guest_redact_terms" {
+  type        = list(string)
+  default     = []
+  description = "Additional terms redacted in guest access mode (GUEST_REDACT_TERMS)."
+}
+
+variable "vpc_network" {
+  type        = string
+  default     = ""
+  description = "Direct VPC egress network for Cloud Run (must be paired with vpc_subnet)."
+}
+
+variable "vpc_subnet" {
+  type        = string
+  default     = ""
+  description = "Subnet in region (with Private Google Access) for Direct VPC egress (must be paired with vpc_network)."
+}
+
+variable "vpc_egress" {
+  type        = string
+  default     = "all-traffic"
+  description = "Cloud Run Direct VPC egress mode when vpc_network is set: all-traffic or private-ranges-only."
+
+  validation {
+    condition     = contains(["all-traffic", "private-ranges-only"], var.vpc_egress)
+    error_message = "vpc_egress must be all-traffic or private-ranges-only."
+  }
+}
+
+variable "binary_authorization_policy" {
+  type        = string
+  default     = ""
+  description = "Optional Binary Authorization policy name required by run.allowedBinaryAuthorizationPolicies (for example default)."
+}
+
+variable "no_invoker_iam_check" {
+  type        = bool
+  default     = false
+  description = "Disable the Cloud Run invoker IAM check (invoker_iam_disabled). Cannot be true when enable_iap is true."
+}
+
+variable "kms_key_name" {
+  type        = string
+  default     = ""
+  description = "Optional Cloud KMS crypto key resource name for CMEK on the settings bucket and Cloud Run revision (projects/P/locations/L/keyRings/R/cryptoKeys/K)."
+
+  validation {
+    condition     = var.kms_key_name == "" || can(regex("^projects/[^/]+/locations/[^/]+/keyRings/[^/]+/cryptoKeys/[^/]+$", var.kms_key_name))
+    error_message = "kms_key_name must be empty or a full Cloud KMS crypto key resource name."
+  }
 }
 

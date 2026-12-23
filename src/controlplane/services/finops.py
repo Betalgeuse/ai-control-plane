@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
+import math
 
 from .. import config, timeutil
 from ..gcp import GcpError
@@ -32,6 +33,100 @@ def _params(ctx, rng, project, with_prev=True):
     return params
 
 
+def _pos_finite(value):
+    val = to_float(value)
+    if val is None or not math.isfinite(val) or val <= 0:
+        return None
+    return float(val)
+
+
+def normalize_currency_rows(ctx, rows, amount_fields, *, source_label="bigquery:billing",
+                            primary=None, weight_field=None, warn=True, row_fx_field=None):
+    """Normalizes billing rows across currencies using USD-pivoted FX rates (never raw-summing mixed currencies).
+
+    Returns (normalized_rows, primary_currency). When multiple currencies are present and an FX rate is missing,
+    emits a `currency_mismatch` warning (if `warn` and `ctx` are set) and returns only rows in `primary` (or NULL
+    currency) so amounts are never silently mixed."""
+    rows = list(rows or ())
+    if not rows:
+        return [], (str(primary).strip().upper() or None) if primary else None
+    wf = weight_field or amount_fields[0]
+    ccy_weight = {}
+    row_fx_samples = {}
+    parsed_ccys = []
+    for row in rows:
+        raw_cur = row.get("currency")
+        cur = str(raw_cur).strip().upper() if isinstance(raw_cur, str) and raw_cur.strip() else None
+        parsed_ccys.append(cur)
+        if cur:
+            ccy_weight[cur] = ccy_weight.get(cur, 0.0) + abs(to_float(row.get(wf)) or 0.0)
+            if row_fx_field:
+                rfx = _pos_finite(row.get(row_fx_field))
+                if rfx is not None:
+                    row_fx_samples.setdefault(cur, []).append(rfx)
+    real_ccys = sorted(ccy_weight.keys())
+    forced = str(primary).strip().upper() if isinstance(primary, str) and primary.strip() else None
+    if not real_ccys:
+        return list(rows), forced
+    if len(real_ccys) == 1 and (forced is None or forced == real_ccys[0]):
+        target = real_ccys[0]
+        return [
+            r if (not c or r.get("currency") == target) else dict(r.items(), currency=target)
+            for r, c in zip(rows, parsed_ccys)
+        ], target
+
+    target = forced or max(real_ccys, key=lambda c: (ccy_weight[c], 1 if c == "USD" else 0, c))
+    needed = sorted(set(real_ccys) | {target})
+    from . import pricing_sync
+    rates = {}
+    missing = []
+    for c in needed:
+        if c == "USD":
+            rates[c] = 1.0
+            continue
+        rate = None
+        if ctx is not None:
+            info = pricing_sync.fx_rate(ctx, c)
+            rate = _pos_finite((info or {}).get("rate"))
+        if rate is None and row_fx_field and row_fx_samples.get(c):
+            rate = sum(row_fx_samples[c]) / len(row_fx_samples[c])
+        if rate is not None:
+            rates[c] = rate
+        else:
+            missing.append(c)
+
+    if not missing and target in rates:
+        p_rate = rates[target]
+        out = []
+        for row, cur in zip(rows, parsed_ccys):
+            scale = 1.0 if (cur is None or cur == target) else (p_rate / rates[cur])
+            copy_row = dict(row)
+            copy_row["currency"] = target if cur is not None else row.get("currency")
+            for fld in amount_fields:
+                if fld in copy_row and copy_row[fld] is not None:
+                    v = to_float(copy_row[fld])
+                    if v is not None:
+                        copy_row[fld] = v * scale
+            if row_fx_field:
+                copy_row["_fx_primary"] = p_rate
+            out.append(copy_row)
+        return out, target
+
+    if warn and ctx is not None:
+        ctx.warn(source_label, "currency_mismatch",
+                 "Billing export contains multiple currencies (%s) without exchange rates for %s; "
+                 "showing %s rows only to avoid mixing currencies."
+                 % (", ".join(needed), ", ".join(missing), target))
+    kept = []
+    for row, cur in zip(rows, parsed_ccys):
+        if cur in (target, None):
+            copy_row = dict(row)
+            if cur is not None:
+                copy_row["currency"] = target
+            kept.append(copy_row)
+    return kept, target
+
+
 def daily_totals(ctx, src, rng, project, ai_only=False):
     """Per local day gross/credits/AI gross over [previous period start, end]."""
     f = billing_fields(src)
@@ -44,69 +139,18 @@ def daily_totals(ctx, src, rng, project, ai_only=False):
            % (src.cte("bil", start="prev_start_ts"), f["ts"], f["cost"], credit, ai_clause(f), f["cost"],
               f["currency"] or "CAST(NULL AS STRING)", where))
     rows = ctx.query(sql, _params(ctx, rng, project), "finops")
-    by_ccy = {}
-    ccy_gross = {}
-    for row in rows:
+    norm_rows, currency = normalize_currency_rows(
+        ctx, rows, ("gross", "credits", "ai_gross"), source_label=src.label, weight_field="gross")
+    out = {}
+    for row in norm_rows:
         day = row.get("day")
         if isinstance(day, dt.datetime):
             day = day.date()
-        raw_cur = row.get("currency")
-        cur = str(raw_cur).strip().upper() if isinstance(raw_cur, str) and raw_cur.strip() else None
-        gross = to_float(row.get("gross")) or 0.0
-        credits_v = to_float(row.get("credits")) or 0.0
-        ai_gross = to_float(row.get("ai_gross")) or 0.0
-        bucket = by_ccy.setdefault(cur, {}).setdefault(day, {"gross": 0.0, "credits": 0.0, "ai": 0.0})
-        bucket["gross"] += gross
-        bucket["credits"] += credits_v
-        bucket["ai"] += ai_gross
-        if cur:
-            ccy_gross[cur] = ccy_gross.get(cur, 0.0) + abs(gross)
-    real_ccys = sorted(ccy_gross.keys())
-    out = {}
-    if len(real_ccys) <= 1:
-        currency = real_ccys[0] if real_ccys else None
-        for day_map in by_ccy.values():
-            for day, vals in day_map.items():
-                dst = out.setdefault(day, {"gross": 0.0, "credits": 0.0, "ai": 0.0})
-                dst["gross"] += vals["gross"]
-                dst["credits"] += vals["credits"]
-                dst["ai"] += vals["ai"]
-        return out, currency, f["has_credits"]
-    from . import pricing_sync
-    primary = max(real_ccys, key=lambda c: (ccy_gross[c], 1 if c == "USD" else 0, c))
-    rates = {}
-    missing = []
-    for c in real_ccys:
-        if c == "USD":
-            rates[c] = 1.0
-        else:
-            info = pricing_sync.fx_rate(ctx, c)
-            rate = to_float((info or {}).get("rate"))
-            if rate and rate > 0:
-                rates[c] = float(rate)
-            else:
-                missing.append(c)
-    if not missing and primary in rates:
-        p_rate = rates[primary]
-        for cur, day_map in by_ccy.items():
-            scale = 1.0 if (cur is None or cur == primary) else (p_rate / rates[cur])
-            for day, vals in day_map.items():
-                dst = out.setdefault(day, {"gross": 0.0, "credits": 0.0, "ai": 0.0})
-                dst["gross"] += vals["gross"] * scale
-                dst["credits"] += vals["credits"] * scale
-                dst["ai"] += vals["ai"] * scale
-    else:
-        ctx.warn(src.label, "currency_mismatch",
-                 "Billing export contains multiple currencies (%s) without exchange rates for %s; "
-                 "showing %s rows only to avoid mixing currencies."
-                 % (", ".join(real_ccys), ", ".join(missing), primary))
-        for cur in (primary, None):
-            for day, vals in (by_ccy.get(cur) or {}).items():
-                dst = out.setdefault(day, {"gross": 0.0, "credits": 0.0, "ai": 0.0})
-                dst["gross"] += vals["gross"]
-                dst["credits"] += vals["credits"]
-                dst["ai"] += vals["ai"]
-    return out, primary, f["has_credits"]
+        dst = out.setdefault(day, {"gross": 0.0, "credits": 0.0, "ai": 0.0})
+        dst["gross"] += to_float(row.get("gross")) or 0.0
+        dst["credits"] += to_float(row.get("credits")) or 0.0
+        dst["ai"] += to_float(row.get("ai_gross")) or 0.0
+    return out, currency, f["has_credits"]
 
 
 def spend_summary(daily, rng):
@@ -138,7 +182,7 @@ def detect_spikes(daily, rng, threshold_pct, min_delta):
     return spikes
 
 
-def rising_skus(ctx, src, days, project, tz_name):
+def rising_skus(ctx, src, days, project, tz_name, currency=None):
     """Returns {spike_date: [rising sku rows]} comparing each date with its previous day."""
     f = billing_fields(src)
     wanted = set()
@@ -150,10 +194,11 @@ def rising_skus(ctx, src, days, project, tz_name):
     tz = timeutil.get_zone(tz_name)
     start_ts = timeutil.local_midnight_utc(lo, tz)
     end_ts = timeutil.local_midnight_utc(hi + dt.timedelta(days=1), tz)
-    sql = ("WITH %s\nSELECT DATE(%s, @tz) AS day, %s AS sku, %s AS service, SUM(IFNULL(%s, 0)) AS cost\n"
-           "FROM bil b WHERE DATE(%s, @tz) IN UNNEST(@days) AND %s GROUP BY day, sku, service"
+    sql = ("WITH %s\nSELECT DATE(%s, @tz) AS day, %s AS sku, %s AS service, SUM(IFNULL(%s, 0)) AS cost, "
+           "%s AS currency\nFROM bil b WHERE DATE(%s, @tz) IN UNNEST(@days) AND %s "
+           "GROUP BY day, sku, service, currency"
            % (src.cte("bil", start="start_ts"), f["ts"], f["sku"], f["service"] or "CAST(NULL AS STRING)",
-              f["cost"], f["ts"], _where(f, project)))
+              f["cost"], f["currency"] or "CAST(NULL AS STRING)", f["ts"], _where(f, project)))
     params = {"start_ts": start_ts, "end_ts": end_ts, "tz": tz_name, "days": ("DATE", sorted(wanted)),
               "excluded": ctx.excluded_patterns,
               "sfx_start": (lo - dt.timedelta(days=1)).strftime("%Y%m%d"),
@@ -161,8 +206,9 @@ def rising_skus(ctx, src, days, project, tz_name):
     if project != "all" and f.get("project"):
         params["project"] = project
     rows = ctx.query(sql, params, "finops")
+    norm_rows, _ = normalize_currency_rows(ctx, rows, ("cost",), source_label=src.label, primary=currency)
     costs = {}
-    for row in rows:
+    for row in norm_rows:
         day = row.get("day")
         if isinstance(day, dt.datetime):
             day = day.date()
@@ -279,6 +325,7 @@ def _agy_daily_model_tokens(ctx, start_ts, end_ts, tz_name):
 
     def load():
         all_entries = []
+        failed = []
         if len(projects) <= 1:
             entries, _, _ = governance._logging_usage_project(ctx, projects[0] if projects else ctx.project,
                                                               log_id, start_ts, end_ts)
@@ -291,6 +338,7 @@ def _agy_daily_model_tokens(ctx, start_ts, end_ts, tz_name):
                 if not ok:
                     if p == ctx.project:
                         raise val
+                    failed.append((p, val))
                     continue
                 all_entries.extend(val[0])
         agg = {}
@@ -302,8 +350,8 @@ def _agy_daily_model_tokens(ctx, start_ts, end_ts, tz_name):
                 continue
             day = ts.astimezone(tz).date()
             meta = ((entry.get("jsonPayload") or {}).get("metadata") or {})
-            cost, failed = governance.agy_outcome(meta)
-            if failed:
+            cost, failed_call = governance.agy_outcome(meta)
+            if failed_call:
                 continue
             rec = agg.setdefault((day, model), {"tokens": 0, "prompt": 0, "cand": 0, "reported": {
                 "tokens": 0, "prompt": 0, "cand": 0, "costUsd": 0.0}})
@@ -312,12 +360,28 @@ def _agy_daily_model_tokens(ctx, start_ts, end_ts, tz_name):
                 part["prompt"] += to_int(meta.get("promptTokenCount"))
                 part["cand"] += to_int(meta.get("candidatesTokenCount"))
             rec["reported"]["costUsd"] = round(rec["reported"]["costUsd"] + cost, 9)
-        return agg
+        return agg, failed
 
     if cache is not None:
-        agg, _ = cache.get_or_compute(cache_key, 300, load)
+        kwargs = {"cacheable": lambda r: not r[1]}
+        if _base._is_refresh_requested(ctx):  # pylint: disable=protected-access
+            kwargs["fresh"] = True
+        val, _ = cache.get_or_compute(cache_key, 300, load, **kwargs)
+        agg, failed = val
     else:
-        agg = load()
+        agg, failed = load()
+    if failed:
+        if len(failed) <= 3:
+            for p, err in failed:
+                if isinstance(err, GcpError):
+                    ctx.warn_error("logging:%s:%s" % (p, log_id), err, "Antigravity inference logs (%s)" % p)
+                else:
+                    ctx.warn("logging:%s:%s" % (p, log_id), "upstream_unavailable",
+                             "Antigravity inference logs could not be read for project %s." % p)
+        else:
+            sample = ", ".join(p for p, _ in failed[:5])
+            ctx.warn("logging:%s" % log_id, "upstream_unavailable",
+                     "Antigravity inference logs could not be read for %d project(s) (%s)." % (len(failed), sample))
     import urllib.parse
     return agg, ("logging:%s" % urllib.parse.unquote(log_id) if agg else None)
 
@@ -377,7 +441,8 @@ def token_estimated_spend(ctx, rng, project, currency=None):
             return
         model_label = (rate_info or {}).get("label") or models_service.display_name_for_id(raw_id) or norm_key
         unit_per_m = (rate_info or {}).get(kind)
-        if unit_per_m is None:
+        has_slot_rate = unit_per_m is not None
+        if not has_slot_rate:
             if rng.contains(day):
                 unpriced[norm_key] = unpriced.get(norm_key, 0) + int(tok_count)
             unit_per_m = 0.0
@@ -394,8 +459,9 @@ def token_estimated_spend(ctx, rng, project, currency=None):
             cur_services[service_name] = cur_services.get(service_name, 0.0) + cost
             s_rec = cur_skus.setdefault((sku_name, service_name), {
                 "sku": sku_name, "service": service_name, "model": norm_key, "kind": kind,
-                "tokens": 0, "unitPricePerMillion": round(float(unit_per_m), 4) if rate_info else None,
-                "priceSource": (rate_info or {}).get("source") or "unpriced", "cost": 0.0,
+                "tokens": 0, "unitPricePerMillion": round(float(unit_per_m), 4) if has_slot_rate else None,
+                "priceSource": ((rate_info or {}).get("source") or "unpriced") if has_slot_rate else "unpriced",
+                "cost": 0.0,
             })
             s_rec["tokens"] += int(tok_count)
             s_rec["cost"] += cost
@@ -530,9 +596,10 @@ def summary(ctx):
         raise ApiError("bad_request", "The billing table has no project column to filter on.")
 
     def skus():
-        sql = ("WITH %s\nSELECT %s AS service, %s AS sku, SUM(IFNULL(%s, 0)) AS cost FROM bil b WHERE %s "
-               "GROUP BY service, sku" % (src.cte("bil", start="start_ts"), f["service"] or "CAST(NULL AS STRING)",
-                                          f["sku"], f["cost"], _where(f, project)))
+        sql = ("WITH %s\nSELECT %s AS service, %s AS sku, SUM(IFNULL(%s, 0)) AS cost, %s AS currency "
+               "FROM bil b WHERE %s GROUP BY service, sku, currency"
+               % (src.cte("bil", start="start_ts"), f["service"] or "CAST(NULL AS STRING)",
+                  f["sku"], f["cost"], f["currency"] or "CAST(NULL AS STRING)", _where(f, project)))
         return ctx.query(sql, _params(ctx, rng, project, with_prev=False), "finops")
 
     def credit_rows():
@@ -540,9 +607,10 @@ def summary(ctx):
             return []
         ctype = "c.type" if f["has_credit_type"] else "CAST(NULL AS STRING)"
         cname = "c.name" if f["has_credit_name"] else "CAST(NULL AS STRING)"
-        sql = ("WITH %s\nSELECT %s AS type, %s AS name, SUM(IFNULL(c.amount, 0)) AS amount FROM bil b, "
-               "UNNEST(b.credits) AS c WHERE %s GROUP BY type, name ORDER BY amount"
-               % (src.cte("bil", start="start_ts"), ctype, cname, _where(f, project)))
+        sql = ("WITH %s\nSELECT %s AS type, %s AS name, SUM(IFNULL(c.amount, 0)) AS amount, %s AS currency "
+               "FROM bil b, UNNEST(b.credits) AS c WHERE %s GROUP BY type, name, currency ORDER BY amount"
+               % (src.cte("bil", start="start_ts"), ctype, cname,
+                  f["currency"] or "CAST(NULL AS STRING)", _where(f, project)))
         return ctx.query(sql, _params(ctx, rng, project, with_prev=False), "finops")
 
     def projects():
@@ -584,10 +652,21 @@ def summary(ctx):
     if has_credits:
         series.append(timeutil.series("net", "Net", [round(v, 2) for v in s["netSeries"]]))
     out["trend"] = timeutil.timeline(rng, series)
-    spikes = detect_spikes(daily, rng, float(fin["spike_threshold_pct"]), float(fin["spike_min_delta"]))
+    min_delta = float(fin["spike_min_delta"])
+    if out["currency"] != "USD":
+        fx_info = pricing_sync.fx_rate(ctx, out["currency"])
+        fx_val = _pos_finite((fx_info or {}).get("rate"))
+        if fx_val is not None:
+            min_delta *= fx_val
+        else:
+            ctx.warn("pricing:fx", "fx_unavailable",
+                     "No USD/%s exchange rate is available to convert spike_min_delta; using the configured value as-is."
+                     % out["currency"])
+    spikes = detect_spikes(daily, rng, float(fin["spike_threshold_pct"]), min_delta)
     if spikes:
         try:
-            rising = rising_skus(ctx, src, [dt.date.fromisoformat(sp["date"]) for sp in spikes], project, rng.tz_name)
+            rising = rising_skus(ctx, src, [dt.date.fromisoformat(sp["date"]) for sp in spikes], project, rng.tz_name,
+                                 currency=currency)
             for sp in spikes:
                 sp["risingSkus"] = rising.get(dt.date.fromisoformat(sp["date"]), [])
         except GcpError as err:
@@ -598,13 +677,16 @@ def summary(ctx):
     out["kpis"]["spikes"] = len(spikes)
     ok, rows = res["skus"]
     if ok:
+        norm_skus, _ = normalize_currency_rows(ctx, rows, ("cost",), source_label=src.label, primary=currency)
         services = {}
-        sku_list = []
-        for row in rows:
+        sku_map = {}
+        for row in norm_skus:
             cost = to_float(row.get("cost")) or 0.0
             svc_name = _display_service(row.get("service"))
+            sku_key = (row.get("sku"), svc_name)
             services[svc_name] = services.get(svc_name, 0.0) + cost
-            sku_list.append((row.get("sku"), svc_name, cost))
+            sku_map[sku_key] = sku_map.get(sku_key, 0.0) + cost
+        sku_list = [(sku, svc, cost) for (sku, svc), cost in sku_map.items()]
         gross = s["gross"]
         out["byService"] = [{"service": svc, "cost": money(c), "share": ratio(c, gross) if gross else None}
                             for svc, c in sorted(services.items(), key=lambda kv: -kv[1])[:12]]
@@ -615,8 +697,13 @@ def summary(ctx):
     ok, rows = res["credits"]
     if ok:
         if has_credits:
-            out["credits"] = [{"type": r.get("type"), "name": r.get("name"), "amount": money(r.get("amount"))}
-                              for r in rows]
+            norm_credits, _ = normalize_currency_rows(ctx, rows, ("amount",), source_label=src.label, primary=currency)
+            cred_map = {}
+            for r in norm_credits:
+                ck = (r.get("type"), r.get("name"))
+                cred_map[ck] = cred_map.get(ck, 0.0) + (to_float(r.get("amount")) or 0.0)
+            out["credits"] = [{"type": t, "name": n, "amount": money(amt)}
+                              for (t, n), amt in sorted(cred_map.items(), key=lambda kv: (kv[1], kv[0][0] or "", kv[0][1] or ""))]
         elif has_credit_col:
             out["credits"] = []
     else:

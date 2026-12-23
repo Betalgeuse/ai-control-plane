@@ -27,7 +27,7 @@ import time
 
 from ..httpkit import now_iso
 from ..settings_store import aux_docs
-from . import caps_identity
+from . import caps_identity, route_snapshots
 from .base import parse_rfc3339, require_identity_admin
 
 LOG = logging.getLogger("controlplane.maintenance")
@@ -380,6 +380,7 @@ def tick(app, actor="system:maintenance", trigger="scheduled"):
         try:
             ctx = _system_ctx(app, actor)
             summary = telemetry_routing.run_enforcement(ctx, trigger="daily" if daily else trigger, follow=daily)
+            route_snapshots.purge(app)
             out[task] = summary
             _finish(app, task, True, {k: summary.get(k) for k in ("paused", "resumed", "followed", "retention",
                                                                   "errors", "gbToday")})

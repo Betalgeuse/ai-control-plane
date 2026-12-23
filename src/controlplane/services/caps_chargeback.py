@@ -314,7 +314,9 @@ def billing_report(ctx, month, project=None):
             qb = None
         if qb is not None:
             user_qbs.append(qb)
-        row_basis = qb["costBasis"] if (qb is not None and qb.get("costBasis")) else "list_price"
+        has_usage = bool(requests or tokens or (cost is not None and cost > 0))
+        row_basis = (qb["costBasis"] if (qb is not None and qb.get("costBasis") and has_usage)
+                     else ("list_price" if has_usage else None))
         rows.append({"uid": uid_for(email), "email": email, "requests": requests, "tokens": tokens,
                      "promptTokens": prompt, "cachedTokens": cached, "outputTokens": output,
                      "cost": cost, "costPartial": bool(item.get("cost_partial")), "credit": credit,
@@ -354,7 +356,9 @@ def billing_report(ctx, month, project=None):
         ctx.warn(caps_usage.source_label(BILLING_PATH), "scope_filtered",
                  "Chargeback covers Antigravity only; Gemini Platform or Gemini Enterprise usage of %d person(s) is "
                  "not included." % other_people)
-    top_basis = top_qb["costBasis"] if (top_qb is not None and top_qb.get("costBasis")) else "list_price"
+    top_has_usage = bool(totals["requests"] or totals["tokens"] or any(r.get("costBasis") is not None for r in rows))
+    top_basis = (top_qb["costBasis"] if (top_qb is not None and top_qb.get("costBasis") and top_has_usage)
+                 else ("list_price" if top_has_usage else None))
     return {"month": data.get("month") or month, "complete": bool(data.get("complete")), "currency": currency,
             "usageSource": caps_governance.SOURCE, "allocationMode": data.get("allocation_mode"),
             "costBasis": top_basis, "users": rows, "totals": totals}
@@ -375,7 +379,7 @@ def governance_billing_report(ctx):
     project = getattr(ctx, "selected_project", "all")
     report = billing_report(ctx, month, project=None if project == "all" else project)
     prefixes = governance.credit_prefixes(ag)
-    basis = report.get("costBasis") or "list_price"
+    basis = report.get("costBasis")
     totals = dict(report["totals"], gemini=0.0, other=0.0, credit=0.0)
     known = True
     for row in report["users"]:
@@ -401,7 +405,7 @@ def governance_billing_report(ctx):
     for key in ("gemini", "other", "credit"):
         totals[key] = round(totals[key], 6) if known else None
     credit_usd = float(ag.get("credit_per_user_month") or 0)
-    credit_user, credit_user_source = caps_credit_per_user(ag, report["users"])
+    credit_user, credit_user_source = caps_credit_per_user(ag, report["users"], ctx=ctx, currency=report["currency"])
     return {"month": month, "start": iso(start_local.astimezone(dt.timezone.utc)),
             "end": iso(end_local.astimezone(dt.timezone.utc)), "complete": report["complete"],
             "timezone": anchor["tz"], "currency": report["currency"],
@@ -430,8 +434,18 @@ def _tier_credit(ag):
     return next(iter(values)) if len(values) == 1 else None
 
 
-def caps_credit_per_user(ag, users):
-    """(monthly credit per person, source) for the Caps-mode billing report footnote.
+def _convert_usd_credit(amount_usd, ctx, currency):
+    ccy = str(currency or "USD").strip().upper()
+    if ccy == "USD":
+        return round(float(amount_usd), 2)
+    if ctx is None:
+        return None
+    from . import caps_budgets
+    return caps_budgets._convert_usd_to_ccy(ctx, amount_usd, ccy)  # pylint: disable=protected-access
+
+
+def caps_credit_per_user(ag, users, ctx=None, currency="USD"):
+    """(monthly credit per person, source) for the Caps-mode billing report footnote, in `currency`.
 
     The Caps API applies its own server-side `caps.credit_per_user_month` (not exposed by GET /v1/caps/policy) as
     credit_applied = min(Antigravity Gemini cost, credit) per person and month (allocation_mode credit_share). Note the
@@ -439,12 +453,13 @@ def caps_credit_per_user(ag, users):
     see credit_ledger), while the Caps ledger applies the whole monthly amount at once. This view only reports the Caps
     figures; it does not change them.
 
-    Order: the control plane setting when set (> 0); else the amount the Caps ledger visibly caps people at (every
-    person whose credit is below their Gemini cost got the same credit); else the license tier credit when all
-    non-zero tiers agree; else (None, None)."""
+    Order: the control plane setting when set (> 0), converted from USD to `currency`; else the amount the Caps ledger
+    visibly caps people at (already in `currency`); else the license tier credit (converted from USD) when all non-zero
+    tiers agree; else (None, None)."""
     configured = float(ag.get("credit_per_user_month") or 0)
     if configured > 0:
-        return round(configured, 2), "settings"
+        converted = _convert_usd_credit(configured, ctx, currency)
+        return (converted, "settings") if converted is not None else (None, None)
     capped = {round(float(u["credit"]), 2) for u in users or ()
               if isinstance(u.get("credit"), (int, float)) and isinstance(u.get("gemini"), (int, float))
               and u["credit"] > 0 and u["gemini"] - u["credit"] > 0.01}
@@ -453,5 +468,6 @@ def caps_credit_per_user(ag, users):
     if str(ag.get("credit_source") or "") == "license":
         tier = _tier_credit(ag)
         if tier is not None:
-            return tier, "license_tier"
+            converted = _convert_usd_credit(tier, ctx, currency)
+            return (converted, "license_tier") if converted is not None else (None, None)
     return None, None

@@ -5,7 +5,7 @@
 import { h, mount, append } from '../core/dom.js';
 import { t, getLocale } from '../core/i18n.js';
 import { fmt, isNum, DASH } from '../core/format.js';
-import { api } from '../core/api.js';
+import { api, isAbort } from '../core/api.js';
 import { store, rangeParams, isAdmin } from '../core/state.js';
 import {
   pageHeader, kpi, card, dataTable, badge, button, banner, progress, chip, selectInput, segmented,
@@ -13,7 +13,7 @@ import {
 } from '../core/components.js';
 import { errorText, serverText } from '../core/messages.js';
 import { barChart, lineChart, hbarList, mapList, TONES, colorAt } from '../core/charts.js';
-import { pageFlow, rangeText, chartCard, mountCharts } from './_shared.js';
+import { pageFlow, fetchRange, rangeText, chartCard, mountCharts } from './_shared.js';
 
 let selectedProject = null;
 let lastStoreProject = null;
@@ -159,7 +159,7 @@ export default async function render(ctx) {
   return pageFlow(ctx, {
     header,
     kpiCount: 5,
-    fetcher: () => api.get('/api/v1/finops/summary', rangeParams(queryArgs), { signal: ctx.signal }),
+    fetcher: () => fetchRange(ctx, '/api/v1/finops/summary', queryArgs),
     render: (body, raw) => {
       const d = raw || {};
       const projects = ['all', ...(d.projects || []).filter((p) => p !== 'all')];
@@ -224,14 +224,13 @@ export default async function render(ctx) {
         selectInput(projects.map((p) => ({ value: p, label: p === 'all' ? t('All projects') : p })), effectiveProject, (v) => { selectedProject = v === globalProject ? null : v; ctx.rerender(); }, { 'aria-label': t('Billing scope') }),
         syncBtn,
         settingsBtn);
-      return renderPage(ctx, body, d);
+      return renderPage(ctx, body, d, effectiveProject);
     },
   });
 }
 
-function renderPage(ctx, body, d) {
+function renderPage(ctx, body, d, effectiveProject = null) {
   const ccy = d.currency || 'USD';
-  store.currency = ccy;
   const k = d.kpis || {};
   const isEstimate = d.costSource === 'token_estimate';
   const pm = d.pricingMeta || {};
@@ -246,21 +245,25 @@ function renderPage(ctx, body, d) {
       size: 'sm',
       variant: 'primary',
       onClick: async () => {
+        setBusy(ackBtn, true);
         try {
-          const res = await api.post('/api/v1/finops/pricing/ack', { all: true });
+          const res = await api.post('/api/v1/finops/pricing/ack', { all: true }, { signal: ctx.signal });
           if (ctx.onBootChange) {
             ctx.onBootChange({
               pricingAlerts: {
                 ...pm,
-                unacknowledgedCount: res.data.unacknowledgedCount || 0,
-                alerts: res.data.alerts || [],
+                unacknowledgedCount: (res.data && res.data.unacknowledgedCount) || 0,
+                alerts: (res.data && res.data.alerts) || [],
               },
             });
           }
           toast({ title: t('Pricing alerts acknowledged'), tone: 'success', timeout: 2200 });
-          ctx.rerender();
+          if (!ctx.signal.aborted) ctx.rerender();
         } catch (err) {
+          if (isAbort(err)) return;
           toast({ title: t('Update failed'), text: errorText(err), tone: 'danger' });
+        } finally {
+          setBusy(ackBtn, false);
         }
       },
     }) : null;
@@ -295,7 +298,7 @@ function renderPage(ctx, body, d) {
       tone: 'warning',
       title: t('{n} models have token usage without an official price', { n: unpriced.length }),
       text: t('Tokens of unpriced models are excluded from cost estimates until an alias or administrator price is set in Settings > Data collection and cost.'),
-      actions: h('div', { class: 'row wrap' },
+      actions: isAdmin() ? h('div', { class: 'row wrap' },
         ...unpriced.slice(0, 3).flatMap((u) => [
           button({
             label: t('Set price: {model}', { model: u.model }),
@@ -309,7 +312,7 @@ function renderPage(ctx, body, d) {
             variant: 'ghost',
             onClick: () => ctx.navigate(`#/settings/data-collection?alias=${encodeURIComponent(u.model)}`),
           }),
-        ])),
+        ])) : null,
     }));
   }
 
@@ -335,11 +338,12 @@ function renderPage(ctx, body, d) {
   const spikeDates = new Set((d.spikes || []).map((s) => s.date));
   const buckets = (d.trend && d.trend.buckets) || [];
   const highlight = buckets.map((b, i) => (spikeDates.has(b) ? i : -1)).filter((i) => i >= 0);
+  const activeHighlight = store.granularity === 'day' ? highlight : [];
   const row1 = h('div', { class: 'grid' });
   const trend = chartCard({
     title: t('Daily cost'), subtitle: rangeText(),
     source: isEstimate ? t('Token usage \u00d7 official pricing') : t('Cloud Billing export'),
-    actions: highlight.length ? badge(t('{n} spikes highlighted', { n: highlight.length }), 'danger', { size: 'sm', dot: true }) : null,
+    actions: activeHighlight.length ? badge(t('{n} spikes highlighted', { n: activeHighlight.length }), 'danger', { size: 'sm', dot: true }) : null,
     build: (host) => {
       if (k.hasCredits) {
         lineChart(host, {
@@ -348,12 +352,13 @@ function renderPage(ctx, body, d) {
             { key: 'gross', name: t('Gross cost'), values: (trendSeries('gross') || {}).values || [], color: TONES.info },
             { key: 'net', name: t('Net cost'), values: (trendSeries('net') || {}).values || [], color: TONES.teal },
           ],
+          highlight: activeHighlight, highlightColor: TONES.danger,
         });
       } else {
         barChart(host, {
           buckets, granularity: d.trend && d.trend.granularity, height: 260, yFormat: moneyC, valueFormat: money,
           series: [{ key: 'gross', name: t('Cost'), values: (trendSeries('gross') || {}).values || [], color: TONES.info }],
-          highlight: store.granularity === 'day' ? highlight : [], highlightColor: TONES.danger,
+          highlight: activeHighlight, highlightColor: TONES.danger,
         });
       }
     },
@@ -417,10 +422,11 @@ function renderPage(ctx, body, d) {
   body.append(row2);
 
   const spikes = d.spikes || [];
+  const spikeProject = effectiveProject !== null ? effectiveProject : (selectedProject !== null ? selectedProject : (store.project || 'all'));
   const spikesCard = card({
     title: t('Spike investigations'),
     subtitle: t('Days where cost rose at least {p}% versus the previous day', { p: fmt.int((store.boot.finops && store.boot.finops.spikeThresholdPct) || 50) }),
-    body: spikes.length ? h('div', { class: 'stack-lg' }, spikes.map((sp) => spikeBlock(sp, ccy))) : emptyState({ icon: 'trending-up', title: t('No cost spikes'), body: t('No day-over-day cost spike exceeded the configured threshold in this period.'), compact: true }),
+    body: spikes.length ? h('div', { class: 'stack-lg' }, spikes.map((sp) => spikeBlock(sp, ccy, spikeProject, ctx.signal))) : emptyState({ icon: 'trending-up', title: t('No cost spikes'), body: t('No day-over-day cost spike exceeded the configured threshold in this period.'), compact: true }),
   });
   body.append(spikesCard);
 
@@ -544,7 +550,7 @@ function renderPricingMonitor(ctx, host, p, activeCcy) {
   const okSources = sources.filter((s) => s.status === 'ok').length;
   const refDetails = (sourceList || fxChips || storageLine) ? h('details', { class: 'ref-details' },
     h('summary', null,
-      statusBadge(okSources === sources.length ? 'ok' : 'warning', { size: 'sm' }),
+      statusBadge(sources.length > 0 ? (okSources === sources.length ? 'ok' : 'warning') : 'neutral', { size: 'sm' }),
       h('span', null, sources.length
         ? t('Price sources {ok}/{n} healthy', { ok: fmt.int(okSources), n: fmt.int(sources.length) })
         : t('Price sources and exchange rates'))),
@@ -596,15 +602,16 @@ function renderPricingMonitor(ctx, host, p, activeCcy) {
   append(host, [h('div', { class: 'stack' }, statsRow, refDetails, switcher ? h('div', { class: 'row' }, switcher) : null, listHost)]);
 }
 
-function spikeBlock(sp, ccy) {
+function spikeBlock(sp, ccy, effectiveProject = null, signal = null) {
   const money = (v) => fmt.currency(v, ccy);
   const aiHost = h('div');
   const analyze = button({ label: t('Explain with AI'), icon: 'spark', size: 'sm', variant: 'primary' });
   analyze.addEventListener('click', async () => {
     setBusy(analyze, true, t('Analyzing'));
+    const project = effectiveProject !== null ? effectiveProject : (selectedProject !== null ? selectedProject : (store.project || 'all'));
     try {
-      const res = await api.post('/api/v1/finops/spikes/analyze', { date: sp.date, project: selectedProject, locale: getLocale(), model: store.model || undefined });
-      const a = res.data;
+      const res = await api.post('/api/v1/finops/spikes/analyze', { date: sp.date, project, locale: getLocale(), model: store.model || undefined }, { signal });
+      const a = (res && res.data) || {};
       mount(aiHost, h('div', { class: 'result-card' },
         h('div', { class: 'rc-head' }, h('span', { class: 'row' }, h('strong', null, t('AI analysis')), badge(a.model || '', 'accent', { size: 'sm' })), a.cached ? h('span', { class: 'muted' }, t('Cached result')) : null),
         h('div', { class: 'rc-body stack' },
@@ -614,6 +621,7 @@ function spikeBlock(sp, ccy) {
       analyze.hidden = true;
     } catch (err) {
       setBusy(analyze, false);
+      if (isAbort(err)) return;
       toast({ title: t('Analysis failed'), text: errorText(err), tone: 'danger' });
     }
   });

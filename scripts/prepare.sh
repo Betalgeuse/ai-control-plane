@@ -64,7 +64,7 @@ while [[ $# -gt 0 ]]; do
     --no-log-prompts) LOG_PROMPTS=false; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help) GUIDE_SKIP_REPORT=1; usage 0 ;;
-    *) echo "unknown argument: $1" >&2; usage 2 ;;
+    *) echo "unknown argument: $1" >&2; GUIDE_SKIP_REPORT=1; usage 2 ;;
   esac
 done
 

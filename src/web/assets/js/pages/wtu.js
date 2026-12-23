@@ -166,7 +166,7 @@ function renderPage(ctx, body, d, asOf) {
     body.append(banner({ tone: 'warning', title: t('{n} projects could not be read', { n: s.unreadable_projects.length }), text: s.unreadable_projects.join(', ') }));
   }
 
-  body.append(quotaLookupCard(ctx));
+  body.append(quotaLookupCard(ctx, asOf, refTime));
   return null;
 }
 
@@ -203,13 +203,19 @@ function policyCard(pol, refTime = null) {
   });
 }
 
+const LICENSE_TIER_LABELS = {
+  ENTERPRISE_STANDARD: 'Enterprise Standard',
+  ENTERPRISE_PLUS: 'Enterprise Plus',
+};
+
 export function poolCard(p, refTime = null) {
   const guessed = p.clock_source === 'extrapolated';
   const pct = p.utilization_pct;
   const tone = utilTone(pct);
+  const tierLabel = LICENSE_TIER_LABELS[p.license_tier] || (p.license_tier ? String(p.license_tier) : t('Unknown'));
   const title = h('div', { class: 'row wrap' },
     h('span', { class: 'cell-mono' }, p.project),
-    badge(p.license_tier === 'ENTERPRISE_STANDARD' ? 'Enterprise Standard' : 'Enterprise Plus', 'neutral', { size: 'sm' }),
+    badge(tierLabel, 'neutral', { size: 'sm' }),
     badge(p.location, 'neutral', { size: 'sm' }),
     badge(t(CLOCK_LABELS[p.clock_source] || p.clock_source || DASH), guessed ? 'warning' : (p.active ? 'success' : 'neutral'), { size: 'sm', dot: true, title: guessed ? t(EXTRAPOLATED_TIP) : null }),
     p.at_risk ? badge(t('Runs out before refill'), 'danger', { size: 'sm', dot: true }) : null);
@@ -251,7 +257,7 @@ function refillCard(pools, refTime = null) {
   });
 }
 
-function quotaLookupCard(ctx) {
+function quotaLookupCard(ctx, asOf = null, refTime = null) {
   const host = h('div', { class: 'stack' });
   if (!isAdmin()) {
     mount(host, emptyState({ icon: 'lock', compact: true, title: t('Administrators only'), body: t('Looking up a person\u2019s quota status needs the administrator role.') }));
@@ -273,9 +279,11 @@ function quotaLookupCard(ctx) {
     setBusy(lookupBtn, true, t('Loading'));
     mount(result, skeleton('block'));
     try {
-      const res = await api.get('/api/v1/governance/antigravity/quota-status', { email }, { signal: ac.signal });
+      const params = { email };
+      if (asOf) params.as_of = asOf;
+      const res = await api.get('/api/v1/governance/antigravity/quota-status', params, { signal: ac.signal });
       if (seq !== lookupSeq || ac.signal.aborted || ctx.signal.aborted) return;
-      mount(result, quotaView(res.data || {}));
+      mount(result, quotaView(res.data || {}, refTime));
     } catch (err) {
       if (isAbort(err) || seq !== lookupSeq || ac.signal.aborted || ctx.signal.aborted) return;
       mount(result, errorState(err, { compact: true, onRetry: run }));
@@ -293,7 +301,7 @@ function quotaLookupCard(ctx) {
   });
 }
 
-function quotaView(q) {
+function quotaView(q, refTime = null) {
   const hd = q.headline || {};
   const pc = q.personal_cap || {};
   const lvl = q.level || 'unknown';
@@ -305,10 +313,10 @@ function quotaView(q) {
     progress(isNum(hd.percent_used) ? hd.percent_used / 100 : 0, LEVEL_TONES[lvl] === 'danger' ? 'danger' : (LEVEL_TONES[lvl] === 'warning' ? 'warning' : 'success')),
     kv([
       [t('Status'), q.status || DASH],
-      [t('Resets at'), hd.resets_at ? `${fmt.dateTime(hd.resets_at)} (${untilText(hd.resets_at)})` : DASH],
+      [t('Resets at'), hd.resets_at ? `${fmt.dateTime(hd.resets_at)} (${untilText(hd.resets_at, refTime)})` : DASH],
       [t('Runs out at'), hd.projected_exhaustion_at ? fmt.dateTime(hd.projected_exhaustion_at) : t('Not before the reset')],
       [t('Cap period'), periodBadgeText(pc.period_type)],
-      [t('Personal cap'), (pc.limit && isNum(pc.limit.cost_cap)) ? fmt.currency(pc.limit.cost_cap, pc.limit.currency || 'USD') : t('None')],
+      [t('Personal cap'), (pc.limit && isNum(pc.limit.cost_cap)) ? (pc.limit.cost_cap === 0 ? t('No limit') : fmt.currency(pc.limit.cost_cap, pc.limit.currency || 'USD')) : t('None')],
       [t('Spent this period'), pc.usage ? fmt.currency(pc.usage.estimated_cost, pc.usage.currency || 'USD') : DASH],
       [t('Policy source'), pc.rule_source || DASH],
       [t('Personal WTU slot'), (q.wtu && q.wtu.personal_available) ? t('Published') : t('Not published by Google for this project')],

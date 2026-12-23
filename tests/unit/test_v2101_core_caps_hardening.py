@@ -890,28 +890,35 @@ class MinorAndSharedInfraTest(unittest.TestCase):
         self.assertFalse(main_path.endswith("should-not-be-used.yaml"))
 
     def test_pricing_sync_redirect_blocks_bad_port_and_private_ip(self):
-        fetch = pricing_sync.make_fetcher(["cloud.google.com"])
-        with mock.patch.object(pricing_sync, "_public_address", side_effect=[True, False]):
-            with mock.patch.object(urllib.request, "build_opener") as mbuild:
-                captured = {}
+        fetch = pricing_sync.make_fetcher(["cloud.google.com"], allow_redirects=True)
 
-                def _build(handler):
-                    captured["handler"] = handler
-                    resp = mock.MagicMock()
-                    resp.__enter__.return_value.read.return_value = b"ok"
-                    opener = mock.MagicMock()
-                    opener.open.return_value = resp
-                    return opener
+        def _make_redirect_conn(target_url):
+            class _RedirectConn:
+                sock = None
+                def __init__(self, host, pinned_ip, **kw):
+                    pass
+                def connect(self):
+                    pass
+                def request(self, *a, **kw):
+                    pass
+                def getresponse(self):
+                    r = mock.MagicMock()
+                    r.status = 302
+                    r.reason = "Found"
+                    r.getheader.return_value = target_url
+                    return r
+                def close(self):
+                    pass
+            return _RedirectConn
 
-                mbuild.side_effect = _build
+        with mock.patch.object(config, "resolve_public_ips", side_effect=[["93.184.216.34"], []]), \
+                mock.patch.object(base, "_PinnedHTTPSConnection", _make_redirect_conn("https://cloud.google.com/next")):
+            with self.assertRaises(ValueError):
                 fetch("https://cloud.google.com/pricing")
-                redir = captured["handler"]
-                req = urllib.request.Request("https://cloud.google.com/pricing")
-                with self.assertRaises(urllib.error.URLError):
-                    redir.redirect_request(req, None, 302, "Found", {}, "https://cloud.google.com/next")
-        with mock.patch.object(pricing_sync, "_public_address", return_value=True):
-            with self.assertRaises(urllib.error.URLError):
-                redir.redirect_request(req, None, 302, "Found", {}, "https://cloud.google.com:8443/next")
+        with mock.patch.object(config, "resolve_public_ips", return_value=["93.184.216.34"]), \
+                mock.patch.object(base, "_PinnedHTTPSConnection", _make_redirect_conn("https://cloud.google.com:8443/next")):
+            with self.assertRaises(ValueError):
+                fetch("https://cloud.google.com/pricing")
             with self.assertRaises(ValueError):
                 fetch("https://cloud.google.com:8443/pricing")
 

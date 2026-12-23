@@ -139,13 +139,8 @@ def _workspace_projects(ctx):
 
 def _api_disabled(err):
     """The Discovery Engine API is not enabled or activated in the project (it then has no Gemini Enterprise apps)."""
-    kind = getattr(err, "kind", "")
-    reason = getattr(err, "reason", "")
-    text = getattr(err, "message", "") or ""
-    if kind == "invalid" and reason == "FAILED_PRECONDITION":
-        return True
-    return kind == "denied" and (
-        "SERVICE_DISABLED" in text or "has not been used in project" in text or "it is disabled" in text)
+    from . import base as _base
+    return _base.is_discovery_engine_disabled(err)
 
 
 def _de_disabled_key(project, location):
@@ -173,12 +168,11 @@ def _mark_de_disabled(ctx, project, location):
 def _maybe_clear_disabled(ctx):
     if str((getattr(ctx, "params", None) or {}).get("refresh") or "").lower() not in ("1", "true", "yes"):
         return
-    cache = getattr(getattr(ctx, "app", None), "cache", None)
-    if cache is not None and hasattr(cache, "clear"):
-        cache.clear("de_disabled")
-    gcp = getattr(ctx, "gcp", None)
-    if gcp is not None and hasattr(gcp, "clear_negative_cache"):
-        gcp.clear_negative_cache()
+    ident = getattr(ctx, "identity", None)
+    if ident is None or not getattr(ident, "is_admin", False) or getattr(ident, "auth_mode", "") == "guest":
+        return
+    from . import base as _base
+    _base.clear_rest_negative_cache(ctx)
 
 
 def _clean_features(raw):
@@ -576,6 +570,10 @@ def _apply_one(ctx, project, location, engine_id, feature_updates, model_updates
     if not masks:
         return dict(result, status="unchanged", features=_clean_features(after_f), models=_clean_models(after_m))
 
+    etag = engine.get("etag")
+    if isinstance(etag, str) and etag.strip():
+        body["etag"] = etag
+
     try:
         updated = ctx.rest("PATCH", _engine_url(location, engine["name"]),
                            params={"updateMask": ",".join(masks)}, json_body=body, timeout=45) or {}
@@ -694,19 +692,38 @@ def _sanitize_json(value, depth=0, max_depth=5, max_items=64, max_str=300):
 
 
 def _extract_mcp_servers(allowlist):
-    """Extract local & remote server IDs from DevToolsConfig.mcpConfig.mcpAllowlist."""
+    """Extract local & remote server IDs from DevToolsConfig.mcpConfig.mcpAllowlist (camelCase or snake_case)."""
     if not isinstance(allowlist, dict):
         return [], []
-    root = allowlist.get("mcpServers") if isinstance(allowlist.get("mcpServers"), dict) else allowlist
-    local_raw = root.get("local_servers") if isinstance(root.get("local_servers"), list) else []
-    remote_raw = root.get("remote_servers") if isinstance(root.get("remote_servers"), list) else []
+    if isinstance(allowlist.get("mcpServers"), dict):
+        root = allowlist["mcpServers"]
+    elif isinstance(allowlist.get("mcp_servers"), dict):
+        root = allowlist["mcp_servers"]
+    else:
+        root = allowlist
+    if isinstance(root.get("localServers"), list):
+        local_raw = root["localServers"]
+    elif isinstance(root.get("local_servers"), list):
+        local_raw = root["local_servers"]
+    else:
+        local_raw = []
+    if isinstance(root.get("remoteServers"), list):
+        remote_raw = root["remoteServers"]
+    elif isinstance(root.get("remote_servers"), list):
+        remote_raw = root["remote_servers"]
+    else:
+        remote_raw = []
     local_ids, remote_ids = [], []
     for entry in local_raw[:50]:
-        if isinstance(entry, dict) and isinstance(entry.get("id"), str) and entry["id"].strip():
-            local_ids.append(entry["id"].strip()[:100])
+        if isinstance(entry, dict):
+            raw_id = entry.get("id") or entry.get("serverId") or entry.get("server_id")
+            if isinstance(raw_id, str) and raw_id.strip():
+                local_ids.append(raw_id.strip()[:100])
     for entry in remote_raw[:50]:
-        if isinstance(entry, dict) and isinstance(entry.get("id"), str) and entry["id"].strip():
-            remote_ids.append(entry["id"].strip()[:100])
+        if isinstance(entry, dict):
+            raw_id = entry.get("id") or entry.get("serverId") or entry.get("server_id")
+            if isinstance(raw_id, str) and raw_id.strip():
+                remote_ids.append(raw_id.strip()[:100])
     return local_ids, remote_ids
 
 

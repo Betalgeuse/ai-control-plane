@@ -30,7 +30,7 @@ def _point_value(point):
     return 0
 
 
-def _project_time_series(ctx, project, metric, group_by, start, end, max_pages=20):
+def _project_time_series(ctx, project, metric, group_by, start, end, max_pages=20, _truncated=None):
     project = str(project or "").strip()
     if not project:
         return []
@@ -67,6 +67,13 @@ def _project_time_series(ctx, project, metric, group_by, start, end, max_pages=2
         token = payload.get("nextPageToken")
         if not token:
             break
+    if token:
+        if _truncated is not None:
+            _truncated.append(project)
+        else:
+            ctx.warn("monitoring:%s:%s" % (project, metric), "truncated",
+                     "Cloud Monitoring series for %s exceeded the %d-page limit; results may be incomplete."
+                     % (metric.rsplit("/", 1)[-1], max_pages))
     return out
 
 
@@ -85,9 +92,12 @@ def time_series(ctx, metric, group_by, start, end, max_pages=20):
         projects = [primary]
 
     def load():
+        trunc_projects = []
         if len(projects) == 1:
-            return _project_time_series(ctx, projects[0], metric, group_by, start, end, max_pages=max_pages), []
-        tasks = {proj: (lambda p=proj: _project_time_series(ctx, p, metric, group_by, start, end, max_pages=max_pages))
+            return _project_time_series(ctx, projects[0], metric, group_by, start, end, max_pages=max_pages,
+                                        _truncated=trunc_projects), [], trunc_projects
+        tasks = {proj: (lambda p=proj: _project_time_series(ctx, p, metric, group_by, start, end, max_pages=max_pages,
+                                                            _truncated=trunc_projects))
                  for proj in projects}
         res = ctx.run(tasks)
         out = []
@@ -100,16 +110,23 @@ def time_series(ctx, metric, group_by, start, end, max_pages=20):
                 failed.append((proj, value))
                 continue
             out.extend(value)
-        return out, failed
+        return out, failed, sorted(set(trunc_projects))
 
     cache = getattr(getattr(ctx, "app", None), "cache", None)
     if cache is not None:
         key = ("mon_ts", ctx.version, tuple(projects), metric, tuple(group_by), iso(start), iso(end), max_pages)
         ttl = int(ctx.settings["server"].get("cache_ttl_seconds") or 120)
-        val, _ = cache.get_or_compute(key, ttl, load, cacheable=lambda r: not r[1])
-        out, failed = val
+        kwargs = {"cacheable": lambda r: not r[1]}
+        if _base._is_refresh_requested(ctx):  # pylint: disable=protected-access
+            kwargs["fresh"] = True
+        val, _ = cache.get_or_compute(key, ttl, load, **kwargs)
+        out, failed, trunc_projects = val
     else:
-        out, failed = load()
+        out, failed, trunc_projects = load()
+    for proj in trunc_projects:
+        ctx.warn("monitoring:%s:%s" % (proj, metric), "truncated",
+                 "Cloud Monitoring series for %s exceeded the %d-page limit; results may be incomplete."
+                 % (metric.rsplit("/", 1)[-1], max_pages))
     if failed:
         if len(failed) <= 3:
             for proj, err in failed:
@@ -210,6 +227,10 @@ def metric_types(ctx, project, prefix, max_pages=5):
         token = payload.get("nextPageToken")
         if not token:
             break
+    if token:
+        ctx.warn("monitoring:%s:descriptors" % project, "truncated",
+                 "Cloud Monitoring metric descriptors for %s exceeded the %d-page limit; results may be incomplete."
+                 % (project, max_pages))
     return out
 
 
@@ -252,6 +273,10 @@ def aligned_series(ctx, project, flt, start, end, aligner, max_pages=10):
         token = payload.get("nextPageToken")
         if not token:
             break
+    if token:
+        ctx.warn("monitoring:%s" % project, "truncated",
+                 "Cloud Monitoring aligned series for %s exceeded the %d-page limit; results may be incomplete."
+                 % (project, max_pages))
     return out
 
 

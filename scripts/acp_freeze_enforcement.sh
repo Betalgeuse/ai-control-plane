@@ -23,7 +23,7 @@
 #   (organization Deny Admin / Deny Reviewer, Role Administrator) are listed by scripts/deploy.sh for manual removal.
 #
 # Usage:
-#   scripts/acp_freeze_enforcement.sh --project PROJECT [--region us-central1] [--job-region REGION]
+#   scripts/acp_freeze_enforcement.sh --project PROJECT [--region asia-northeast3] [--job-region REGION]
 #       [--service ai-control-plane] [--settings gs://BUCKET/control-plane/settings.json | PATH]
 #       [--sink-projects p1,p2] [--apply] [--delete]
 # Reads (also in a dry run): the settings document (gcloud storage objects describe + cat of that generation for
@@ -32,7 +32,7 @@ set -euo pipefail
 
 GCLOUD="${GCLOUD:-gcloud}"
 PROJECT=""
-REGION="us-central1"
+REGION="asia-northeast3"
 JOB_REGION=""
 SERVICE="ai-control-plane"
 SETTINGS=""
@@ -61,8 +61,16 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+valid_project_id() {
+  local p="${1:-}"
+  [[ ${#p} -le 100 ]] || return 1
+  [[ "$p" =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]$ ]] && return 0
+  # Legacy domain-scoped project IDs (e.g. example.com:my-project).
+  [[ "$p" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+:[a-z][a-z0-9-]{0,28}[a-z0-9]$ ]]
+}
+
 [[ -n "$PROJECT" ]] || die "--project is required"
-[[ "$PROJECT" =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]$ ]] || die "invalid project id: $PROJECT"
+valid_project_id "$PROJECT" || die "invalid project id: $PROJECT"
 [[ "$SERVICE" =~ ^[a-z][a-z0-9-]{0,48}$ ]] || die "invalid service name: $SERVICE"
 [[ "$REGION" =~ ^[a-z]+-[a-z]+[0-9]+$ ]] || die "invalid region: $REGION"
 JOB_REGION="${JOB_REGION:-$REGION}"
@@ -174,8 +182,15 @@ if [[ -n "$SETTINGS_FILE" ]]; then
   if [[ -n "$RECORDED_ID" ]]; then DENY_ID="$RECORDED_ID"; fi
   [[ "$DENY_ID" =~ ^ai-control-plane-[a-z0-9-]{1,40}$ ]] || die "unexpected deny policy id: $DENY_ID"
   while IFS= read -r ap; do
-    [[ "$ap" =~ ^cloudresourcemanager\.googleapis\.com/(projects|folders|organizations)/[a-z0-9-]{1,63}$ ]] \
-      || die "unexpected deny attachment point: $ap"
+    if [[ "$ap" =~ ^cloudresourcemanager\.googleapis\.com/projects/([^/]+)$ ]]; then
+      ap_proj="${BASH_REMATCH[1]}"
+      [[ "$ap_proj" =~ ^[0-9]{1,30}$ ]] || valid_project_id "$ap_proj" \
+        || die "unexpected deny attachment point: $ap"
+    elif [[ "$ap" =~ ^cloudresourcemanager\.googleapis\.com/(folders|organizations)/[a-z0-9-]{1,63}$ ]]; then
+      :
+    else
+      die "unexpected deny attachment point: $ap"
+    fi
     ATTACHMENTS+=("$ap")
   done < <(settings_value attachments)
 fi
@@ -196,7 +211,7 @@ SINK_TARGETS=("$PROJECT")
 if [[ -n "$SINK_PROJECTS" ]]; then
   IFS=',' read -r -a EXTRA <<< "$SINK_PROJECTS"
   for p in ${EXTRA[@]+"${EXTRA[@]}"}; do
-    [[ "$p" =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]$ ]] || die "invalid sink project: $p"
+    valid_project_id "$p" || die "invalid sink project: $p"
     [[ "$p" == "$PROJECT" ]] || SINK_TARGETS+=("$p")
   done
 fi
@@ -213,9 +228,11 @@ fi
 # Every recorded point must end without the policy (deleted now, or NOT_FOUND) before its record is removed (step 6).
 DENY_GONE=1
 for ap in ${ATTACHMENTS[@]+"${ATTACHMENTS[@]}"}; do
-  show "$GCLOUD" iam policies delete "$DENY_ID" --attachment-point="${ap//\//%2F}" --kind=denypolicies --quiet
+  enc_ap="${ap//\//%2F}"
+  enc_ap="${enc_ap//:/%3A}"
+  show "$GCLOUD" iam policies delete "$DENY_ID" --attachment-point="${enc_ap}" --kind=denypolicies --quiet
   [[ "$APPLY" == "1" ]] || continue
-  if OUT="$("$GCLOUD" iam policies delete "$DENY_ID" --attachment-point="${ap//\//%2F}" --kind=denypolicies --quiet 2>&1)"; then
+  if OUT="$("$GCLOUD" iam policies delete "$DENY_ID" --attachment-point="${enc_ap}" --kind=denypolicies --quiet 2>&1)"; then
     echo "  deleted"
   elif grep -Eiq 'NOT_FOUND|not found|404' <<<"$OUT"; then
     echo "  not found (already gone)"

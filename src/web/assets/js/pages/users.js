@@ -134,16 +134,17 @@ function renderPage(ctx, body, d) {
             saved: fmt.currency(savedVal, ccy, { precise: true }),
             ov: fmt.currency(ovCost, ccy, { precise: true }),
           })
-          : t('Included {tok} ($0) \u00b7 Overage {ov}', {
+          : t('Included {tok} ({zero}) \u00b7 Overage {ov}', {
             tok: fmt.compact(incTok),
+            zero: fmt.currency(0, ccy),
             ov: fmt.currency(ovCost, ccy, { precise: true }),
           });
       } else {
         costKpiMeta = savedVal > 0
-          ? t('Regular {tok} ($0 · ~{v} saved)', { tok: fmt.compact(incTok), v: fmt.currency(savedVal, ccy, { precise: true }) })
-          : t('Regular {tok} ($0)', { tok: fmt.compact(incTok) });
+          ? t('Regular {tok} ({zero} · ~{v} saved)', { tok: fmt.compact(incTok), zero: fmt.currency(0, ccy), v: fmt.currency(savedVal, ccy, { precise: true }) })
+          : t('Regular {tok} ({zero})', { tok: fmt.compact(incTok), zero: fmt.currency(0, ccy) });
       }
-      costKpiTip = t('Overage-only mode: seat-included Regular Quota is waived ($0) and shown separately. Only billable Overage is included in Estimated cost.');
+      costKpiTip = t('Overage-only mode: seat-included Regular Quota is waived ({zero}) and shown separately. Only billable Overage is included in Estimated cost.', { zero: fmt.currency(0, ccy) });
     } else {
       if (hasOv) {
         costKpiMeta = hasIncBilled

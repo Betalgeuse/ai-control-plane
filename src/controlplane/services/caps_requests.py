@@ -159,11 +159,13 @@ def _decide(ctx, action):
         rec.update(status=err.status, code=err.code, requestId=err.request_id)
         failed = fw.fail(audit, rid, err)
         if err.status == 409 and err.code == "user_block_rule_active":
-            raise ApiError("conflict", BLOCKED) from err
+            raise ApiError("conflict", BLOCKED, details={"code": "user_block_rule_active"}) from err
         if err.status == 409 and err.code in _CONFLICTS:
-            raise ApiError("conflict", _CONFLICTS[err.code], details={"reload": True}) from err
-        if err.status in (404, 405):
+            raise ApiError("conflict", _CONFLICTS[err.code], details={"reload": True, "code": err.code}) from err
+        if err.status == 404:
             raise ApiError("not_found", "This request no longer exists.", details={"reload": True}) from err
+        if err.status == 405:
+            raise ApiError("caps_upgrade_required", caps_identity.NEWER_MESSAGE) from err
         raise failed
     item = _view(data)
     caps_governance.after_write(ctx)

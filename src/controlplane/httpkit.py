@@ -25,6 +25,7 @@ import math
 import os
 import re
 import secrets
+import ssl
 import sys
 import threading
 import time
@@ -188,11 +189,14 @@ def security_headers(https, nonce=None):
     return headers
 
 
-def request_is_https(headers, environ=None):
+def request_is_https(headers, environ=None, is_tls=False):
+    if is_tls:
+        return True
     environ = os.environ if environ is None else environ
     if not environ.get("K_SERVICE"):
         return False
-    proto = (headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+    raw = headers.get("X-Forwarded-Proto") or ""
+    proto = raw.split(",")[-1].strip().lower() if raw else ""
     return proto == "https"
 
 
@@ -220,11 +224,11 @@ def read_cookie(headers, name):
     return None
 
 
-def issue_csrf_token(headers, https):
+def issue_csrf_token(headers, https, *, rotate=False):
     """Returns (token, Set-Cookie value). Reuses a well-formed existing token so that
-    several open tabs keep working; the cookie expiry is refreshed either way."""
+    several open tabs keep working unless `rotate=True` (e.g. on sign-in); the cookie expiry is refreshed either way."""
     name = csrf_cookie_name(https)
-    token = read_cookie(headers, name)
+    token = None if rotate else read_cookie(headers, name)
     if not token or not _TOKEN_RE.match(token):
         token = secrets.token_urlsafe(32)
     attrs = ["%s=%s" % (name, token), "Path=/", "Max-Age=%d" % CSRF_COOKIE_MAX_AGE, "HttpOnly",
@@ -486,7 +490,11 @@ class BaseHandler(BaseHTTPRequestHandler):
 
     @property
     def is_https(self):
-        return request_is_https(self.headers, getattr(getattr(self, "app", None), "environ", None))
+        return request_is_https(
+            self.headers,
+            getattr(getattr(self, "app", None), "environ", None),
+            is_tls=isinstance(getattr(self, "connection", None), ssl.SSLSocket),
+        )
 
     def client_ip(self):
         try:

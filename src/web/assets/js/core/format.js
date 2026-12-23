@@ -97,8 +97,9 @@ export const fmt = {
     if (!isNum(ms)) return DASH;
     if (ms < 1000) return `${Math.round(ms)} ms`;
     const sec = ms / 1000;
-    if (sec < 60) return `${nf({ maximumFractionDigits: 1 }).format(sec)} s`;
-    return `${Math.floor(sec / 60)}m ${Math.round(sec % 60)}s`;
+    if (Math.round(sec * 10) < 600) return `${nf({ maximumFractionDigits: 1 }).format(sec)} s`;
+    const totalSec = Math.round(sec);
+    return `${Math.floor(totalSec / 60)}m ${totalSec % 60}s`;
   },
   /** Calendar date string (YYYY-MM-DD) -> short label. */
   date(d, style = 'short') {
@@ -130,7 +131,7 @@ export const fmt = {
     const sameYear = yearOf(dt) === yearOf(new Date());
     return df({
       year: sameYear ? undefined : 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit',
-      second: withSeconds ? '2-digit' : undefined, hour12: false, timeZone: zone,
+      second: withSeconds ? '2-digit' : undefined, hourCycle: 'h23', timeZone: zone,
     }).format(dt);
   },
   /**
@@ -154,7 +155,7 @@ export const fmt = {
     if (!iso) return DASH;
     const dt = new Date(iso);
     if (Number.isNaN(dt.getTime())) return String(iso);
-    return df({ hour: '2-digit', minute: '2-digit', hour12: false, timeZone: timezone }).format(dt);
+    return df({ hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: timezone }).format(dt);
   },
   relative(iso) {
     if (!iso) return DASH;
@@ -285,7 +286,7 @@ function readLiteral(src, i, depth = 0) {
   }
   if (c === '{' || c === '[' || c === '(') {
     const close = c === '{' ? '}' : (c === '[' ? ']' : ')');
-    const obj = c === '{' ? {} : [];
+    const obj = c === '{' ? Object.create(null) : [];
     let j = ws(i + 1);
     while (j < src.length && src[j] !== close) {
       const k = readLiteral(src, j, depth + 1);

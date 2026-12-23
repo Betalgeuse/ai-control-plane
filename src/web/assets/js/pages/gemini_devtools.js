@@ -855,8 +855,37 @@ function paintSettings(state, el) {
 
 /* ------------------------------------------------------------------ export */
 
+function filteredModelConfigs(state, configs = visibleConfigs(state)) {
+  const q = state.filter.query.trim().toLowerCase();
+  let out = configs.filter((c) => {
+    if (!q) return true;
+    const m = c.models || {};
+    const text = `${c.project || ''} ${c.location || ''} ${(m.allowedModels || []).join(' ')} ${(m.allowedThirdPartyModels || []).join(' ')}`.toLowerCase();
+    return text.includes(q);
+  });
+  if (state.filter.mixedOnly) {
+    const sig = (c) => {
+      const m = c.models || {};
+      return JSON.stringify([Boolean(c.devToolsEnabled), m.mode || 'all_gemini', (m.allowedModels || []).slice().sort(), (m.allowedThirdPartyModels || []).slice().sort()]);
+    };
+    const distinct = new Set(configs.map(sig));
+    if (distinct.size <= 1) out = [];
+  }
+  return out;
+}
+
+function filteredSettingRows(state, configs = visibleConfigs(state)) {
+  const q = state.filter.query.trim().toLowerCase();
+  return state.settingRows.filter((r) => {
+    if (q && !`${r.label} ${r.apiKey}`.toLowerCase().includes(q)) return false;
+    const distinct = new Set(configs.map((c) => r.val(c)));
+    if (state.filter.mixedOnly && distinct.size <= 1) return false;
+    return true;
+  });
+}
+
 function exportModelsCsv(state) {
-  const configs = visibleConfigs(state);
+  const configs = filteredModelConfigs(state);
   const columns = [
     { key: 'project', label: t('Project') },
     { key: 'location', label: t('Location') },
@@ -870,9 +899,10 @@ function exportModelsCsv(state) {
 
 function exportSettingsCsv(state) {
   const configs = visibleConfigs(state);
+  const rows = filteredSettingRows(state, configs);
   const columns = [
     { key: 'label', label: t('Setting') },
     { key: 'apiKey', label: t('Key') },
   ].concat(configs.map((c) => ({ key: c.key, label: c.key, csv: (r) => (r.csv ? r.csv(c) : r.text(c)) })));
-  downloadText(`ai-developer-tools-settings-${new Date().toISOString().slice(0, 10)}.csv`, toCsv(columns, state.settingRows));
+  downloadText(`ai-developer-tools-settings-${new Date().toISOString().slice(0, 10)}.csv`, toCsv(columns, rows));
 }

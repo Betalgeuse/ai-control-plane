@@ -416,25 +416,17 @@ def apply_retention(ctx, route, pol, errors=None):
     return updated
 
 
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Refuses 3xx redirects so a webhook cannot redirect the server to internal or metadata IPs."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        raise ValueError("webhook redirect blocked (HTTP %s)" % code)
-
-
-_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
-
-
 def notify(pol, text):
     url = pol.get("webhook") or ""
     if not url or not config.valid_webhook(url):
         return
     safe_text = str(text).replace("<", "\u2039").replace(">", "\u203a")
     try:
-        req = urllib.request.Request(url, data=json.dumps({"text": safe_text}).encode("utf-8"),
-                                     headers={"Content-Type": "application/json"}, method="POST")
-        with _NO_REDIRECT_OPENER.open(req, timeout=5) as resp:  # nosec B310 - allowlisted https webhook hosts only
+        from . import base as _base
+        body = json.dumps({"text": safe_text}).encode("utf-8")
+        with _base.open_pinned_https(url, method="POST", body=body,
+                                     headers={"Content-Type": "application/json"},
+                                     timeout=5, allow_redirects=False) as resp:
             resp.read(256)
     except Exception as err:  # pylint: disable=broad-except
         LOG.info("routing webhook failed: %s", type(err).__name__)

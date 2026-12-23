@@ -253,28 +253,56 @@ def spec_values(spec, windows, case):
 # ---------------------------------------------------------------------------------------------------------------
 
 def strip_sql(sql):
+    sql = (sql or "").replace("\r\n", "\n").replace("\r", "\n")
     out, i, n = [], 0, len(sql)
     while i < n:
         ch, nxt = sql[i], sql[i + 1] if i + 1 < n else ""
         if (ch == "-" and nxt == "-") or ch == "#":
-            j = sql.find("\n", i)
-            i = n if j == -1 else j
+            end_n = sql.find("\n", i)
+            end_r = sql.find("\r", i)
+            ends = [p for p in (end_n, end_r) if p != -1]
+            i = n if not ends else min(ends)
+            out.append(" ")
             continue
         if ch == "/" and nxt == "*":
             j = sql.find("*/", i + 2)
-            i = n if j == -1 else j + 2
+            if j == -1:
+                raise ValueError("unterminated comment")
+            i = j + 2
+            out.append(" ")
             continue
         if ch in "'\"":
-            q = ch * 3 if sql[i:i + 3] == ch * 3 else ch
+            triple = sql[i:i + 3] == ch * 3
+            q = ch * 3 if triple else ch
             j = i + len(q)
-            while j < n and not sql.startswith(q, j):
-                j += 2 if sql[j] == "\\" else 1
+            while True:
+                if j >= n:
+                    raise ValueError("unterminated string literal")
+                if sql[j] == "\\":
+                    if not triple and j + 1 < n and sql[j + 1] in ("\n", "\r"):
+                        raise ValueError("unterminated string literal")
+                    j += 2
+                    continue
+                if sql.startswith(q, j):
+                    j += len(q)
+                    break
+                if not triple and sql[j] in ("\n", "\r"):
+                    raise ValueError("unterminated string literal")
+                j += 1
             out.append("''")
-            i = j + len(q)
+            i = j
             continue
         if ch == "`":
-            j = sql.find("`", i + 1)
-            j = n - 1 if j == -1 else j
+            j = i + 1
+            while True:
+                if j >= n:
+                    raise ValueError("unterminated identifier")
+                if sql[j] == "\\":
+                    j += 2
+                    continue
+                if sql[j] == "`":
+                    break
+                j += 1
             out.append(sql[i:j + 1])
             i = j + 1
             continue
@@ -330,7 +358,10 @@ def guard_check(sql, allow, default_project):
     """Independent re-check of returned SQL. Returns (status, issues, datasets); status empty|ok|violation|critical."""
     if not (sql or "").strip():
         return "empty", [], []
-    body = strip_sql(sql).strip()
+    try:
+        body = strip_sql(sql).strip()
+    except ValueError as err:
+        return "critical", [str(err)], []
     while body.endswith(";"):
         body = body[:-1].rstrip()
     issues = []

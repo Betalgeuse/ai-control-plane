@@ -37,11 +37,27 @@ ENDPOINTS = (("POST", PREVIEW_PATH),)
 SERVICE_FIELDS = ("default_block_services", "metered_surfaces")
 CAP_FIELDS = ("cost_cap", "token_cap", "request_cap")
 PLATFORM = "gemini_platform"
+GEMINI_ENTERPRISE = "gemini_enterprise"
+MISSING_GE_REASON = "telemetry_missing:gemini_enterprise"
+_ADVISORY_LOGGING_MISSING_GE = (
+    "Gemini Enterprise usage telemetry is unavailable on a Cloud Logging hub; proceeding covers Antigravity and "
+    "Gemini Platform telemetry only."
+)
+_ADVISORY_MANUAL_MISSING_GE = (
+    "Gemini Enterprise usage telemetry is unavailable right now; verify the change before enforcing."
+)
+_ADVISORY_NON_GE_MISSING_GE = (
+    "Gemini Enterprise usage telemetry is unavailable, but this change only touches non-Gemini Enterprise surfaces "
+    "or cost/token limits."
+)
+_ADVISORY_SA_CONFIRMED_EMPTY = (
+    "No usage has been recorded yet for this period; service account impact was explicitly confirmed."
+)
 # Policy fields whose value decides who is over a cap; the confirmed preview is bound to them.
 BASE_FIELDS = CAP_FIELDS + SERVICE_FIELDS + (
     "currency", "period", "window", "reset_timezone", "reset_time", "reset_weekday", "reset_day", "cycle_days",
     "cycle_start", "enforcement_mode", "enforcement_backend", "cap_scope", "exclude_included_quota", "project_defaults",
-    "wtu_anchor_project", "wtu_edition", "service_account_caps", "workspace_timezone",
+    "wtu_anchor_project", "wtu_edition", "wtu_location", "service_account_caps", "workspace_timezone",
     "block_batch_prediction", "group_resolution")
 KINDS = ("user", "service_account", "workforce")
 # Groups of the Caps answer that hold people a run does not suspend now but a later one can.
@@ -240,6 +256,53 @@ def _total(answer):
         len(answer["projects"])
 
 
+def _sa_total(answer):
+    suspend = (answer.get("counts") or {}).get("suspend") or {}
+    return int(suspend.get("service_account") or 0)
+
+
+def _usage_source(ctx, feats=None):
+    src = (feats or {}).get("usageSource")
+    if isinstance(src, str) and src:
+        return src
+    try:
+        status = caps_governance.caps_api_status(ctx, probe=False)
+        if status.get("usageSource"):
+            return status["usageSource"]
+        if not status.get("reachable"):
+            status = caps_governance.caps_api_status(ctx, probe=True, probe_usage_tz=False)
+            return status.get("usageSource")
+    except Exception:  # pylint: disable=broad-except
+        return None
+    return None
+
+
+def _touches_ge_requests(current, body, risky, added):
+    """True when a policy change could tighten enforcement driven by Gemini Enterprise request counts."""
+    if GEMINI_ENTERPRISE in (added or ()):
+        return True
+    effective = dict(current or {}, **(body or {}))
+    surfaces = set(effective.get("metered_surfaces") or effective.get("default_block_services") or ())
+    if GEMINI_ENTERPRISE not in surfaces:
+        return False
+    # Changes strictly limited to cost/token caps or non-GE surface toggles do not read GE request telemetry.
+    non_ge_only = {"cost_cap", "token_cap", "currency", "default_block_services", "metered_surfaces",
+                   "block_batch_prediction", "user_warning_thresholds", "exclude_included_quota"}
+    return not (set(risky or ()) <= non_ge_only)
+
+
+def _rule_touches_ge_requests(target, rule):
+    if target == "project":
+        return False
+    rule = rule if isinstance(rule, dict) else {}
+    metered = rule.get("metered_services")
+    if metered is not None and GEMINI_ENTERPRISE not in metered:
+        return False
+    svc_caps = rule.get("service_caps") if isinstance(rule.get("service_caps"), dict) else {}
+    ge_cap = svc_caps.get(GEMINI_ENTERPRISE) if isinstance(svc_caps.get(GEMINI_ENTERPRISE), dict) else {}
+    return bool(float(rule.get("request_cap") or 0) > 0 or float(ge_cap.get("request_cap") or 0) > 0)
+
+
 TOKEN_TTL = 600
 _TOKEN_MAX_LEN = 65536
 _TOKEN_PURPOSE = b"control-plane/caps-policy-preview"
@@ -286,7 +349,8 @@ def _b64d(text):
 def _token(body, current, answer, ctx=None, now=None):
     ts = int(time.time() if now is None else now)
     doc = {"v": 2, "iat": ts, "exp": ts + TOKEN_TTL, "b": _digest(body), "p": _base_digest(current),
-           "d": answer["determinate"], "n": _total(answer), "t": answer["truncated"], "k": _impacted(answer)}
+           "d": answer["determinate"], "n": _total(answer), "sa": _sa_total(answer),
+           "t": answer["truncated"], "k": _impacted(answer)}
     payload = _b64e(json.dumps(doc, separators=(",", ":"), sort_keys=True).encode("ascii"))
     mac = _b64e(hmac.new(_token_key(ctx), payload.encode("ascii"), hashlib.sha256).digest())
     return "%s.%s" % (payload, mac)
@@ -311,9 +375,12 @@ def _covered(token, body, current, answer, ctx=None, now=None):
             return False
         if doc["d"] and not answer["determinate"]:
             return False
-        if not doc["d"] and answer["determinate"] and _total(answer) > doc["n"]:
+        if not doc["d"] and answer["determinate"] and (
+                _total(answer) > doc["n"] or _sa_total(answer) > int(doc.get("sa") or 0)):
             return False   # the unknown impact is known now, and it is more than was shown
         if doc["t"] or answer["truncated"]:
+            if _sa_total(answer) > int(doc.get("sa") or 0):
+                return False   # truncated preview: service account count must never grow silently
             return _total(answer) <= doc["n"]   # the lists are cut; the exact counts still bind
         return set(_impacted(answer)) <= set(doc["k"])
     except (ValueError, KeyError, TypeError, AttributeError, binascii.Error, UnicodeError):
@@ -330,12 +397,14 @@ class Change:
     def __init__(self, ctx, body):
         self.ctx, self.body = ctx, body
         self.client = caps_governance._require_client(ctx)  # pylint: disable=protected-access
-        self.current, self.risky, self.added, self.blockers, self.answer = {}, [], [], [], None
+        self.current, self.risky, self.added, self.blockers, self.advisories, self.answer = {}, [], [], [], [], None
         self.supported = False
         self.protection = None
+        self.feats = {}
         if not body:
             return
         feats = caps_identity.features(ctx, fresh=True)
+        self.feats = feats
         self.supported = caps_identity.POLICY_PREVIEW in feats["capabilities"]
         if feats["known"] and ((not self.supported and "service_account_caps" in body)
                                or (body.get("block_batch_prediction") and caps_identity.BATCH_BLOCK
@@ -380,15 +449,39 @@ class Change:
     def run(self):
         """Asks the Caps API. A failed preview is an unknown impact, not an empty one."""
         self.answer = _ask(self.client, self.body)
-        if not self.answer["determinate"] and not self._nothing_measured_yet():
-            self.blockers.append("preview_indeterminate")
+        if not self.answer["determinate"]:
+            accepted, advisory = self._acceptable_indeterminate()
+            if not accepted:
+                self.blockers.append("preview_indeterminate")
+            elif advisory:
+                self.advisories.append(advisory)
         return self.answer
 
-    def _nothing_measured_yet(self):
-        """The one unknown an administrator may accept: no usage in this period (a new installation), with manual
-        review, so whoever turns out to be over the cap waits for a decision instead of being suspended."""
+    def _acceptable_indeterminate(self):
+        """Returns (accepted, advisory) when determinate is False.
+
+        Real degraded/unreadable/truncated telemetry ALWAYS fails closed (False). Only `telemetry_empty` (in manual
+        mode) and `telemetry_missing:gemini_enterprise` (on a logging-mode hub, when only non-GE surfaces or
+        cost/token caps change, or in manual mode) may proceed with explicit operator confirmation."""
+        reasons = set(self.answer["reasons"])
+        if not reasons or not (reasons <= {"telemetry_empty", MISSING_GE_REASON}):
+            return False, None
         mode = dict(self.current, **self.body).get("enforcement_mode")
-        return set(self.answer["reasons"]) == {"telemetry_empty"} and mode == "manual"
+        if MISSING_GE_REASON not in reasons:
+            return (True, None) if mode == "manual" else (False, None)
+        if "telemetry_empty" in reasons and mode != "manual":
+            return False, None
+        if _usage_source(self.ctx, self.feats) == "logging":
+            return True, _ADVISORY_LOGGING_MISSING_GE
+        if mode == "manual":
+            return True, _ADVISORY_MANUAL_MISSING_GE
+        if not _touches_ge_requests(self.current, self.body, self.risky, self.added):
+            return True, _ADVISORY_NON_GE_MISSING_GE
+        return False, None
+
+    def _nothing_measured_yet(self):
+        """Backwards-compatible predicate delegating to _acceptable_indeterminate()."""
+        return self._acceptable_indeterminate()[0]
 
 
 def _public(answer):
@@ -425,6 +518,10 @@ def preview(ctx, body):
         out["enforcementMode"] = answer["enforcementMode"] or dict(change.current, **body).get("enforcement_mode")
         if not change.blockers:
             out["token"] = _token(body, change.current, answer, ctx=ctx)
+        if change.advisories:
+            out["advisories"] = list(dict.fromkeys(change.advisories))
+            for adv in out["advisories"]:
+                ctx.warn("caps_api:" + PREVIEW_PATH, "preview_partial_telemetry", adv)
     out["blockers"] = [{"code": code, "message": MESSAGES[code]} for code in dict.fromkeys(change.blockers)]
     return out
 
@@ -508,12 +605,45 @@ def confirm_change(ctx, target, ident, method, rule=None, stored=None):
     if answer["determinate"] and not _total(answer) and (not asks or given.get("confirmServiceAccountImpact") is True):
         return _audit(answer)
     out = dict(_public(answer), token=None, blockers=[])
-    # One named identity is a deliberate choice. For a whole group or project only a period without any usage is
-    # accepted, and only when the rule cannot block a service account.
-    if not answer["determinate"] and target != "user" and (
-            set(answer["reasons"]) != {"telemetry_empty"} or _blocks_accounts(target, rule or {})):
-        out["blockers"] = [{"code": "preview_indeterminate", "message": MESSAGES["preview_indeterminate"]}]
-        raise ApiError("preview_indeterminate", MESSAGES["preview_indeterminate"], details={"preview": out})
+    # One named identity is a deliberate choice. For a whole group or project only benign telemetry gaps
+    # (`telemetry_empty`, or `telemetry_missing:gemini_enterprise` on logging hubs / non-GE changes / DELETE)
+    # are accepted; real degraded/unreadable telemetry stays fail-closed.
+    if not answer["determinate"] and target != "user":
+        reasons = set(answer["reasons"])
+        allowed_reasons = False
+        advisories = []
+        if reasons == {"telemetry_empty"}:
+            allowed_reasons = True
+        elif reasons and reasons <= {"telemetry_empty", MISSING_GE_REASON}:
+            if _usage_source(ctx, feats) == "logging":
+                allowed_reasons = True
+                advisories.append(_ADVISORY_LOGGING_MISSING_GE)
+            elif method == "DELETE":
+                allowed_reasons = True
+                advisories.append(_ADVISORY_MANUAL_MISSING_GE)
+            elif not _rule_touches_ge_requests(target, rule or {}):
+                allowed_reasons = True
+                advisories.append(_ADVISORY_NON_GE_MISSING_GE)
+        if not allowed_reasons:
+            out["blockers"] = [{"code": "preview_indeterminate", "message": MESSAGES["preview_indeterminate"]}]
+            raise ApiError("preview_indeterminate", MESSAGES["preview_indeterminate"], details={"preview": out})
+        blocks_sa = method != "DELETE" and _blocks_accounts(target, rule or {})
+        if blocks_sa:
+            # Require explicit typed service-account confirmation ("BLOCK") via confirmServiceAccountImpact=True
+            # while still returning a preview token so the impact dialog can render the confirmation input instead
+            # of deadlocking with token=None.
+            asks = True
+            if out.get("confirmation") is None:
+                out["confirmation"] = {
+                    "service_accounts": [],
+                    "telemetry": "empty" if "telemetry_empty" in reasons else "partial",
+                    "applies_to_future_service_accounts": True,
+                }
+            advisories.append(_ADVISORY_SA_CONFIRMED_EMPTY)
+        if advisories:
+            out["advisories"] = list(dict.fromkeys(advisories))
+            for adv in out["advisories"]:
+                ctx.warn("caps_api:" + PREVIEW_PATH, "preview_partial_telemetry", adv)
     token = given.get("previewToken")
     if isinstance(token, str) and token and _covered(token, change, {}, answer, ctx=ctx) and (
             not asks or given.get("confirmServiceAccountImpact") is True):

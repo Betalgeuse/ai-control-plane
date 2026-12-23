@@ -12,7 +12,7 @@ from ..gcp import GcpError
 from ..security import uid_for
 from . import base as _base
 from .base import (AUDIT_ACTIVITY, AUDIT_DATA_ACCESS, GE_ACTIVITY, discovery_host, iso, money, parse_rfc3339,
-                   range_params, to_int)
+                   range_params, to_float, to_int)
 from .billing import billing_fields
 from .gemini_enterprise import AGENT_NAMES_CTE, act_ctes, agent_label
 from .notebooklm import audit_fields
@@ -495,12 +495,28 @@ def runtime_costs(ctx, rng):
         return None
     text = "CONCAT(%s)" % ", ' ', ".join("IFNULL(%s, '')" % p for p in parts)
     engine = "REGEXP_EXTRACT(%s, r'reasoningEngines/([^/\\s]+)')" % text
-    sql = ("WITH %s\nSELECT %s AS engine, SUM(IFNULL(%s, 0)) AS cost, ANY_VALUE(%s) AS currency FROM bil b "
-           "WHERE %s IS NOT NULL GROUP BY engine" % (bsrc.cte("bil", start="start_ts"), engine, f["cost"],
-                                                       f["currency"] or "CAST(NULL AS STRING)", engine))
-    rows = ctx.query(sql, range_params(rng, with_prev=False), "agent_deployments")
+    sel_proj = getattr(ctx, "selected_project", "all") or "all"
+    proj_clause = (" AND %s = @project" % f["project"]) if (sel_proj != "all" and f.get("project")) else ""
+    sql = ("WITH %s\nSELECT %s AS engine, SUM(IFNULL(%s, 0)) AS cost, %s AS currency FROM bil b "
+           "WHERE %s IS NOT NULL%s GROUP BY engine, currency"
+           % (bsrc.cte("bil", start="start_ts"), engine, f["cost"],
+              f["currency"] or "CAST(NULL AS STRING)", engine, proj_clause))
+    params = range_params(rng, with_prev=False)
+    if sel_proj != "all" and f.get("project"):
+        params["project"] = sel_proj
+    rows = ctx.query(sql, params, "agent_deployments")
     ctx.add_source(bsrc.label)
-    return {r["engine"]: r for r in rows if r.get("engine")}
+    from . import finops as finops_service
+    norm_rows, primary_ccy = finops_service.normalize_currency_rows(
+        ctx, rows, ("cost",), source_label=bsrc.label)
+    out = {}
+    for r in norm_rows:
+        eng = r.get("engine")
+        if not eng:
+            continue
+        rec = out.setdefault(eng, {"engine": eng, "cost": 0.0, "currency": primary_ccy or r.get("currency")})
+        rec["cost"] += to_float(r.get("cost")) or 0.0
+    return out
 
 
 def identity_usage(ctx, rng):

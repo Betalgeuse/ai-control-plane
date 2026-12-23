@@ -127,6 +127,10 @@ class BaseChart {
   }
 
   destroy() {
+    if (this.raf) {
+      cancelAnimationFrame(this.raf);
+      this.raf = null;
+    }
     this.ro.disconnect();
   }
 
@@ -197,7 +201,7 @@ class XYChart extends BaseChart {
     const width = Math.max(240, Math.floor(this.svgHost.clientWidth || this.root.clientWidth || 600));
     this.lastWidth = width;
 
-    const hasData = buckets.length > 0 && visible.some((sr) => (sr.values || []).some((v) => isNum(v) && v !== 0));
+    const hasData = buckets.length > 0 && visible.some((sr) => (sr.values || []).some((v) => isNum(v)));
     if (!hasData) { this.emptyState(height); return; }
 
     const stacked = Boolean(o.stacked);
@@ -349,6 +353,17 @@ class XYChart extends BaseChart {
           pts.forEach((p) => plot.append(paint(s('circle', { cx: p.x, cy: p.y, r: 2.5 }), 'fill', sr.color)));
         }
       });
+      if (highlight.size) {
+        buckets.forEach((_, i) => {
+          if (!highlight.has(i)) return;
+          const topVal = stacked
+            ? base[i]
+            : Math.max(...visible.map((sr) => (isNum(sr.values[i]) ? sr.values[i] : 0)), 0);
+          const marker = s('circle', { cx: xAt(i), cy: yAt(topVal), r: 4, stroke: '#fff', 'stroke-width': 1.5, class: 'chart-highlight-dot' });
+          paint(marker, 'fill', o.highlightColor || TONES.danger);
+          plot.append(marker);
+        });
+      }
     }
     svg.append(plot);
 
@@ -560,8 +575,14 @@ export function hbarList(items, opts = {}) {
       h('div', { class: 'hbar-track' }, fill));
     if (opts.onClick) {
       row.tabIndex = 0;
+      row.setAttribute('role', 'button');
       row.addEventListener('click', () => opts.onClick(it, i));
-      row.addEventListener('keydown', (e) => { if (e.key === 'Enter') opts.onClick(it, i); });
+      row.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          opts.onClick(it, i);
+        }
+      });
     }
     return row;
   }));

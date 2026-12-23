@@ -34,10 +34,12 @@ export default async function render(ctx) {
     )));
   if (view === 'features') {
     const mod = await import('./gemini_features.js');
+    if (ctx.signal && ctx.signal.aborted) return null;
     return mod.default(ctx, header);
   }
   if (view === 'dev-tools') {
     const mod = await import('./gemini_devtools.js');
+    if (ctx.signal && ctx.signal.aborted) return null;
     return mod.default(ctx, header);
   }
   return pageFlow(ctx, {

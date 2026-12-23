@@ -7,7 +7,8 @@ import { fmt, isNum, DASH } from '../core/format.js';
 import { isModuleEnabled } from '../core/state.js';
 import { pageHeader, kpi, card, dataTable, badge, statusBadge, chip, openDrawer, kv, banner, userCell, button } from '../core/components.js';
 import { barChart, fromTimeline, TONES } from '../core/charts.js';
-import { pageFlow, fetchRange, rangeText, chartCard, mountCharts } from './_shared.js';
+import { pageFlow, fetchRange, rangeText, chartCard, mountCharts, openUserDrawer } from './_shared.js';
+import { isAgentIdentity } from './_accounts.js';
 import { agentHash } from './agent.js';
 
 const PLATFORM_LABELS = {
@@ -106,6 +107,7 @@ function renderPage(body, d, ctx) {
       ],
       rows: d.creators, searchable: false, pageSize: 6, initialSort: { key: 'created', dir: 'desc' },
       emptyText: t('No agent creation events in this period.'),
+      onRowClick: (r) => r.uid && !isAgentIdentity(r.email) && openUserDrawer(r.uid, { email: r.email }),
     }),
   });
   creators.classList.add('span-5');

@@ -586,9 +586,9 @@ class FakeCapsState:
 
     def _apply_change(self, change):
         target, ident, method, rule = change["target"], change["id"], change["method"], dict(change.get("body") or {})
-        if target in ("user", "group"):
+        if target in ("user", "group", "group_delete"):
             store = self.rules if target == "user" else self.group_caps
-            if target == "group" and ident not in self.groups:
+            if target in ("group", "group_delete") and ident not in self.groups:
                 raise KeyError(ident)
             if method == "DELETE":
                 store.pop(ident, None)

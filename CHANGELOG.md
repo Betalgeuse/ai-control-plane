@@ -2,6 +2,22 @@
 
 All notable changes to AI Control Plane are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## 2.11.1 — 2026-12-23
+
+Production security, Caps API integration, multi-currency FinOps, real-browser UI, and IaC/ops hardening. Targets Caps API 1.10.1.
+
+### Fixed
+
+- **Policy & group saves without Gemini Enterprise or in logging mode**: `caps_policy` no longer deadlocks with `preview_indeterminate` when `telemetry_missing:gemini_enterprise` occurs under `usage_source=logging` or non-GE deployments, or on fresh `telemetry_empty` project/delete saves once SA confirmation is granted.
+- **SQL guard & RBAC security**: Closed bare-`\r` comment-termination bypass in `analyst.guard_sql`, `gcp.py`, and `eval/analyst/run_eval.py`; fixed `IndexError`/placeholder spoofing, domain-scoped `domain:proj`, date-shard dry-run limit, and prompt metadata escaping; added viewer/guest RBAC redaction across `audit-log`, `status`, `iam-groups`, `groups`, `budgets`, `health`, `telemetry/routing`, `telemetry/discover`, and `enforcement` warnings; removed admin revocation gap in `security.admins`; rotated CSRF cookie on login and OAuth callback; gated negative-cache clear and `?refresh=1` abuse.
+- **Caps API wire contract & FinOps accuracy**: Passed `confirm_service_account_impact=true` as a query parameter on `DELETE`, added `group_delete` preview, caught `CapsApiError` in group routes (no HTTP 500), routed `caps-timezone` through `caps_policy.authorize`, fixed non-UTC `granularity="day"` spend inflation in project caps and history, fixed `route_snapshots` 24h stale-poisoning race and bounded `AuxDocStore._cache`, added pinned HTTPS + CGNAT/IPv6 SSRF protection in `pricing_sync` and `telemetry_routing`, rejected NaN/Inf FX rates and preserved `syncedAt` on 100% failure, fixed USD-pivoted multi-currency normalization across FinOps/Models/Pricing/Agents, fixed DST `fold=1` and ingestion-time `_PARTITIONTIME IS NULL`, fixed WIF UUIDs without `@` in Users and Overview, fixed `agent_gateway._referenced` fail-closed truncation, fixed single-project/logging `central_audit_project` inheritance, and fixed `normalize_currency_rows` proxy-row preservation.
+- **Console UI (real-browser Chrome 159 E2E verified)**: Fixed cross-currency project cap drilldown (`breakdownCurrency` + no USD/KRW `<1%` ring division), `applyBootPatch()` blank-screen wipe, FinOps "Explain with AI" selected project, `data=null` crashes across 6+ pages, `core/api.js` request timeouts (60s read / 210s write), `resultUnknown` amber styling across 22 inline catch blocks, viewer 403 elimination on Operations & Extensions, `fetchRange` refresh forwarding, dynamic project-cap currencies, missing `ko.js` keys, and zero dingbats/emojis.
+- **Installer, teardown & Terraform**: Blocked `##`/newline env-var injection in `deploy.sh`, eliminated IAM tombstones and recovered service metadata in `teardown.sh`, preserved `DENY_ATTACHMENT` + `BUILD_SA` propagation wait + `_build/caps-source` cleanup trap in `maybe_upgrade_hub_caps_api`, removed bare `prohibited by organization` from `is_vpcsc_denial`, added `X-Serverless-Authorization` ID-token support, aligned `acp_freeze_enforcement.sh` region and `migrate_acp_to_caps.py` finite/SA-confirm checks, and closed Terraform IAM/bucket/env parity gaps.
+
+### Tests
+
+- Added `tests/unit/test_v2111_caps_sec_hardening.py`, `tests/unit/test_v2111_data_ops_hardening.py`, `tests/unit/test_v2111_frontend_hardening.py` (71+ new tests), verified 1,867 tests on Python 3.12 with real Google libraries and 104/104 real headless Chrome 159 CDP E2E assertions.
+
 ## 2.11.0 — 2026-12-23
 
 Cap increase requests, the strictest limit across groups, and the cost Google logged. For Caps API 1.10.0; with older versions the new controls are hidden and everything else works as before.

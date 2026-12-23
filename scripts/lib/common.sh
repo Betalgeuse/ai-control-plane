@@ -171,6 +171,18 @@ retry_quiet() {
   done
 }
 
+# wait_for_sa EMAIL PROJECT: a just-created service account can take up to ~60s to become visible to IAM.
+wait_for_sa() {
+  [[ "${DRY_RUN:-0}" == "1" ]] && return 0
+  local email="$1" project="$2" i
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+    gcloud iam service-accounts describe "$email" --project="$project" >/dev/null 2>&1 && return 0
+    _retry_sleep_common 5
+  done
+  warn "service account ${email} is not visible after 60s; continuing with retries"
+  return 0
+}
+
 # Probes a deployed Cloud Run IAP endpoint without following redirects.
 # On a standalone project (outside any GCP Organization) where IAP has not been initialized in Cloud Console,
 # `gcloud run deploy --iap` succeeds with only a warning while the live IAP frontend returns HTTP 502 with
@@ -1302,6 +1314,11 @@ gcloud_impersonated_account() {
     [[ "$sa" == "(unset)" ]] && sa=""
   fi
   # In a delegation chain (sa1,sa2), gcloud impersonates the last service account as the effective target.
+  # Strip any trailing commas/whitespace so "sa1,sa2," resolves to "sa2" instead of empty.
+  sa="$(trim_ws "$sa")"
+  while [[ "$sa" == *, ]]; do
+    sa="$(trim_ws "${sa%,}")"
+  done
   sa="$(trim_ws "${sa##*,}")"
   [[ "$sa" == *@*.gserviceaccount.com ]] && printf '%s' "$sa"
   return 0
@@ -2353,7 +2370,8 @@ preflight_org_policies() {
   [[ "${DRY_RUN:-0}" == "1" ]] || gcloud services enable cloudresourcemanager.googleapis.com orgpolicy.googleapis.com \
     accesscontextmanager.googleapis.com --project "$project" --quiet >/dev/null 2>&1 || true
   out="$(ACP_PF_PROJECT="$project" ACP_PF_REGION="$region" ACP_PF_DSLOC="$dslocation" \
-    ACP_PF_VPC_NETWORK="${VPC_NETWORK:-}" ACP_PF_VPC_SUBNET="${VPC_SUBNET:-}" ACP_PF_IMAGE="${IMAGE:-}" \
+    ACP_PF_VPC_NETWORK="${VPC_NETWORK:-}" ACP_PF_VPC_SUBNET="${VPC_SUBNET:-}" ACP_PF_VPC_EGRESS="${VPC_EGRESS:-}" \
+    ACP_PF_IMAGE="${IMAGE:-}" \
     ACP_PF_WORKER_POOL="${CLOUD_BUILD_WORKER_POOL:-}" ACP_PF_PROJECT_NUMBER="${PROJECT_NUMBER:-}" \
     ACP_PF_NEEDED_SAS="${PREFLIGHT_NEEDED_SAS:-}" \
     python3 - <<'PYORG'
@@ -2369,6 +2387,7 @@ project = os.environ["ACP_PF_PROJECT"]
 region = os.environ["ACP_PF_REGION"].lower()
 dsloc = (os.environ.get("ACP_PF_DSLOC") or region).lower()
 has_vpc = bool(os.environ.get("ACP_PF_VPC_NETWORK") and os.environ.get("ACP_PF_VPC_SUBNET"))
+vpc_egress = (os.environ.get("ACP_PF_VPC_EGRESS") or "").strip().lower()
 prebuilt = bool(os.environ.get("ACP_PF_IMAGE"))
 worker_pool = os.environ.get("ACP_PF_WORKER_POOL") or ""
 project_number = os.environ.get("ACP_PF_PROJECT_NUMBER") or ""
@@ -2465,6 +2484,8 @@ def fetch(kind, name):
             if delay > 0:
                 time.sleep(delay)
             continue
+        if kind == "legacy" and name in ("run.allowedVPCEgress", "run.allowedIngress") and "condition" in (se or "").lower():
+            return fetch("managed", name)
         return name, None, se
     return name, None, se
 
@@ -2626,6 +2647,33 @@ def listed(policy):
             str(policy.get("allValues") or "").upper())
 
 
+def listed_with_cond(name):
+    """Returns (allowed, denied, allv, conditional) from either v1 listPolicy or v2 spec.rules.
+    Conditional CEL rules are skipped so they are never treated as unconditional blockers."""
+    raw = lres.get(name, (None, ""))[0] or {}
+    spec = raw.get("spec") if isinstance(raw.get("spec"), dict) else None
+    if spec and isinstance(spec.get("rules"), list) and "listPolicy" not in raw:
+        allowed, denied, allv, conditional = [], [], "", False
+        for rule in spec.get("rules") or []:
+            if not isinstance(rule, dict):
+                continue
+            if rule.get("condition"):
+                conditional = True
+                continue
+            vals = rule.get("values") if isinstance(rule.get("values"), dict) else {}
+            allowed.extend(str(v).lower() for v in (vals.get("allowedValues") or []))
+            denied.extend(str(v).lower() for v in (vals.get("deniedValues") or []))
+            if rule.get("denyAll"):
+                allv = "DENY"
+            elif rule.get("allowAll") and allv != "DENY":
+                allv = "ALLOW"
+        return allowed, denied, allv, conditional
+    pol = raw.get("listPolicy") or {}
+    conditional = bool(spec and any(isinstance(r, dict) and r.get("condition") for r in (spec.get("rules") or [])))
+    allowed, denied, allv = listed(pol)
+    return allowed, denied, allv, conditional
+
+
 def managed_on(name):
     pol = mres.get(name, (None, ""))[0] or {}
     return any(r.get("enforce") for r in ((pol.get("spec") or {}).get("rules") or []))
@@ -2667,20 +2715,29 @@ KNOWN_GROUPS = set().union(*GROUPS.values()) | {"eu"}
 
 def loc_match(loc, value):
     """True / False, or None for a value group this check cannot resolve. Effective policies list expanded members
-    (us-west3-locations, us-west3-b, us, nam3, ...), so any concrete location that is not ours is False."""
+    (us-west3-locations, us-west3-b, us, nam3, ...), so any concrete location that is not ours is False. A region does
+    not match a single-zone value such as in:us-central1-a-locations."""
     loc = (loc or "").strip().lower()
     value = (value or "").strip().lower()
+    if not loc or not value:
+        return False
     name = value[3:] if value.startswith("in:") else value
     if name.startswith("under:"):
         return None
-    cont = loc.split("-")[0]
-    if name in (loc, loc + "-locations") or ("-" in loc and name.startswith(loc + "-")):
+    if name in (loc, loc + "-locations"):
         return True
+    parts = loc.split("-")
+    cont = parts[0]
+    reg = "-".join(parts[:2]) if len(parts) >= 2 and re.match(r"^[a-z]+-[a-z]+\d+$", "-".join(parts[:2])) else ""
     if name.endswith("-locations"):
         group = name[:-len("-locations")]
+        if group == loc:
+            return True
+        if re.match(r"^[a-z]+-[a-z]+\d+$", group) and loc.startswith(group + "-"):
+            return True
         if group == "eu":
-            return loc == "eu" or loc in EU_REGIONS
-        if group in GROUPS.get(cont, set()) or group == loc:
+            return loc == "eu" or reg in EU_REGIONS
+        if group in GROUPS.get(cont, set()):
             return True
         if loc == "eu" and group == "europe":
             return None   # whether the EU multi-region is a member of europe-locations is not decided here
@@ -2771,26 +2828,51 @@ if managed_on("run.managed.requireInvokerIam"):
         lines.append("AUTO|run.managed.requireInvokerIam: --no-invoker-iam-check 대신 allUsers invoker 로 공개합니다.")
 
 # 4. Cloud Run ingress
-allowed, denied, allv = listed(lp("run.allowedIngress"))
-if (allowed and "all" not in allowed) or "all" in denied or allv == "DENY":
+allowed, denied, allv, ing_cond = listed_with_cond("run.allowedIngress")
+if (allowed and allv != "ALLOW" and "all" not in allowed) or "all" in denied or allv == "DENY":
     blockers.append("run.allowedIngress: Cloud Run 외부 접속(ingress=all)이 금지되어 브라우저로 대시보드에 접속할 수 없습니다 (허용: %s). "
                     "조직 관리자에게 이 프로젝트만 예외(run.allowedIngress 에 all 허용)를 요청하거나, 외부 HTTPS 부하 분산기+IAP 뒤에 "
                     "배치해야 합니다." % (", ".join(allowed) or "-"))
     guide("ingress_internal_only", blockers[-1], allowed=", ".join(allowed) or "-")
+elif ing_cond:
+    lines.append("WARN|run.allowedIngress: 조건부(CEL) 규칙이 있어 정적으로 확정할 수 없습니다. 배포 시 거부되면 run.allowedIngress 예외를 확인하세요.")
 elif readable("run.allowedIngress"):
     lines.append("OK|run.allowedIngress: 외부 접속 허용")
 
-# 5. Cloud Run VPC egress
-allowed, denied, allv = listed(lp("run.allowedVPCEgress"))
-if allowed and "private-ranges-only" not in allowed:
+# 5. Cloud Run VPC egress (handles allow-list, deny-list, allValues=ALLOW/DENY, and conditional rules)
+allowed, denied, allv, eg_cond = listed_with_cond("run.allowedVPCEgress")
+if allv == "DENY":
+    usable_eg = []
+elif allowed and allv != "ALLOW":
+    usable_eg = [v for v in ("all-traffic", "private-ranges-only") if v in allowed and v not in denied]
+else:
+    usable_eg = [v for v in ("all-traffic", "private-ranges-only") if v not in denied]
+eg_desc = (
+    "allValues=DENY" if allv == "DENY"
+    else (",".join(allowed) if (allowed and allv != "ALLOW") else ("denied:" + ",".join(denied) if denied else "-"))
+)
+if allv == "DENY" or not usable_eg:
+    blockers.append("run.allowedVPCEgress (%s): 모든 Cloud Run VPC 송신 설정이 금지되어 있습니다. 조직 관리자에게 이 프로젝트만 "
+                    "예외를 요청하세요." % eg_desc)
+    guide("vpc_egress_subnet", blockers[-1], allowed=eg_desc)
+elif "private-ranges-only" not in usable_eg:
     sets["ORGPOL_VPC_EGRESS"] = "1"
     if has_vpc:
         lines.append("AUTO|run.allowedVPCEgress=%s: VPC_NETWORK/VPC_SUBNET 으로 모든 송신을 VPC 경유(all-traffic)로 배포합니다. "
-                     "서브넷에 비공개 Google 액세스(Private Google Access)가 켜져 있어야 합니다." % ",".join(allowed))
+                     "서브넷에 비공개 Google 액세스(Private Google Access)가 켜져 있어야 합니다." % eg_desc)
     else:
         blockers.append("run.allowedVPCEgress=%s: Cloud Run 이 VPC 를 통해서만 송신해야 합니다. 비공개 Google 액세스가 켜진 서브넷을 "
-                        "지정해 다시 실행하세요: --vpc-network <네트워크> --vpc-subnet <서브넷>" % ",".join(allowed))
-        guide("vpc_egress_subnet", blockers[-1], allowed=",".join(allowed))
+                        "지정해 다시 실행하세요: --vpc-network <네트워크> --vpc-subnet <서브넷>" % eg_desc)
+        guide("vpc_egress_subnet", blockers[-1], allowed=eg_desc)
+elif "all-traffic" not in usable_eg:
+    if has_vpc and vpc_egress == "all-traffic":
+        blockers.append("run.allowedVPCEgress (%s): all-traffic 이 금지되어 있어 --vpc-egress=all-traffic 와 충돌합니다. "
+                        "--vpc-egress=private-ranges-only 로 지정하거나 조직 정책 예외를 요청하세요." % eg_desc)
+        guide("vpc_egress_subnet", blockers[-1], allowed=eg_desc)
+    else:
+        lines.append("WARN|run.allowedVPCEgress (%s): all-traffic 이 금지되어 있습니다 (private-ranges-only 만 허용)." % eg_desc)
+if eg_cond:
+    lines.append("WARN|run.allowedVPCEgress: 조건부(CEL) 규칙이 있어 정적으로 확정할 수 없습니다. 배포 시 거부되면 run.allowedVPCEgress 예외를 확인하세요.")
 
 # 6. Binary Authorization
 allowed, denied, allv = listed(lp("run.allowedBinaryAuthorizationPolicies"))
@@ -2902,7 +2984,7 @@ if has_vpc:
 
 # 11. VPC Service Controls probe: can this environment reach Cloud Storage of the project at all?
 rc, so, se = gcloud(["storage", "buckets", "list", "--project", project, "--limit", "1", "--format=value(name)"])
-if rc != 0 and re.search(r"VPC Service Controls|vpcServiceControls|SECURITY_POLICY_VIOLATED|prohibited by organization", se or "", re.I):
+if rc != 0 and re.search(r"VPC Service Controls|vpcServiceControls|SECURITY_POLICY_VIOLATED|SecurityPolicyViolated", se or "", re.I):
     blockers.append("VPC Service Controls: 이 프로젝트가 서비스 경계 안에 있고 현재 실행 환경은 경계 밖입니다. 보안 담당자에게 이 계정의 "
                     "인그레스 규칙(또는 액세스 수준) 추가를 요청하거나 경계 안의 환경에서 실행하세요.")
     sets.setdefault("VPCSC_RESTRICTED", "storage.googleapis.com")
@@ -3082,7 +3164,7 @@ PYGIT
 
 # is_vpcsc_denial FILE: true when FILE (gcloud or Cloud Build output) holds a VPC Service Controls denial.
 is_vpcsc_denial() {
-  grep -Eiq 'vpcServiceControls|VPC Service Controls|prohibited by organization|SECURITY_POLICY_VIOLATED|SecurityPolicyViolated' "$1" 2>/dev/null
+  grep -Eiq 'vpcServiceControls|VPC Service Controls|SECURITY_POLICY_VIOLATED|SecurityPolicyViolated' "$1" 2>/dev/null
 }
 
 # vpcsc_ingress_yaml MEMBER PROJECT_NUMBER SERVICE...

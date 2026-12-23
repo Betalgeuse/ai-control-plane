@@ -104,20 +104,39 @@ class TTLCache:
 
     def clear(self, prefix=None):
         with self._lock:
-            self._clear_gen += 1
             if prefix is None:
+                self._clear_gen += 1
                 self._data.clear()
                 self._key_gen.clear()
                 return
+            to_bump = set()
             for key in [k for k in self._data if isinstance(k, tuple) and k and k[0] == prefix]:
                 del self._data[key]
+                to_bump.add(key)
+            for key in self._refreshing:
+                if isinstance(key, tuple) and key and key[0] == prefix:
+                    to_bump.add(key)
+            for key, lock in self._key_locks.items():
+                if lock.locked() and isinstance(key, tuple) and key and key[0] == prefix:
+                    to_bump.add(key)
+            for key in to_bump:
+                self._bump_key_gen_locked(key)
 
     def clear_matching(self, predicate):
-        """Removes every entry whose key satisfies predicate(key)."""
+        """Removes every entry whose key satisfies predicate(key) without invalidating unrelated in-flight keys."""
         with self._lock:
-            self._clear_gen += 1
+            to_bump = set()
             for key in [k for k in self._data if predicate(k)]:
                 del self._data[key]
+                to_bump.add(key)
+            for key in self._refreshing:
+                if predicate(key):
+                    to_bump.add(key)
+            for key, lock in self._key_locks.items():
+                if lock.locked() and predicate(key):
+                    to_bump.add(key)
+            for key in to_bump:
+                self._bump_key_gen_locked(key)
 
     def _key_lock(self, key):
         with self._lock:

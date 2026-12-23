@@ -63,15 +63,18 @@ def _fw_call(fw, method, template, *, project_id=None, body=None, ok_statuses=()
     path = template
     target = None
     body = fw.confirmed(body)
+    params = fw.write_params(method)
     if project_id is not None:
         path = path.replace("{project_id}", CapsClient.quote(project_id))
         target = project_id
     rec = {"method": method, "path": template, "target": target}
     try:
-        if invalidate:
-            data, request_id = fw.client.write_ex(method, path, body)
-        else:
-            data, request_id = fw.client.write_ex(method, path, body, invalidate=False)
+        kwargs = {}
+        if params:
+            kwargs["params"] = params
+        if not invalidate:
+            kwargs["invalidate"] = False
+        data, request_id = fw.client.write_ex(method, path, body, **kwargs)
     except CapsApiError as err:
         rec.update(status=err.status, code=err.code, requestId=err.request_id)
         fw.calls.append(rec)
@@ -381,8 +384,47 @@ def _summarize_project_currencies(ctx, projects, by_pid, projects_data, policy_d
             "capped": sum(1 for p, cc, _, _ in row_meta if p["hasCap"] and p["amount"] is not None and cc == c),
         }
 
+    def _scale_models(items, factor):
+        for m in items or ():
+            if isinstance(m, dict) and _float_or_none(m.get("cost")) is not None:
+                m["cost"] = round(float(m["cost"]) * factor, 4)
+
+    def _scale_drilldown(p, from_ccy, to_ccy, rates):
+        src = str(from_ccy or "USD").strip().upper()
+        dst = str(to_ccy or src).strip().upper()
+        if src == dst:
+            p["breakdownCurrency"] = dst
+            return
+        factor = _convert_currency(1.0, src, dst, rates)
+        if factor is None:
+            p["breakdownCurrency"] = src
+            return
+        _scale_models(p.get("topModels"), factor)
+        for u in p.get("users") or ():
+            if isinstance(u, dict):
+                if _float_or_none(u.get("cost")) is not None:
+                    u["cost"] = round(float(u["cost"]) * factor, 4)
+                _scale_models(u.get("models"), factor)
+        for g in p.get("groups") or ():
+            if isinstance(g, dict):
+                if _float_or_none(g.get("spent")) is not None:
+                    g["spent"] = round(float(g["spent"]) * factor, 4)
+                _scale_models(g.get("models"), factor)
+                for gu in g.get("users") or ():
+                    if isinstance(gu, dict):
+                        if _float_or_none(gu.get("spent")) is not None:
+                            gu["spent"] = round(float(gu["spent"]) * factor, 4)
+                        if _float_or_none(gu.get("cost")) is not None:
+                            gu["cost"] = round(float(gu["cost"]) * factor, 4)
+                        _scale_models(gu.get("models"), factor)
+        ni = p.get("noIdentity")
+        if isinstance(ni, dict) and _float_or_none(ni.get("cost")) is not None:
+            ni["cost"] = round(float(ni["cost"]) * factor, 4)
+        p["breakdownCurrency"] = dst
+
     fx_converted = False
     fx_rates = None
+    breakdown_rate_map = {}
     if not multi_currency:
         total_budget = round(sum(p["amount"] for p in projects if p["hasCap"] and p["amount"] is not None), 2)
         total_spent = round(sum(p["spent"] for p in projects if p["spent"] is not None), 2)
@@ -390,10 +432,15 @@ def _summarize_project_currencies(ctx, projects, by_pid, projects_data, policy_d
         for p, cap_ccy, spent_ccy, _ in row_meta:
             if p["hasCap"] and p["spent"] == 0 and spent_ccy != cap_ccy:
                 p["spentInCapCurrency"] = 0.0
+            if spent_ccy != facts_ccy:
+                for c in (facts_ccy, spent_ccy):
+                    if c not in breakdown_rate_map:
+                        breakdown_rate_map[c] = _fx_rate_from_usd(ctx, c)
+            _scale_drilldown(p, facts_ccy, spent_ccy, breakdown_rate_map)
     else:
-        needed = active_ccys | {currency}
+        needed = active_ccys | {currency, facts_ccy}
         rate_map = {c: _fx_rate_from_usd(ctx, c) for c in sorted(needed)}
-        missing = sorted(c for c in needed if rate_map.get(c) is None)
+        missing = sorted(c for c in (active_ccys | {currency}) if rate_map.get(c) is None)
 
         def _conv_spend(p, sc, spent_usd):
             val = p["spent"]
@@ -457,6 +504,8 @@ def _summarize_project_currencies(ctx, projects, by_pid, projects_data, policy_d
             if need_fx_util and p["state"] in ("active", "warning"):
                 p["state"] = "warning" if (p["utilizationPct"] is not None and
                                            p["utilizationPct"] >= WARNING_THRESHOLD_PCT) else "active"
+        for p, _cap_ccy, spent_ccy, _ in row_meta:
+            _scale_drilldown(p, facts_ccy, spent_ccy, rate_map)
 
     summary_extra = {
         "totalBudget": total_budget,
@@ -584,7 +633,7 @@ TREND_TOP_SERIES = 12
 NO_IDENTITY_KEY = "(no identity)"   # calls whose logs name no caller, for example with an API key
 
 
-def _fact_day(item, zone):
+def _fact_day(item, zone, *, granularity="hour"):
     raw = item.get("bucket_start") or item.get("date") or item.get("day")
     if not isinstance(raw, str) or not raw.strip():
         return None
@@ -597,10 +646,12 @@ def _fact_day(item, zone):
     ts = parse_rfc3339(text)
     if ts is None:
         return None
+    if granularity == "day":
+        return ts.astimezone(dt.timezone.utc).date()
     return ts.astimezone(zone).date()
 
 
-def _build_governance_trends(facts_rows, start_date, end_date, zone, project_rows=None):
+def _build_governance_trends(facts_rows, start_date, end_date, zone, project_rows=None, *, granularity="hour"):
     """Builds dense daily time-series grouped simultaneously by project, user and model from already-fetched
     /v1/usage/facts rows (0 extra upstream RPCs)."""
     days = []
@@ -630,7 +681,7 @@ def _build_governance_trends(facts_rows, start_date, end_date, zone, project_row
     for item in facts_rows or ():
         if not isinstance(item, dict):
             continue
-        day = _fact_day(item, zone)
+        day = _fact_day(item, zone, granularity=granularity)
         if day is None or day not in idx_by_day:
             continue
         bi = idx_by_day[day]
@@ -771,7 +822,7 @@ def project_caps(ctx):
         _, start_date, end_date = caps_governance._resolve_history_dates(params, today)  # pylint: disable=protected-access
     else:
         start_date, end_date = today.replace(day=1), today
-    start_iso, end_iso = caps_usage.utc_day_window(start_date, end_date, zone)
+    facts_rng = timeutil.DateRange(start_date, end_date, "day", tz_name)
 
     def _iam_disc_safe():
         try:
@@ -784,18 +835,14 @@ def project_caps(ctx):
         "policy": lambda: client.get(POLICY_PATH, fresh=fresh),
         "health": lambda: client.get(HEALTH_PATH, fresh=fresh),
         "groups": lambda: client.get_all(GROUPS_PATH, {"limit": 500}, max_pages=5, fresh=fresh),
-        "facts": lambda: client.get_all(
-            caps_usage.FACTS_PATH,
-            {
-                "start_time": start_iso,
-                "end_time": end_iso,
-                "granularity": "day",
-                "group_by": "user,project,model",
-                "include": "none",
-                "limit": 1000,
-            },
-            max_pages=10,
+        "facts": lambda: caps_usage.facts(
+            ctx,
+            facts_rng,
+            "user,project,model",
             fresh=fresh,
+            max_pages=10,
+            project=None,
+            warn_not_found=False,
         ),
         "iam_disc": _iam_disc_safe,
     })
@@ -856,15 +903,15 @@ def project_caps(ctx):
     facts_rows = []
     facts_has_data_key = False
     facts_resp_ccy = None
+    facts_gran = "hour"
     ok_f, f_res = outcomes.get("facts", (False, None))
-    if ok_f and isinstance(getattr(f_res, "data", None), dict):
-        raw_fc = f_res.data.get("currency")
-        if isinstance(raw_fc, str) and raw_fc.strip():
-            facts_resp_ccy = raw_fc.strip().upper()
-        if "data" in f_res.data:
-            facts_has_data_key = True
-            caps_governance._note(ctx, caps_usage.FACTS_PATH, f_res)  # pylint: disable=protected-access
-            facts_rows = [r for r in (f_res.data.get("data") or ()) if isinstance(r, dict)]
+    if ok_f and isinstance(f_res, dict):
+        facts_resp_ccy = f_res.get("currency")
+        facts_has_data_key = bool(f_res.get("hasData"))
+        facts_gran = f_res.get("granularity") or "hour"
+        facts_rows = [item for _, item in (f_res.get("rows") or ()) if isinstance(item, dict)]
+    else:
+        ok_f = False
 
     hub_project = str(health_data.get("hub_project") or getattr(ctx, "project", "") or "").strip().lower()
 
@@ -952,7 +999,8 @@ def project_caps(ctx):
     currency, currency_summary = _summarize_project_currencies(
         ctx, projects, by_pid, projects_data, policy_data, has_custom, facts_currency=facts_resp_ccy,
     )
-    trends = _build_governance_trends(facts_rows, start_date, end_date, zone, project_rows=projects)
+    trends = _build_governance_trends(facts_rows, start_date, end_date, zone, project_rows=projects,
+                                      granularity=facts_gran)
 
     summary = {
         "total": len(projects),
@@ -1010,7 +1058,10 @@ def save_project_cap(ctx):
     accounts = body.get("serviceAccounts")
     if accounts is not None and accounts not in ("block", "exempt"):
         raise ApiError("bad_request", "Field 'serviceAccounts' must be 'block' or 'exempt'.")
-    if caps_identity.PROJECT_ACCOUNTS in caps_identity.features(ctx)["capabilities"]:
+    feats = caps_identity.features(ctx)
+    if not feats["known"] and accounts == "exempt":
+        raise ApiError("unavailable", "The Caps API is unavailable, so the change was not applied. Try again later.")
+    if caps_identity.PROJECT_ACCOUNTS in feats["capabilities"]:
         if accounts is None and action == "hard_cap":
             raise ApiError("bad_request", "Choose whether the cap also stops the service accounts of the project.")
         if accounts is not None:
@@ -1019,7 +1070,6 @@ def save_project_cap(ctx):
         raise ApiError("caps_upgrade_required", caps_identity.UPGRADE_MESSAGE)
 
     impact = None
-    feats = caps_identity.features(ctx)
     if not dry_run and (not feats["known"] or caps_identity.POLICY_PREVIEW in feats["capabilities"]):
         from . import caps_budgets, caps_policy
         try:

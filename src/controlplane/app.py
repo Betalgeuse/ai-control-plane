@@ -40,8 +40,38 @@ LOG = logging.getLogger("controlplane.app")
 
 WEB_ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "web"))
 RANGE_PARAMS = {"start", "end", "granularity"}
-# GET ?refresh=1 on a route with refreshable=True drops its cached entry first (the page's Refresh button).
+# GET ?refresh=1 / ?fresh=1 on a route with refreshable=True drops its cached entry first (the page's Refresh button).
 REFRESH_PARAM = "refresh"
+REFRESH_PARAMS = frozenset(("refresh", "fresh"))
+_DEFAULT_CACHE_PARAMS = frozenset(("project",))
+# Per-route query parameter allowlist for route cache keys so arbitrary query strings cannot bust caches or bloat
+# durable route snapshots (aux/rs_*.json).
+ROUTE_CACHE_PARAMS = {
+    "/api/v1/models/detail": frozenset(("project", "model")),
+    "/api/v1/agent-platform/gateway": frozenset(("project", "limit")),
+    "/api/v1/agent-platform/gateways/traffic": frozenset(("project", "gateway")),
+    "/api/v1/agent-platform/agent": frozenset(("project", "region", "engine")),
+    "/api/v1/agent-platform/agent/telemetry": frozenset(("project", "region", "engine")),
+    "/api/v1/agent-platform/agent/models": frozenset(("project", "region", "engine")),
+    "/api/v1/agent-platform/agent/revisions": frozenset(("project", "region", "engine")),
+    "/api/v1/agent-platform/agent/traces": frozenset(("project", "region", "engine", "limit", "filter", "pageToken", "cursor")),
+    "/api/v1/agent-platform/agent/trace": frozenset(("project", "region", "engine", "trace")),
+    "/api/v1/agent-platform/agent/topology": frozenset(("project", "region", "engine")),
+    "/api/v1/agent-platform/agent/evaluation": frozenset(("project", "region", "engine")),
+    "/api/v1/model-armor/events": frozenset(("project", "verdict", "filter", "limit", "email")),
+    "/api/v1/gemini-enterprise/file-uploads": frozenset(("project", "limit")),
+    "/api/v1/users/detail": frozenset(("project", "uid", "email", "part")),
+    "/api/v1/governance/antigravity/usage": frozenset(("project", "start", "end", "month", "days")),
+    "/api/v1/governance/antigravity/billing-report": frozenset(("project", "month")),
+    "/api/v1/governance/antigravity/groups": frozenset(("project", "start", "end", "month", "days")),
+    "/api/v1/governance/antigravity/project-caps": frozenset(("project", "start", "end", "month", "days")),
+    "/api/v1/governance/antigravity/wtu": frozenset(("project", "as_of", "tz")),
+    "/api/v1/governance/audit-log": frozenset(("project", "limit")),
+    "/api/v1/finops/pricing": frozenset(("project", "currency")),
+    "/api/v1/chargeback/summary": frozenset(("project", "month")),
+    "/api/v1/chargeback/report": frozenset(("project", "month", "level", "unitId")),
+    "/api/v1/telemetry/connectors/data": frozenset(("project", "id", "limit")),
+}
 # Slow first-paint pages (5-13 s cold): a cold instance answers them from the durable last-good snapshot at once and
 # refreshes in the background (services/route_snapshots.py). Purged on every caps write and settings change.
 SNAPSHOT_ROUTES = frozenset((
@@ -128,7 +158,7 @@ _route("GET", "/api/v1/agent-platform/gateways", agent_gateway.inventory, module
 _route("GET", "/api/v1/agent-platform/gateways/traffic", agent_gateway.traffic, module="agent_gateway", range=True,
        cache=True)
 _route("GET", "/api/v1/agent-platform/gateways/operation", agent_gateway.operation, module="agent_gateway",
-       mask=False)
+       admin_read=True, mask=False)
 _route("POST", "/api/v1/agent-platform/gateways", agent_gateway.create, module="agent_gateway", admin=True,
        rate="governance", mask=False)
 _route("POST", "/api/v1/agent-platform/gateways/update", agent_gateway.update, module="agent_gateway", admin=True,
@@ -176,7 +206,7 @@ _route("POST", "/api/v1/users/access-action", users.access_action, module="users
 # answers 503 caps_api_not_configured with a remediation message (caps_governance.require).
 _CAPS = caps_governance.require
 _route("GET", "/api/v1/governance/antigravity/status", _CAPS(caps_governance.status), module="antigravity", cache=True,
-       ttl=60, snapshot=True)
+       ttl=60, snapshot=True, refreshable=True, viewer_view=caps_governance.status_viewer_view)
 _route("GET", "/api/v1/governance/antigravity/usage", _CAPS(caps_governance.historical_usage), module="antigravity",
        cache=True, ttl=120)
 _route("GET", "/api/v1/governance/antigravity/billing-report", _CAPS(caps_chargeback.governance_billing_report),
@@ -200,7 +230,7 @@ _route("POST", "/api/v1/governance/antigravity/exceptions/delete", _CAPS(caps_go
        module="antigravity", admin=True, rate="governance")
 # Priority-based group governance (Caps API v1.4.9+ native groups with local fallback) and bulk user actions.
 _route("GET", "/api/v1/governance/antigravity/iam-groups", _CAPS(caps_groups.discover_iam_groups), module="antigravity",
-       cache=True, ttl=120)
+       admin_read=True, cache=True, ttl=120)
 _route("GET", "/api/v1/governance/antigravity/caps-onboarding", _CAPS(caps_governance.caps_onboarding_plan),
        module="antigravity", admin_read=True)
 _route("POST", "/api/v1/governance/antigravity/caps-onboarding/apply", _CAPS(caps_governance.caps_onboarding_apply),
@@ -208,7 +238,7 @@ _route("POST", "/api/v1/governance/antigravity/caps-onboarding/apply", _CAPS(cap
 _route("POST", "/api/v1/governance/antigravity/vertex-logging/enable", _CAPS(caps_governance.enable_vertex_logging),
        module="antigravity", admin=True, rate="governance", mask=False)
 _route("GET", "/api/v1/governance/antigravity/groups", _CAPS(caps_groups.list_groups), module="antigravity",
-       cache=True, ttl=60)
+       cache=True, ttl=60, viewer_view=caps_groups.groups_viewer_view)
 _route("POST", "/api/v1/governance/antigravity/groups", _CAPS(caps_groups.save_group), module="antigravity",
        admin=True, rate="governance")
 _route("POST", "/api/v1/governance/antigravity/groups/delete", _CAPS(caps_groups.delete_group), module="antigravity",
@@ -273,8 +303,8 @@ _route("POST", "/api/v1/governance/antigravity/cap-requests/cancel", _CAPS(caps_
 _route("GET", "/api/v1/governance/antigravity/enforcement", _CAPS(caps_governance.enforcement_status),
        module="antigravity", mask={"nulls": ("budget", "etag")}, cache=True, ttl=60,
        viewer_view=caps_governance.enforcement_viewer_view)
-_route("GET", "/api/v1/governance/audit-log", _CAPS(caps_governance.audit_log), module="antigravity", cache=True,
-       ttl=30)
+_route("GET", "/api/v1/governance/audit-log", _CAPS(caps_governance.audit_log), module="antigravity",
+       admin_read=True, cache=True, ttl=30, viewer_view=caps_governance.audit_log_viewer_view)
 _route("GET", "/api/v1/governance/antigravity/agent-activity", agent_activity.summary, module="antigravity", range=True,
        cache=True)
 _route("GET", "/api/v1/finops/summary", finops.summary, module="finops", range=True, cache=True,
@@ -307,7 +337,8 @@ _route("GET", "/api/v1/chargeback/report", chargeback.report, module="chargeback
 _route("POST", "/api/v1/chargeback/close", chargeback.close, module="chargeback", admin=True, rate="governance")
 # Monthly budgets of organization units and projects (5,000 budgets are about 850 KB) and the project caps of
 # hard-capped projects (Caps API /v1/caps/projects). Only administrators read the project cap details.
-_route("GET", "/api/v1/budgets", _CAPS(caps_budgets.get_budgets), module="chargeback", cache=True, ttl=60)
+_route("GET", "/api/v1/budgets", _CAPS(caps_budgets.get_budgets), module="chargeback", cache=True, ttl=60,
+       viewer_view=caps_budgets.budgets_viewer_view)
 _route("POST", "/api/v1/budgets", _CAPS(caps_budgets.save_budgets), module="chargeback", admin=True,
        rate="governance", max_body=2 * 1024 * 1024)
 _route("GET", "/api/v1/budgets/spend-caps", _CAPS(caps_budgets.get_spend_caps), module="chargeback", admin_read=True)
@@ -317,7 +348,7 @@ _route("POST", "/api/v1/budgets/spend-caps/lift", _CAPS(caps_budgets.lift_spend_
        rate="governance")
 # Scope picker: projects, folders and organizations the service identity can see (administrators).
 _route("GET", "/api/v1/scope/candidates", scope.candidates, admin_read=True)
-_route("GET", "/api/v1/telemetry/discover", telemetry.discover, module="telemetry")
+_route("GET", "/api/v1/telemetry/discover", telemetry.discover, module="telemetry", admin_read=True)
 _route("GET", "/api/v1/telemetry/connectors", telemetry.list_connectors, module="telemetry", cache=True, ttl=60)
 _route("POST", "/api/v1/telemetry/connectors", telemetry.save_connector, module="telemetry", admin=True)
 _route("POST", "/api/v1/telemetry/connectors/delete", telemetry.delete_connector, module="telemetry", admin=True)
@@ -327,7 +358,8 @@ _route("POST", "/api/v1/telemetry/profiles/refresh", telemetry.refresh_profiles,
 _route("POST", "/api/v1/telemetry/groups/dashboard", telemetry.group_dashboard, module="telemetry", admin=True)
 # Log Router -> BigQuery routes with cost controls (sampling, severity, exclusions, retention, daily budgets).
 _route("POST", "/api/v1/telemetry/sinks", telemetry_routing.legacy_create_sink, module="telemetry", admin=True)
-_route("GET", "/api/v1/telemetry/routing", telemetry_routing.get_routing, module="telemetry", cache=True, ttl=30)
+_route("GET", "/api/v1/telemetry/routing", telemetry_routing.get_routing, module="telemetry",
+       admin_read=True, cache=True, ttl=30)
 _route("POST", "/api/v1/telemetry/routing/estimate", telemetry_routing.estimate_route, module="telemetry", admin=True)
 _route("POST", "/api/v1/telemetry/routing/routes", telemetry_routing.save_route, module="telemetry", admin=True,
        rate="governance")
@@ -412,13 +444,30 @@ def _unaffected_by_governance(key):
     return False
 
 
-def _cache_key(path, params, rng, version):
+def _cache_key(path, params, rng, version, allowed_params=None):
     # Preserve start/end/granularity in `rest` for routes that parse custom date ranges without `range=True`
-    # (e.g. /api/v1/governance/antigravity/usage and /api/v1/governance/antigravity/project-caps).
-    skip = (RANGE_PARAMS | {REFRESH_PARAM}) if rng else {REFRESH_PARAM}
-    rest = tuple(sorted((k, v) for k, v in params.items() if k not in skip))
+    # (e.g. /api/v1/governance/antigravity/usage and /api/v1/governance/antigravity/project-caps), while restricting
+    # keys to the route's allowlist so arbitrary query params cannot bust the cache.
+    allowed = allowed_params if allowed_params is not None else ROUTE_CACHE_PARAMS.get(path, _DEFAULT_CACHE_PARAMS)
+    skip = (RANGE_PARAMS | REFRESH_PARAMS) if rng else REFRESH_PARAMS
+    rest = tuple(sorted((k, v) for k, v in (params or {}).items() if k not in skip and k in allowed))
     window = (rng.start.isoformat(), rng.end.isoformat(), rng.granularity, rng.tz_name) if rng else None
     return ("route", path, window, rest, version)
+
+
+def _is_canonical_snapshot_request(key, rng, settings):
+    """True only for canonical default-parameter requests so custom filters/dates never bloat GCS aux/rs_* docs."""
+    rest = key[3] if len(key) > 3 else ()
+    for k, v in rest:
+        if k == "project" and str(v or "").strip().lower() in ("", "all"):
+            continue
+        return False
+    if rng is not None:
+        default_days = int(((settings or {}).get("workspace") or {}).get("default_range_days") or 14)
+        today = timeutil.today_in(rng.tz_name)
+        if rng.granularity != "day" or rng.days != default_days or rng.end != today:
+            return False
+    return True
 
 
 class ControlPlaneHandler(BaseHandler):
@@ -511,8 +560,16 @@ class ControlPlaneHandler(BaseHandler):
             if opts.get("cache") and method == "GET":
                 ttl = opts.get("ttl") or int(settings["server"].get("cache_ttl_seconds") or 0)
                 key = _cache_key(path, params, rng, version)
-                refresh_requested = str(params.get(REFRESH_PARAM) or "").lower() in ("1", "true")
-                if opts.get("refreshable") and refresh_requested:
+                wants_refresh = any(str(params.get(p) or "").lower() in ("1", "true", "yes") for p in REFRESH_PARAMS)
+                refresh_requested = False
+                if opts.get("refreshable") and wants_refresh:
+                    if not identity.is_admin:
+                        app.limiter.check(identity.rate_key, "refresh")
+                        if guest:
+                            app.limiter.check("guest:all", "refresh")
+                    else:
+                        app.limiter.check(identity.rate_key, "refresh")
+                    refresh_requested = True
                     app.cache.delete(key)
 
                 def compute():
@@ -520,10 +577,12 @@ class ControlPlaneHandler(BaseHandler):
                     return {"data": value, "warnings": list(ctx.warnings), "sources": sorted(ctx.sources),
                             "generatedAt": now_iso()}
                 cacheable = lambda r: not any(w["code"] in svc_base.TRANSIENT_CODES for w in r["warnings"])
-                # Slow first-paint routes keep a durable last-good snapshot (snapshot=True, SNAPSHOT_ROUTES).
-                snap_name = opts.get("snapshot") or path in SNAPSHOT_ROUTES
+                # Slow first-paint routes keep a durable last-good snapshot (snapshot=True, SNAPSHOT_ROUTES),
+                # written only for canonical default-parameter requests so custom queries never bloat GCS.
+                snap_name = bool(opts.get("snapshot") or path in SNAPSHOT_ROUTES)
+                snap_canonical = snap_name and _is_canonical_snapshot_request(key, rng, settings)
                 result = None
-                if snap_name and not refresh_requested and not app.cache.has_any(key):
+                if snap_canonical and not refresh_requested and not app.cache.has_any(key):
                     # Cold instance: answer with the last good result saved by any instance, refresh behind it.
                     result = route_snapshots.load(app, key)
                     if result is not None:
@@ -531,11 +590,12 @@ class ControlPlaneHandler(BaseHandler):
                         route_snapshots.refresh_async(app, key, ttl, compute, cacheable)
                 if result is None:
                     snap_gen = route_snapshots.generation()
+                    snap_shared_gen = route_snapshots.shared_generation(app) if snap_canonical else None
                     result, cached = app.cache.get_or_compute(key, ttl, compute, cacheable=cacheable)
                     if snap_name:
                         route_snapshots.mark_seen(key)
-                    if snap_name and not cached and cacheable(result):
-                        route_snapshots.save_async(app, key, result, snap_gen)
+                    if snap_canonical and not cached and cacheable(result):
+                        route_snapshots.save_async(app, key, result, snap_gen, shared_gen=snap_shared_gen)
                 data, warnings, sources, generated = (result["data"], result["warnings"], result["sources"],
                                                       result["generatedAt"])
             else:
@@ -543,6 +603,9 @@ class ControlPlaneHandler(BaseHandler):
                 if isinstance(out, tuple):
                     out, extra_headers = out
                 data, warnings, sources = out, ctx.warnings, sorted(ctx.sources)
+        except caps_client.CapsApiError as err:
+            LOG.warning("unhandled caps api error path=%s status=%s code=%s", path, err.status, err.code)
+            raise caps_client.api_error_for(err, saving=(method == "POST")) from err
         except GcpError as err:
             LOG.warning("unhandled upstream error path=%s kind=%s", path, err.kind)
             if err.kind == "credentials":
@@ -554,8 +617,18 @@ class ControlPlaneHandler(BaseHandler):
         if identity.role != "admin":
             # The billing account ID is an administrator detail (bootstrap, settings view). The standard billing export
             # table is named after it, and that name is part of the source labels and warnings of every cost answer.
+            # Also redact legacy IAM deny policy IDs from cached enforcement warnings.
             sources = [mask_billing_ids(s) for s in sources]
-            warnings = [{k: mask_billing_ids(v) for k, v in w.items()} if isinstance(w, dict) else w for w in warnings]
+            redacted_warnings = []
+            for w in warnings:
+                if isinstance(w, dict):
+                    item = {k: mask_billing_ids(v) for k, v in w.items()}
+                    if item.get("source") == caps_governance.LEGACY_DENY_SOURCE:
+                        item["message"] = caps_governance.redact_legacy_deny_warning(item.get("message"))
+                    redacted_warnings.append(item)
+                else:
+                    redacted_warnings.append(w)
+            warnings = redacted_warnings
         mask = opts.get("mask")
         if mask is not False and identity.role != "admin" and \
                 (guest or settings["security"].get("mask_pii_for_viewers", False)):
@@ -580,7 +653,11 @@ class ControlPlaneHandler(BaseHandler):
             return self._handle_bridge(path, query)
         canonical = app.auth.canonical_host() if app.auth is not None else None
         if canonical and (self.headers.get("Host") or "").strip().lower() != canonical:
-            self.send_redirect(app.auth.public_base_url + path + ("?" + query if query else ""))
+            safe_path = path if path.startswith("/") else "/" + path
+            if safe_path.startswith("//"):
+                safe_path = "/" + safe_path.lstrip("/")
+            base_url = (app.auth.public_base_url or "").rstrip("/")
+            self.send_redirect(base_url + safe_path + ("?" + query if query else ""))
             return True
         app.settings.maybe_reload()
         settings, _ = app.settings.snapshot()

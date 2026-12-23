@@ -8,9 +8,9 @@ import os
 import time
 
 from .. import __version__, config, timeutil
-from ..auth import CURRENT_PASSWORD_INCORRECT
+from ..auth import CURRENT_PASSWORD_INCORRECT, is_approved
 from ..gcp import GcpError
-from ..httpkit import ApiError, issue_csrf_token
+from ..httpkit import ApiError, csrf_cookie_name, issue_csrf_token, now_iso
 from ..security import GUEST_MODE, admin_guard, is_admin_email, mask_billing_ids, mask_for_viewer, resolve_auth_mode
 from .base import AUDIT_DATA_ACCESS, describe_error, discovery_host
 from . import analyst, iap_access, pricing_sync, telemetry_routing
@@ -96,7 +96,8 @@ def bootstrap(ctx, handler):
                      "location": s["ai_engine"]["location"]},
         "session": session,
         "persistence": {"backend": persistence["backend"], "durable": persistence["durable"]},
-        "deployment": {"service": os.environ.get("K_SERVICE", ""), "revision": os.environ.get("K_REVISION", ""),
+        "deployment": {"service": os.environ.get("K_SERVICE", "") if ctx.identity.is_admin else "",
+                       "revision": os.environ.get("K_REVISION", "") if ctx.identity.is_admin else "",
                        "region": ""},
         # Caps, rules, blocks and Antigravity usage come from the Caps API, which the control plane requires; the
         # bootstrap reads only the last health probe (GET /api/v1/health probes it), never the network.
@@ -122,13 +123,24 @@ def _caps_status(ctx, probe=True, fresh=False, status=None, admin=None):
 
 
 def health_viewer_view(payload):
-    """Strips admin-only Caps API deployment identifiers from GET /api/v1/health for viewer callers."""
+    """Strips admin-only identifiers, diagnostic details and deployment metadata from GET /api/v1/health for viewers."""
     if not isinstance(payload, dict):
         return payload
     out = dict(payload)
     caps = out.get("capsApi")
     if isinstance(caps, dict):
         out["capsApi"] = {key: caps.get(key) for key in _CAPS_STATUS_BASE_KEYS}
+    checks = out.get("checks")
+    if isinstance(checks, list):
+        out["checks"] = [
+            {k: (None if k == "detail" else v) for k, v in item.items()}
+            if isinstance(item, dict) else item
+            for item in checks
+        ]
+    if "vertexLogging" in out:
+        out["vertexLogging"] = None
+    if "deployment" in out:
+        out["deployment"] = None
     return out
 
 
@@ -214,8 +226,17 @@ def password_login(ctx, handler):
         raise
     if throttle is not None and account:
         throttle.success(account, client)
+    csrf_prefix = csrf_cookie_name(handler.is_https) + "="
+    csrf_token = None
+    for c in cookies:
+        if isinstance(c, str) and c.startswith(csrf_prefix):
+            csrf_token = c[len(csrf_prefix):].split(";", 1)[0]
+            break
+    if not csrf_token:
+        csrf_token, csrf_cookie = issue_csrf_token(handler.headers, handler.is_https, rotate=True)
+        cookies = list(cookies) + [csrf_cookie]
     return {"user": user, "mustChangePassword": bool(user.get("mustChangePassword")),
-            "redirect": redirect_to}, [("Set-Cookie", c) for c in cookies]
+            "redirect": redirect_to, "csrfToken": csrf_token}, [("Set-Cookie", c) for c in cookies]
 
 
 def _retire_initial_admin_secret(ctx):
@@ -589,12 +610,57 @@ def settings_get(ctx):
     return settings_payload(ctx)
 
 
+def _sync_removed_admins(ctx, before_settings, after_settings):
+    """When security.admins / allowed_users change via /settings or /reset, demotes or removes email accounts that
+    lost admin privileges from auth['accounts'] and records a revocation timestamp so sessions end immediately."""
+    before_sec = (before_settings or {}).get("security") or {}
+    after_sec = (after_settings or {}).get("security") or {}
+    before_admins = list(before_sec.get("admins") or [])
+    after_admins = list(after_sec.get("admins") or [])
+    before_allowed = list(before_sec.get("allowed_users") or [])
+    after_allowed = list(after_sec.get("allowed_users") or [])
+    if before_admins == after_admins and before_allowed == after_allowed:
+        return
+    when = now_iso()
+    now_ms = int(time.time() * 1000)
+
+    def apply(auth):
+        accts = auth.setdefault("accounts", {})
+        revoked = auth.setdefault("revoked", {})
+        candidates = {str(a).strip().lower() for a in before_admins if isinstance(a, str) and "@" in a and "*" not in a}
+        candidates |= {k for k in accts if isinstance(k, str) and "@" in k and k != "admin"}
+        for email in sorted(candidates):
+            meta = accts.get(email)
+            was_admin = is_admin_email(email, before_admins) or (isinstance(meta, dict) and meta.get("role") == "admin")
+            now_admin = is_admin_email(email, after_admins)
+            if was_admin and not now_admin:
+                prev_rev = int(revoked.get(email, 0))
+                revoked[email] = max(now_ms, prev_rev + 1)
+                if isinstance(meta, dict):
+                    if is_approved(email, after_settings):
+                        cur = dict(meta)
+                        cur["role"] = "viewer"
+                        cur["updatedAt"] = when
+                        accts[email] = cur
+                    else:
+                        accts.pop(email, None)
+            elif isinstance(meta, dict) and not now_admin and not is_approved(email, after_settings):
+                prev_rev = int(revoked.get(email, 0))
+                revoked[email] = max(now_ms, prev_rev + 1)
+                accts.pop(email, None)
+
+    ctx.app.settings.mutate_auth(apply, ctx.identity.email)
+
+
 def settings_post(ctx):
     section = ctx.body.get("section")
     values = ctx.body.get("values")
     if section == "governance" and isinstance(values, dict) and _caps_mode(ctx):
         _caps_policy_first(ctx, values)
+    before_settings = ctx.app.settings.snapshot()[0] if section == "security" else None
     ctx.app.settings.update_section(section, values, ctx.identity.email, check=admin_guard(ctx.identity))
+    if section == "security":
+        _sync_removed_admins(ctx, before_settings, ctx.app.settings.snapshot()[0])
     ctx.app.on_settings_changed()
     LOG.info("settings updated section=%s", section if section in config.EDITABLE_SECTIONS else "invalid")
     out = settings_payload(ctx)
@@ -664,15 +730,18 @@ def _policy_target(ctx, values=None, reset_keys=None):
 
 
 def settings_reset(ctx):
+    section = ctx.body.get("section")
     keys = ctx.body.get("keys")
-    if ctx.body.get("section") == "governance" and _caps_mode(ctx):
+    if section == "governance" and _caps_mode(ctx):
         _caps_policy_first(ctx, reset_keys=keys if isinstance(keys, list) and keys else None)
-    ctx.app.settings.reset(ctx.body.get("section"), ctx.body.get("keys"), ctx.identity.email,
-                           check=admin_guard(ctx.identity))
+    before_settings = ctx.app.settings.snapshot()[0] if section in ("security", None) else None
+    ctx.app.settings.reset(section, keys, ctx.identity.email, check=admin_guard(ctx.identity))
+    if section in ("security", None):
+        _sync_removed_admins(ctx, before_settings, ctx.app.settings.snapshot()[0])
     ctx.app.on_settings_changed()
     out = settings_payload(ctx)
     keys = ctx.body.get("keys")
-    if ctx.body.get("section") == "governance":
+    if section == "governance":
         _apply_policy_change(ctx, keys if isinstance(keys, list) and keys else ["enforcement_mode"], out)
     return out
 

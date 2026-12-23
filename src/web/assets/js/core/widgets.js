@@ -183,6 +183,12 @@ export function widgetBoard({ page, signal, navigate, prominent = false, hideWhe
   };
   const update = (id, patch) => persist(st.widgets.map((x) => (x.id === id ? { ...x, ...patch } : x)));
   const remove = (id) => persist(st.widgets.filter((x) => x.id !== id), t('Widget removed'));
+  const escapeSelector = (v) => {
+    const str = String(v);
+    return typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+      ? CSS.escape(str)
+      : str.replace(/["\\]/g, '\\$&');
+  };
   const move = (id, to, keepFocus) => {
     const from = st.widgets.findIndex((x) => x.id === id);
     if (from < 0 || to < 0 || to >= st.widgets.length || to === from) return;
@@ -190,7 +196,7 @@ export function widgetBoard({ page, signal, navigate, prominent = false, hideWhe
     const [item] = next.splice(from, 1);
     next.splice(to, 0, item);
     persist(next, t('Moved to position {n} of {total}', { n: to + 1, total: next.length }));
-    if (keepFocus) requestAnimationFrame(() => { const el = root.querySelector(`[data-id="${id}"] .wb-handle`); if (el) el.focus(); });
+    if (keepFocus) requestAnimationFrame(() => { const el = root.querySelector(`[data-id="${escapeSelector(id)}"] .wb-handle`); if (el) el.focus(); });
   };
 
   const openMenu = (anchor, w, index) => {
