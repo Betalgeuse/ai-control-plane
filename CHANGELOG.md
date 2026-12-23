@@ -2,6 +2,20 @@
 
 All notable changes to AI Control Plane are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## 2.11.2 — 2026-12-23
+
+Enterprise landing-zone CISO/AppSec security, Cloud Run Invoker IAM (`run.managed.requireInvokerIam`), full CMEK (`--kms-key auto`), isolated build bucket, and zero-tombstone teardown hardening. Targets Caps API 1.10.2.
+
+### Fixed & Hardened
+
+- **Cloud Run Invoker IAM (`run.managed.requireInvokerIam`) end-to-end**: `CapsClient` automatically mints and caches Google OIDC ID tokens (`X-Serverless-Authorization`) under `CAPS_API_INVOKER_IAM=auto|true|false` (both proactive on Cloud Run and reactive retry on edge 401/403). `scripts/deploy.sh` and Terraform automatically grant `roles/run.invoker` to `ai-control-plane-sa` on the Caps API service (`grant_caps_api_invoker`), set `CLOUD_RUN_INVOKER_IAM=true|false`, align `ai-control-plane-maintenance` Cloud Scheduler OIDC audience to the root Cloud Run URL, and `security.py` accepts `SIGNATURE_REMOVED_BY_GOOGLE` fail-closed only when both `K_SERVICE` and `CLOUD_RUN_INVOKER_IAM=true` are active.
+- **CISO / AppSec / RBAC / Privacy**: Enforced `analyst.allow_viewers=false` strictly even when `mask_pii_for_viewers=false`, unconditionally masked raw content and client IPs for non-admins, replaced static `UID_SALT` with deployment-keyed HMAC-SHA256 (`set_uid_secret`) while ignoring caller `email=` hints for non-admins, hardened AI Analyst for non-admins (billing ID masking, billing table exclusion, stripping forged `role:"model"` turns, blocking `GENERATE_ARRAY`/`CROSS JOIN` DoS), tightened viewer redaction across `overview`, `status`, `usage`, `wtu`, `gateways`, `dev-tools`, `VIEWER_HIDDEN_KEYS`, and `health?refresh=1`, added `TRUST_PROXY_HOPS`/`TRUST_PROXY_HTTPS`, PBKDF2 timing parity for initial `admin` sign-in, CSRF rotation on `change_password()` (synced with `settings.js`), JSON `send_error()`, CSV formula neutralization for leading whitespace/newlines/`|` in `dom.js`, pinned HTTPS in `budget_alerts.py`, and dict-key scrubbing in `mask_for_viewer`.
+- **Full CMEK, Isolated Build Bucket & Zero-Tombstone Teardown**: Added `--kms-key auto|KEY` and `--dataset-kms-key` (`ensure_cmek` + Scheduler CMEK + Terraform `manage_kms_iam`) covering all CMEK-enforced services; moved Cloud Build staging to an isolated `${PROJECT_ID}-${SERVICE_NAME}-build` bucket (removing `BUILD_SA` `objectAdmin` from `SETTINGS_BUCKET`); added 50-version GCS lifecycle; upgraded org-policy CEL preflight to v2 `gcloud org-policies` and automatic `--ingress` adaptation; fixed `teardown.sh` to use `gcloud resource-manager folders`, remove conditional bindings (`--all`), and refuse SA deletion on unverified bindings (zero `deleted:serviceAccount:` tombstones).
+
+### Tests
+
+- Added `tests/unit/test_v2112_enterprise_sec.py` and `tests/unit/test_v2112_iac_cmek_teardown.py` (42 new security, Invoker IAM, CMEK, and teardown regression tests); verified live on blank GCP hub/spoke with real Headless Chrome 159 CDP (7/7 routes, 0 console/page/5xx/Cloud Run ERROR logs) and zero-tombstone Gate-6 teardown.
+
 ## 2.11.1 — 2026-12-23
 
 Production security, Caps API integration, multi-currency FinOps, real-browser UI, and IaC/ops hardening. Targets Caps API 1.10.1.

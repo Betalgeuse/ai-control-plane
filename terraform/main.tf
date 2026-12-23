@@ -134,7 +134,7 @@ locals {
     "cloudbilling.googleapis.com",
     "serviceusage.googleapis.com",
     "secretmanager.googleapis.com",
-  ], var.enable_iap ? ["iap.googleapis.com"] : [], var.vpc_network != "" ? ["compute.googleapis.com"] : [], local.optional_apis)
+  ], var.enable_iap ? ["iap.googleapis.com"] : [], var.vpc_network != "" ? ["compute.googleapis.com"] : [], (var.kms_key_name != "" && startswith(var.kms_key_name, "projects/${var.project_id}/")) ? ["cloudkms.googleapis.com"] : [], local.optional_apis)
 
   # Project IAM Admin is opt-in (var.grant_project_iam_admin, default false; the same default as scripts/deploy.sh,
   # GRANT_PROJECT_IAM_ADMIN). The dashboard uses it only to release the marker roles the retired local enforcement
@@ -147,6 +147,10 @@ locals {
 
   # Caps API key: an existing Secret Manager secret (this module never manages secret values).
   caps_api_key_secret = var.caps_api_key_secret != "" ? var.caps_api_key_secret : "${var.service_name}-caps-api-key"
+
+  caps_api_invoker_project = var.caps_api_project != "" ? var.caps_api_project : (var.caps_api_project_id != "" ? var.caps_api_project_id : var.project_id)
+  caps_api_invoker_region  = var.caps_api_region != "" ? var.caps_api_region : var.region
+  cmek_manage_iam          = var.kms_key_name != "" && var.manage_kms_iam
   # Deterministic Cloud Run URL (https://SERVICE-PROJECT_NUMBER.REGION.run.app), known before the service exists.
   run_url         = "https://${var.service_name}-${data.google_project.this.number}.${var.region}.run.app"
   public_base_url = var.public_base_url != "" ? trimsuffix(var.public_base_url, "/") : local.run_url
@@ -194,6 +198,9 @@ locals {
     GUEST_REDACT_TERMS         = join(",", var.guest_redact_terms)
     # Caps API (usage, caps and enforcement); its key is the CAPS_API_KEY secret mount below.
     CAPS_API_BASE_URL = trimsuffix(var.caps_api_base_url, "/")
+
+    CAPS_API_INVOKER_IAM  = "auto"
+    CLOUD_RUN_INVOKER_IAM = var.no_invoker_iam_check ? "false" : "true"
     # Scheduled calls are accepted only with a token for this URL (security.public_base_url).
     PUBLIC_BASE_URL = var.public_base_url != "" ? local.public_base_url : ""
   }
@@ -261,6 +268,36 @@ resource "google_project_iam_member" "governance" {
   depends_on = [google_project_service.apis]
 }
 
+# 3b. Optional CMEK service identities and KMS encrypter/decrypter bindings (disabled when kms_key_name is empty or
+# manage_kms_iam is false for pre-granted central KMS keys).
+data "google_storage_project_service_account" "gcs_cmek" {
+  count      = local.cmek_manage_iam ? 1 : 0
+  project    = var.project_id
+  depends_on = [google_project_service.apis]
+}
+
+resource "google_project_service_identity" "cmek" {
+  for_each   = local.cmek_manage_iam ? toset(["run.googleapis.com", "secretmanager.googleapis.com"]) : toset([])
+  provider   = google-beta
+  project    = var.project_id
+  service    = each.value
+  depends_on = [google_project_service.apis]
+}
+
+resource "google_kms_crypto_key_iam_member" "cmek_gcs" {
+  count         = local.cmek_manage_iam ? 1 : 0
+  crypto_key_id = var.kms_key_name
+  role          = "roles/cloudkms.cryptoKeyEncrypterDecrypter"
+  member        = "serviceAccount:${data.google_storage_project_service_account.gcs_cmek[0].email_address}"
+}
+
+resource "google_kms_crypto_key_iam_member" "cmek_agents" {
+  for_each      = local.cmek_manage_iam ? toset(["run.googleapis.com", "secretmanager.googleapis.com"]) : toset([])
+  crypto_key_id = var.kms_key_name
+  role          = "roles/cloudkms.cryptoKeyEncrypterDecrypter"
+  member        = "serviceAccount:${google_project_service_identity.cmek[each.value].email}"
+}
+
 # 4. Private, versioned bucket for settings saved from the UI.
 resource "google_storage_bucket" "settings" {
   name                        = local.settings_bucket
@@ -291,7 +328,10 @@ resource "google_storage_bucket" "settings" {
     }
   }
 
-  depends_on = [google_project_service.apis]
+  depends_on = [
+    google_project_service.apis,
+    google_kms_crypto_key_iam_member.cmek_gcs,
+  ]
 }
 
 resource "google_storage_bucket_iam_member" "settings_object_admin" {
@@ -402,6 +442,7 @@ resource "google_cloud_run_v2_service" "dashboard" {
     google_project_iam_member.governance,
     google_storage_bucket_iam_member.settings_object_admin,
     google_secret_manager_secret_iam_member.caps_api_key_accessor,
+    google_kms_crypto_key_iam_member.cmek_agents,
   ]
 }
 
@@ -418,6 +459,26 @@ resource "google_secret_manager_secret_iam_member" "caps_api_key_accessor" {
   secret_id = data.google_secret_manager_secret.caps_api_key.secret_id
   role      = "roles/secretmanager.secretAccessor"
   member    = local.sa_member
+
+  depends_on = [google_project_service.apis]
+}
+
+# Optional: allow the dashboard runtime service account to invoke the Caps API Cloud Run service when
+# run.managed.requireInvokerIam and Domain Restricted Sharing block unauthenticated invocation.
+resource "google_cloud_run_v2_service_iam_member" "caps_api_invoker" {
+  count    = var.grant_caps_api_invoker ? 1 : 0
+  project  = local.caps_api_invoker_project
+  location = local.caps_api_invoker_region
+  name     = var.caps_api_service_name
+  role     = "roles/run.invoker"
+  member   = local.sa_member
+
+  lifecycle {
+    precondition {
+      condition     = var.caps_api_service_name != ""
+      error_message = "caps_api_service_name must be set when grant_caps_api_invoker is true."
+    }
+  }
 
   depends_on = [google_project_service.apis]
 }

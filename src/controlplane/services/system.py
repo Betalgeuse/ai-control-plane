@@ -559,18 +559,25 @@ def run_health(ctx, fresh_caps=False):
 
 
 def health(ctx):
-    refresh = ctx.params.get("refresh") == "1"
+    ident = getattr(ctx, "identity", None)
+    is_admin = bool(getattr(ident, "is_admin", False))
+    wants_refresh = ctx.params.get("refresh") == "1"
+    refresh = wants_refresh and is_admin
     key = ("health", ctx.version)
+    if wants_refresh and not is_admin:
+        # Gate cache busting strictly to administrators while still rate-limiting non-admin refresh probes.
+        ctx.app.limiter.check(ctx.identity.rate_key, "refresh")
+        if getattr(ident, "auth_mode", None) == GUEST_MODE:
+            ctx.app.limiter.check("guest:all", "refresh")
     if refresh:
         ctx.app.limiter.check(ctx.identity.rate_key, "refresh")
         ctx.app.cache.delete(key)
         ctx.app.cache.delete(("caps_api_health",))
         gcp = getattr(ctx, "gcp", None)
-        if gcp is not None and hasattr(gcp, "clear_negative_cache") and \
-                getattr(getattr(ctx, "identity", None), "is_admin", False):
+        if gcp is not None and hasattr(gcp, "clear_negative_cache"):
             gcp.clear_negative_cache()
     value, cached = ctx.app.cache.get_or_compute(key, HEALTH_TTL, lambda: run_health(ctx, fresh_caps=refresh))
-    if not getattr(getattr(ctx, "identity", None), "is_admin", False):
+    if not is_admin:
         return health_viewer_view(value)
     return value
 

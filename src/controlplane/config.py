@@ -385,8 +385,7 @@ DEFAULTS = {
     "analyst": {
         "max_bytes_billed": 10000000000,
         "max_rows": 500,
-        # Viewers may use AI Analyst only when this is true (or viewer masking is off): query results can
-        # contain free text, such as prompts, that the dashboard endpoints withhold from viewers.
+        # Viewers may use AI Analyst strictly when this is true (never implicitly unlocked by mask_pii_for_viewers).
         "allow_viewers": False,
     },
 }
@@ -1559,8 +1558,20 @@ def reset_keys(section, keys):
 
 
 # Deployment identifiers that viewers do not need: shown as *** in the viewer's read-only settings view.
-VIEWER_HIDDEN_KEYS = ("storage.gcs_bucket", "security.google_client_id", "security.iap_audience",
-                      "workspace.billing.account_id", "security.guest_redact_terms", "caps_api.base_url")
+VIEWER_HIDDEN_KEYS = (
+    "storage.gcs_bucket",
+    "security.google_client_id",
+    "security.iap_audience",
+    "security.sign_in_bridge_url",
+    "security.bridge_return_url",
+    "security.public_base_url",
+    "workspace.billing.account_id",
+    "workspace.scope_ids",
+    "workspace.quota_project_id",
+    "security.guest_redact_terms",
+    "caps_api.base_url",
+    "telemetry.connectors",
+)
 
 
 def mask_settings_for_viewer(effective):

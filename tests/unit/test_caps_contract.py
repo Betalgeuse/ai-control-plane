@@ -79,7 +79,7 @@ class CapsContractTest(unittest.TestCase):
         cls.ops = operations(cls.spec)
 
     def test_fixture_is_the_v1_8_2_contract(self):
-        self.assertEqual(self.spec["info"]["version"], "1.10.1")
+        self.assertEqual(self.spec["info"]["version"], "1.10.2")
         self.assertIn("/v1/wtu/pools", self.spec["paths"])
         self.assertIn("/v1/caps/users", self.spec["paths"])
 

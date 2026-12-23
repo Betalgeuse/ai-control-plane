@@ -41,34 +41,54 @@ is_service_disabled_error() {
   grep -Eiq 'SERVICE_DISABLED|enabled this API recently|has not been used in project .* before or it is disabled' "$1" 2>/dev/null
 }
 
+# True when FILE contains a transient Cloud KMS IAM propagation error after granting
+# roles/cloudkms.cryptoKeyEncrypterDecrypter to a Google-managed service agent (15-60s on a new project).
+is_kms_propagation_error() {
+  [[ -s "${1:-}" ]] || return 1
+  grep -Eiq 'PERMISSION_DENIED|FAILED_PRECONDITION|AccessDenied|does not have permission|permission denied|403' "$1" 2>/dev/null \
+    && grep -Eiq 'kms|cryptoKey|crypto key|cloudkms|encrypter|decrypter|cmek|encryption key|gs-project-accounts|gcp-sa-|serverless-robot-prod|bigquery-encryption' "$1" 2>/dev/null
+}
+
 # Runs a command, or prints it with DRY_RUN=1.
-# For direct gcloud/bq calls, retries transient SERVICE_DISABLED propagation errors (10s -> 20s -> 30s) that can occur
-# immediately after enabling APIs on a brand-new project.
+# For direct gcloud/bq calls, retries transient SERVICE_DISABLED propagation errors (10s -> 20s -> 30s) and,
+# when CMEK is enabled, transient KMS IAM propagation errors (10s -> 15s -> 20s -> 30s).
 run() {
   if [[ "${DRY_RUN:-0}" == "1" ]]; then printf '    [dry-run] %s\n' "$*" >&2; return 0; fi
   if [[ "${1:-}" != "gcloud" && "${1:-}" != "bq" ]]; then
     "$@"
     return $?
   fi
-  local err rc=0 attempt wait_s
+  local err rc=0 attempt=1 wait_s sd_retries=0 kms_retries=0
   local -a waits=(10 20 30)
+  local -a kms_waits=(10 15 20 30)
   err="$(mktemp 2>/dev/null || true)"
   if [[ -z "$err" ]]; then
     "$@"
     return $?
   fi
-  for attempt in 1 2 3 4; do
+  while :; do
     if "$@" 2>"$err"; then
       [[ -s "$err" ]] && cat "$err" >&2
       rm -f "$err"
-      [[ $attempt -eq 1 ]] || guide_auto "API 활성화 전파 지연(SERVICE_DISABLED): $((attempt - 1))회 자동 재시도 후 성공 (${1-} ${2-} ${3-})"
+      [[ $sd_retries -eq 0 ]] || guide_auto "API 활성화 전파 지연(SERVICE_DISABLED): ${sd_retries}회 자동 재시도 후 성공 (${1-} ${2-} ${3-})"
+      [[ $kms_retries -eq 0 ]] || guide_auto "KMS IAM 전파 지연(CMEK): ${kms_retries}회 자동 재시도 후 성공 (${1-} ${2-} ${3-})"
       return 0
     else
       rc=$?
     fi
-    if [[ $attempt -lt 4 ]] && is_service_disabled_error "$err"; then
-      wait_s="${waits[$((attempt - 1))]}"
+    if [[ $sd_retries -lt 3 ]] && is_service_disabled_error "$err"; then
+      wait_s="${waits[$sd_retries]}"
+      sd_retries=$((sd_retries + 1))
+      attempt=$((attempt + 1))
       warn "API activation still propagating (SERVICE_DISABLED, attempt ${attempt}/4); retrying in ${wait_s}s..."
+      _retry_sleep_common "$wait_s"
+      continue
+    fi
+    if [[ -n "${REGION_KMS_KEY:-}${DATASET_KMS_KEY_EFFECTIVE:-}" && $kms_retries -lt 4 ]] \
+        && is_kms_propagation_error "$err"; then
+      wait_s="${kms_waits[$kms_retries]}"
+      kms_retries=$((kms_retries + 1))
+      warn "Cloud KMS IAM grant still propagating (retry ${kms_retries}/4); retrying in ${wait_s}s..."
       _retry_sleep_common "$wait_s"
       continue
     fi
@@ -76,9 +96,6 @@ run() {
     rm -f "$err"
     return "$rc"
   done
-  [[ -s "$err" ]] && cat "$err" >&2
-  rm -f "$err"
-  return "$rc"
 }
 
 # IAM bindings for a just-created service account (and recently enabled APIs returning SERVICE_DISABLED) can fail
@@ -341,6 +358,21 @@ default_settings_bucket() {
   printf '%s' "${pid}-${short_svc}-settings"
 }
 
+# Builds a <=63-character default Cloud Storage bucket name for Cloud Build source staging
+# (isolated from SETTINGS_BUCKET so BUILD_SA never gets permissions on production settings).
+default_build_bucket() {
+  local pid="$1" svc="$2" candidate max_svc short_svc
+  candidate="${pid}-${svc}-build"
+  if [[ ${#candidate} -le 63 ]]; then
+    printf '%s' "$candidate"
+    return 0
+  fi
+  max_svc=$((63 - ${#pid} - 7))
+  short_svc="${svc:0:$max_svc}"
+  short_svc="${short_svc%-}"
+  printf '%s' "${pid}-${short_svc}-build"
+}
+
 # acp_discover_existing PROJECT SERVICE [PREFERRED_REGION]
 # Finds the running dashboard (Cloud Run service SERVICE, any region) of an earlier deployment and prints what a re-run
 # must keep, as tab-separated lines (read-only; nothing is changed):
@@ -458,7 +490,7 @@ SECRET_KEYS = {"SESSION_SECRET": "SESSION_SECRET_NAME", "ADMIN_INITIAL_PASSWORD"
 MANAGED = set(PLAIN) | set(SECRET_KEYS) | {
     "PROJECT_ID", "OAUTH_CONNECT_SECRET", "RUNTIME_SERVICE_ACCOUNT", "IAP_ORG_DOMAIN", "AUTH_MODE",
     "SIGN_IN_BRIDGE_URL", "PUBLIC_BASE_URL", "IAP_ACCESS_RESOURCE", "IAP_OAUTH_CLIENT", "IAP_AUDIENCE",
-    "BRIDGE_RETURN_URL"}
+    "BRIDGE_RETURN_URL", "CAPS_API_INVOKER_IAM", "CLOUD_RUN_INVOKER_IAM"}
 RETIRED = {"ENFORCEMENT_BACKEND", "DENY_ATTACHMENT", "ENFORCEMENT_JOB", "ENFORCEMENT_JOB_REGION",
            "USAGE_EVENTS_SUBSCRIPTION", "SCHEDULER_INVOKERS", "PYTHONPATH", "REALTIME_ENFORCEMENT",
            "ENFORCEMENT_SCHEDULE", "GRANT_ORG_ROLES"}
@@ -2354,16 +2386,17 @@ preflight_caller_permissions() {
 # Prints one line per finding and sets variables that later steps use to adapt automatically:
 #   ORGPOL_DRS=1                  domain restricted sharing: no allUsers / allAuthenticatedUsers bindings
 #   ORGPOL_REQUIRE_INVOKER_IAM=1  Cloud Run must keep the invoker IAM check (no --no-invoker-iam-check)
+#   ORGPOL_INGRESS=<mode>         Cloud Run ingress adapted under run.allowedIngress (when all is disallowed)
 #   ORGPOL_BINAUTHZ=<policy>      Cloud Run revisions must name a Binary Authorization policy
 #   ORGPOL_VPC_EGRESS=1           Cloud Run revisions must send all egress through a VPC (needs VPC_NETWORK/VPC_SUBNET)
 #   ORGPOL_NO_DEFAULT_POOL=1      Cloud Build default pool not allowed (and no CLOUD_BUILD_WORKER_POOL): build with Docker
 #   VPCSC_RESTRICTED=a,b          services restricted by the VPC Service Controls perimeter that holds the project (read
 #                                 with Access Context Manager when this account may; empty when unknown or none)
-# Real blockers (location not allowed, no public ingress, CMEK required, required API denied, VPC-SC perimeter, VPC
-# egress without a VPC) stop the run with remediation unless PREFLIGHT_STRICT=false.
+# Real blockers (location not allowed, all ingress denied, CMEK required without --kms-key, required API denied,
+# VPC-SC perimeter, VPC egress without a VPC) stop the run with remediation unless PREFLIGHT_STRICT=false.
 preflight_org_policies() {
   local project="$1" region="$2" dslocation="${3:-$2}" out rc=0
-  ORGPOL_DRS=0; ORGPOL_REQUIRE_INVOKER_IAM=0; ORGPOL_BINAUTHZ=""; ORGPOL_VPC_EGRESS=0; ORGPOL_NO_DEFAULT_POOL=0
+  ORGPOL_DRS=0; ORGPOL_REQUIRE_INVOKER_IAM=0; ORGPOL_INGRESS=""; ORGPOL_BINAUTHZ=""; ORGPOL_VPC_EGRESS=0; ORGPOL_NO_DEFAULT_POOL=0
   ORGPOL_LOCATIONS_RESTRICTED=0; ORGPOL_MULTI_ORG=0
   VPCSC_RESTRICTED=""
   log "0/8 Organization policy preflight (조직 정책 사전 점검: ${project})"
@@ -2371,6 +2404,8 @@ preflight_org_policies() {
     accesscontextmanager.googleapis.com --project "$project" --quiet >/dev/null 2>&1 || true
   out="$(ACP_PF_PROJECT="$project" ACP_PF_REGION="$region" ACP_PF_DSLOC="$dslocation" \
     ACP_PF_VPC_NETWORK="${VPC_NETWORK:-}" ACP_PF_VPC_SUBNET="${VPC_SUBNET:-}" ACP_PF_VPC_EGRESS="${VPC_EGRESS:-}" \
+    ACP_PF_INGRESS="${INGRESS:-}" \
+    ACP_PF_KMS_KEY="${KMS_KEY:-}" ACP_PF_DATASET_KMS_KEY="${DATASET_KMS_KEY:-}" \
     ACP_PF_IMAGE="${IMAGE:-}" \
     ACP_PF_WORKER_POOL="${CLOUD_BUILD_WORKER_POOL:-}" ACP_PF_PROJECT_NUMBER="${PROJECT_NUMBER:-}" \
     ACP_PF_NEEDED_SAS="${PREFLIGHT_NEEDED_SAS:-}" \
@@ -2388,6 +2423,10 @@ region = os.environ["ACP_PF_REGION"].lower()
 dsloc = (os.environ.get("ACP_PF_DSLOC") or region).lower()
 has_vpc = bool(os.environ.get("ACP_PF_VPC_NETWORK") and os.environ.get("ACP_PF_VPC_SUBNET"))
 vpc_egress = (os.environ.get("ACP_PF_VPC_EGRESS") or "").strip().lower()
+req_ingress = (os.environ.get("ACP_PF_INGRESS") or "").strip().lower()
+kms_key_arg = (os.environ.get("ACP_PF_KMS_KEY") or "").strip()
+dataset_kms_key_arg = (os.environ.get("ACP_PF_DATASET_KMS_KEY") or "").strip()
+has_kms = bool(kms_key_arg)
 prebuilt = bool(os.environ.get("ACP_PF_IMAGE"))
 worker_pool = os.environ.get("ACP_PF_WORKER_POOL") or ""
 project_number = os.environ.get("ACP_PF_PROJECT_NUMBER") or ""
@@ -2425,7 +2464,8 @@ OPTIONAL_APIS = {"cloudbuild.googleapis.com": "Cloud Build (로컬 Docker 빌드
                  "monitoring.googleapis.com": "모델 사용량 지표", "modelarmor.googleapis.com": "Model Armor 화면"}
 CMEK_SERVICES = {"storage.googleapis.com", "bigquery.googleapis.com", "secretmanager.googleapis.com",
                  "artifactregistry.googleapis.com", "run.googleapis.com", "logging.googleapis.com",
-                 "cloudbuild.googleapis.com"}
+                 "cloudscheduler.googleapis.com"}
+CMEK_SCRIPT_SUPPORTED = CMEK_SERVICES - {"logging.googleapis.com"}
 # Services this deployment uses that a VPC Service Controls perimeter can restrict: the build (Cloud Build, Artifact
 # Registry, Cloud Storage for an uploaded source) and the runtime calls of the dashboard.
 VPCSC_SERVICES = ["storage.googleapis.com", "bigquery.googleapis.com", "discoveryengine.googleapis.com",
@@ -2468,9 +2508,9 @@ def gcloud(args):
     return r.returncode, r.stdout, r.stderr
 
 
-def fetch(kind, name):
-    base = ["resource-manager", "org-policies"] if kind == "legacy" else ["org-policies"]
-    cmd = base + ["describe", "constraints/" + name, "--project", project, "--effective", "--format=json"]
+def fetch(name):
+    """Query ALL constraints via Org Policy API v2 so conditional (CEL) policies do not fail with v1 INVALID_ARGUMENT."""
+    cmd = ["org-policies", "describe", "constraints/" + name, "--project", project, "--effective", "--format=json"]
     se = ""
     for attempt, wait_s in enumerate((2, 4, 0)):
         rc, so, se = gcloud(cmd)
@@ -2484,8 +2524,6 @@ def fetch(kind, name):
             if delay > 0:
                 time.sleep(delay)
             continue
-        if kind == "legacy" and name in ("run.allowedVPCEgress", "run.allowedIngress") and "condition" in (se or "").lower():
-            return fetch("managed", name)
         return name, None, se
     return name, None, se
 
@@ -2580,8 +2618,8 @@ def vpcsc_perimeter():
 
 with cf.ThreadPoolExecutor(max_workers=8) as pool:
     perimeter_future = pool.submit(vpcsc_perimeter)
-    lres = {n: (p, e) for n, p, e in pool.map(lambda n: fetch("legacy", n), LEGACY)}
-    mres = {n: (p, e) for n, p, e in pool.map(lambda n: fetch("managed", n), MANAGED)}
+    lres = {n: (p, e) for n, p, e in pool.map(fetch, LEGACY)}
+    mres = {n: (p, e) for n, p, e in pool.map(fetch, MANAGED)}
     try:
         perimeter = perimeter_future.result()
     except Exception:  # pylint: disable=broad-except
@@ -2604,7 +2642,7 @@ def unreadable_reason(err):
                             "cloudresourcemanager.googleapis.com orgpolicy.googleapis.com --project %s" % project)
     if re.search(r"PERMISSION_DENIED|\b403\b|does not have|not authorized|forbidden", err, re.I):
         return "denied", "정책 조회 권한이 없습니다. 조직 관리자에게 roles/orgpolicy.policyViewer 를 요청하면 정확히 점검할 수 있습니다"
-    if re.search(r"NOT_FOUND|not found|does not exist|Invalid constraint|INVALID_ARGUMENT|not a valid|unknown constraint",
+    if re.search(r"NOT_FOUND|not found|does not exist|invalid constraint|not a valid constraint|unknown constraint|unrecognized constraint",
                  err, re.I):
         return "absent", ""
     return "error", clean_err(err, 160) or "gcloud 응답 없음"
@@ -2631,14 +2669,81 @@ def readable(*names):
     return not any(n in UNREAD for n in names)
 
 
+def _norm_policy(raw):
+    """Normalizes either an Org Policy v2 spec.rules payload or a legacy v1 listPolicy/booleanPolicy payload.
+    Conditional CEL rules are kept separate so they never silently pass or get treated as unconditional."""
+    out = {"set": False, "allowed": [], "denied": [], "raw_allowed": [], "raw_denied": [],
+           "allv": "", "enforced": False, "conditional": False}
+    if not isinstance(raw, dict):
+        return out
+    spec = raw.get("spec") if isinstance(raw.get("spec"), dict) else None
+    if spec and isinstance(spec.get("rules"), list) and "listPolicy" not in raw and "booleanPolicy" not in raw:
+        for rule in spec.get("rules") or []:
+            if not isinstance(rule, dict):
+                continue
+            out["set"] = True
+            if rule.get("condition"):
+                out["conditional"] = True
+                continue
+            vals = rule.get("values") if isinstance(rule.get("values"), dict) else {}
+            for v in vals.get("allowedValues") or []:
+                s = str(v)
+                out["raw_allowed"].append(s)
+                out["allowed"].append(s.lower())
+            for v in vals.get("deniedValues") or []:
+                s = str(v)
+                out["raw_denied"].append(s)
+                out["denied"].append(s.lower())
+            if rule.get("denyAll"):
+                out["allv"] = "DENY"
+            elif rule.get("allowAll") and out["allv"] != "DENY":
+                out["allv"] = "ALLOW"
+            if rule.get("enforce"):
+                out["enforced"] = True
+        return out
+    if isinstance(raw.get("listPolicy"), dict) and raw["listPolicy"]:
+        lpol = raw["listPolicy"]
+        out["set"] = True
+        out["raw_allowed"] = [str(v) for v in (lpol.get("allowedValues") or [])]
+        out["raw_denied"] = [str(v) for v in (lpol.get("deniedValues") or [])]
+        out["allowed"] = [s.lower() for s in out["raw_allowed"]]
+        out["denied"] = [s.lower() for s in out["raw_denied"]]
+        out["allv"] = str(lpol.get("allValues") or "").upper()
+    if isinstance(raw.get("booleanPolicy"), dict):
+        out["set"] = out["set"] or bool(raw["booleanPolicy"])
+        out["enforced"] = bool(raw["booleanPolicy"].get("enforced"))
+    if spec and any(isinstance(r, dict) and r.get("condition") for r in (spec.get("rules") or [])):
+        out["conditional"] = True
+        out["set"] = True
+    return out
+
+
+def _get_norm(name):
+    raw = (lres.get(name) or mres.get(name) or (None, ""))[0] or {}
+    return _norm_policy(raw)
+
+
 def lp(name):
-    pol = lres.get(name, (None, ""))[0] or {}
-    return pol.get("listPolicy") or {}
+    n = _get_norm(name)
+    if not (n["raw_allowed"] or n["raw_denied"] or n["allv"]):
+        return {}
+    d = {}
+    if n["raw_allowed"]:
+        d["allowedValues"] = n["raw_allowed"]
+    if n["raw_denied"]:
+        d["deniedValues"] = n["raw_denied"]
+    if n["allv"]:
+        d["allValues"] = n["allv"]
+    return d
+
+
+def enforced_with_cond(name):
+    n = _get_norm(name)
+    return n["enforced"], n["conditional"]
 
 
 def enforced(name):
-    pol = lres.get(name, (None, ""))[0] or {}
-    return bool((pol.get("booleanPolicy") or {}).get("enforced"))
+    return enforced_with_cond(name)[0]
 
 
 def listed(policy):
@@ -2650,40 +2755,25 @@ def listed(policy):
 def listed_with_cond(name):
     """Returns (allowed, denied, allv, conditional) from either v1 listPolicy or v2 spec.rules.
     Conditional CEL rules are skipped so they are never treated as unconditional blockers."""
-    raw = lres.get(name, (None, ""))[0] or {}
-    spec = raw.get("spec") if isinstance(raw.get("spec"), dict) else None
-    if spec and isinstance(spec.get("rules"), list) and "listPolicy" not in raw:
-        allowed, denied, allv, conditional = [], [], "", False
-        for rule in spec.get("rules") or []:
-            if not isinstance(rule, dict):
-                continue
-            if rule.get("condition"):
-                conditional = True
-                continue
-            vals = rule.get("values") if isinstance(rule.get("values"), dict) else {}
-            allowed.extend(str(v).lower() for v in (vals.get("allowedValues") or []))
-            denied.extend(str(v).lower() for v in (vals.get("deniedValues") or []))
-            if rule.get("denyAll"):
-                allv = "DENY"
-            elif rule.get("allowAll") and allv != "DENY":
-                allv = "ALLOW"
-        return allowed, denied, allv, conditional
-    pol = raw.get("listPolicy") or {}
-    conditional = bool(spec and any(isinstance(r, dict) and r.get("condition") for r in (spec.get("rules") or [])))
-    allowed, denied, allv = listed(pol)
-    return allowed, denied, allv, conditional
+    n = _get_norm(name)
+    return n["allowed"], n["denied"], n["allv"], n["conditional"]
+
+
+def managed_state(name):
+    """Returns (unconditional_enforced, has_conditional) for a managed Org Policy v2 constraint."""
+    n = _get_norm(name)
+    return n["enforced"], n["conditional"]
 
 
 def managed_on(name):
-    pol = mres.get(name, (None, ""))[0] or {}
-    return any(r.get("enforce") for r in ((pol.get("spec") or {}).get("rules") or []))
+    return managed_state(name)[0]
 
 
 def managed_allowed_orgs(name):
     pol = mres.get(name, (None, ""))[0] or {}
     orgs = set()
     for rule in ((pol.get("spec") or {}).get("rules") or []):
-        if not isinstance(rule, dict):
+        if not isinstance(rule, dict) or rule.get("condition"):
             continue
         psets = (rule.get("parameters") or {}).get("allowedPrincipalSets") or []
         if isinstance(psets, list):
@@ -2691,6 +2781,10 @@ def managed_allowed_orgs(name):
                 for m in re.findall(r"organizations/(\d+)", str(entry)):
                     orgs.add(m)
     return sorted(orgs)
+
+
+def warn_conditional(name):
+    lines.append("WARN|%s: 조건부(CEL) 규칙이 있어 정적으로 확정할 수 없습니다. 배포 시 해당 조건에 걸리면 거부될 수 있으니 유효 정책을 확인하세요." % name)
 
 
 GROUPS = {"asia": {"asia"}, "europe": {"europe"}, "us": {"us", "northamerica"},
@@ -2761,6 +2855,7 @@ def loc_verdict(loc, policy):
 
 # 1. Resource locations. The BigQuery dataset location follows --region unless --dataset-location (DATASET_LOCATION)
 # names another one, so every finding says which flag fixes it.
+loc_norm = _get_norm("gcp.resourceLocations")
 pol = lp("gcp.resourceLocations")
 if pol:
     sets["ORGPOL_LOCATIONS_RESTRICTED"] = "1"   # nothing may be created in a location nobody chose (secrets, datasets)
@@ -2801,43 +2896,77 @@ if pol:
         else:
             lines.append("OK|gcp.resourceLocations: %s, %s 허용 (Secret Manager·버킷·Artifact Registry 는 %s, BigQuery 는 %s 에 "
                          "생성)" % (region, dsloc, region, dsloc))
+    if loc_norm["conditional"]:
+        warn_conditional("gcp.resourceLocations")
+elif loc_norm["conditional"]:
+    warn_conditional("gcp.resourceLocations")
 elif readable("gcp.resourceLocations"):
     lines.append("OK|gcp.resourceLocations: 제한 없음")
 
 # 2. Domain restricted sharing (legacy and managed)
-allowed, denied, allv = listed(lp("iam.allowedPolicyMemberDomains"))
+allowed, denied, allv, drs_leg_cond = listed_with_cond("iam.allowedPolicyMemberDomains")
+drs_mgmt_on, drs_mgmt_cond = managed_state("iam.managed.allowedPolicyMembers")
 if len(managed_allowed_orgs("iam.managed.allowedPolicyMembers")) >= 2:
     sets["ORGPOL_MULTI_ORG"] = "1"
-if allowed or allv == "DENY" or managed_on("iam.managed.allowedPolicyMembers"):
+if allowed or allv == "DENY" or drs_mgmt_on:
     sets["ORGPOL_DRS"] = "1"
     lines.append("AUTO|도메인 제한 공유(iam.allowedPolicyMemberDomains) 사용 중: allUsers/allAuthenticatedUsers 바인딩을 건너뛰고 "
                  "대시보드는 자체 로그인(--no-invoker-iam-check)으로 공개합니다. Google 로그인(IAP 브리지)에는 조직 도메인과 "
                  "Gemini Enterprise 사용자·프로젝트 구성원의 도메인을 허용하고, 거부된 항목은 배포 끝 'Google 로그인(IAP) 점검'에 "
                  "표시합니다. 조직 밖 계정(협력사 등)은 설정 > 접근 제어에서 Google OAuth 클라이언트를 연결하거나(재배포 없음) "
                  "ID/비밀번호 계정('admin' + Secret Manager 비밀번호로 로그인 후 발급)을 쓰세요.")
+elif drs_leg_cond or drs_mgmt_cond:
+    if drs_leg_cond:
+        warn_conditional("iam.allowedPolicyMemberDomains")
+    if drs_mgmt_cond:
+        warn_conditional("iam.managed.allowedPolicyMembers")
 elif readable("iam.allowedPolicyMemberDomains", "iam.managed.allowedPolicyMembers"):
     lines.append("OK|도메인 제한 공유: 없음")
 
 # 3. Cloud Run invoker IAM (managed)
-if managed_on("run.managed.requireInvokerIam"):
+inv_on, inv_cond = managed_state("run.managed.requireInvokerIam")
+if inv_on:
     sets["ORGPOL_REQUIRE_INVOKER_IAM"] = "1"
     if sets.get("ORGPOL_DRS") == "1":
         lines.append("AUTO|run.managed.requireInvokerIam + 도메인 제한 공유: 공개 진입이 불가하므로 대시보드를 Cloud Run IAP(Google "
                      "로그인)로 바로 배포합니다. 이 경우 Cloud Scheduler 대신 인스턴스 내부에서 정기 작업을 실행합니다.")
     else:
         lines.append("AUTO|run.managed.requireInvokerIam: --no-invoker-iam-check 대신 allUsers invoker 로 공개합니다.")
+if inv_cond:
+    warn_conditional("run.managed.requireInvokerIam")
 
-# 4. Cloud Run ingress
+# 4. Cloud Run ingress (supports --ingress and auto-adapts to internal-and-cloud-load-balancing / internal)
 allowed, denied, allv, ing_cond = listed_with_cond("run.allowedIngress")
-if (allowed and allv != "ALLOW" and "all" not in allowed) or "all" in denied or allv == "DENY":
-    blockers.append("run.allowedIngress: Cloud Run 외부 접속(ingress=all)이 금지되어 브라우저로 대시보드에 접속할 수 없습니다 (허용: %s). "
-                    "조직 관리자에게 이 프로젝트만 예외(run.allowedIngress 에 all 허용)를 요청하거나, 외부 HTTPS 부하 분산기+IAP 뒤에 "
-                    "배치해야 합니다." % (", ".join(allowed) or "-"))
+if allv == "DENY":
+    usable_ing = []
+elif allowed and allv != "ALLOW":
+    usable_ing = [v for v in ("all", "internal-and-cloud-load-balancing", "internal") if v in allowed and v not in denied]
+else:
+    usable_ing = [v for v in ("all", "internal-and-cloud-load-balancing", "internal") if v not in denied]
+if allv == "DENY" or not usable_ing:
+    blockers.append("run.allowedIngress: 사용 가능한 Cloud Run 인그레스 값이 없습니다 (허용: %s). "
+                    "조직 관리자에게 이 프로젝트만 예외를 요청하세요." % (", ".join(allowed) or "-"))
     guide("ingress_internal_only", blockers[-1], allowed=", ".join(allowed) or "-")
+elif req_ingress:
+    if req_ingress in usable_ing:
+        sets["ORGPOL_INGRESS"] = req_ingress
+        lines.append("OK|run.allowedIngress: --ingress=%s 허용됨" % req_ingress)
+    else:
+        blockers.append("run.allowedIngress: 지정한 --ingress=%s 가 허용되지 않습니다 (허용: %s). "
+                        "--ingress=%s 로 다시 실행하세요." % (req_ingress, ", ".join(usable_ing), usable_ing[0]))
+        guide("ingress_internal_only", blockers[-1], allowed=", ".join(usable_ing))
+elif "all" not in usable_ing:
+    chosen_ing = usable_ing[0]
+    sets["ORGPOL_INGRESS"] = chosen_ing
+    lines.append("AUTO|run.allowedIngress: 외부 접속(all)이 금지되어 --ingress=%s 로 자동 배포합니다 (허용: %s). "
+                 "외부 브라우저/클라이언트는 외부 HTTPS 부하 분산기(serverless NEG) 또는 VPC 내부에서 접속해야 합니다."
+                 % (chosen_ing, ", ".join(usable_ing)))
 elif ing_cond:
-    lines.append("WARN|run.allowedIngress: 조건부(CEL) 규칙이 있어 정적으로 확정할 수 없습니다. 배포 시 거부되면 run.allowedIngress 예외를 확인하세요.")
+    warn_conditional("run.allowedIngress")
 elif readable("run.allowedIngress"):
     lines.append("OK|run.allowedIngress: 외부 접속 허용")
+if ing_cond and (req_ingress or (allv != "DENY" and usable_ing and "all" not in usable_ing)):
+    warn_conditional("run.allowedIngress")
 
 # 5. Cloud Run VPC egress (handles allow-list, deny-list, allValues=ALLOW/DENY, and conditional rules)
 allowed, denied, allv, eg_cond = listed_with_cond("run.allowedVPCEgress")
@@ -2875,26 +3004,50 @@ if eg_cond:
     lines.append("WARN|run.allowedVPCEgress: 조건부(CEL) 규칙이 있어 정적으로 확정할 수 없습니다. 배포 시 거부되면 run.allowedVPCEgress 예외를 확인하세요.")
 
 # 6. Binary Authorization
-allowed, denied, allv = listed(lp("run.allowedBinaryAuthorizationPolicies"))
+allowed, denied, allv, bin_cond = listed_with_cond("run.allowedBinaryAuthorizationPolicies")
 if allowed:
     sets["ORGPOL_BINAUTHZ"] = (lp("run.allowedBinaryAuthorizationPolicies").get("allowedValues") or ["default"])[0]
     lines.append("AUTO|run.allowedBinaryAuthorizationPolicies: Cloud Run 을 --binary-authorization=%s 로 배포합니다 "
                  "(정책이 이 이미지를 허용하지 않으면 보안 담당자에게 예외/증명 요청)." % sets["ORGPOL_BINAUTHZ"])
+if bin_cond:
+    warn_conditional("run.allowedBinaryAuthorizationPolicies")
 
 # 7. CMEK required
-allowed, denied, allv = listed(lp("gcp.restrictNonCmekServices"))
-need = sorted(CMEK_SERVICES if allv == "DENY" else (set(denied) & CMEK_SERVICES))
+allowed, denied, allv, cmek_cond = listed_with_cond("gcp.restrictNonCmekServices")
+denied_svcs = [d[3:] if d.startswith("is:") else d for d in denied]
+need = sorted(CMEK_SERVICES if allv == "DENY" else (set(denied_svcs) & CMEK_SERVICES))
 if need:
-    blockers.append("gcp.restrictNonCmekServices: %s 리소스를 고객 관리 암호화 키(CMEK) 없이 만들 수 없습니다. 이 설치 스크립트는 CMEK 를 "
-                    "지원하지 않으므로 조직 관리자에게 이 프로젝트만 예외를 요청하세요." % ", ".join(need))
-    guide("cmek_required", blockers[-1], services=", ".join(need))
+    handled = [s for s in need if s in CMEK_SCRIPT_SUPPORTED]
+    unhandled = [s for s in need if s not in CMEK_SCRIPT_SUPPORTED]
+    if has_kms:
+        if handled:
+            lines.append("AUTO|gcp.restrictNonCmekServices: --kms-key 가 지정되어 %s 에 CMEK 를 자동 적용합니다."
+                         % ", ".join(handled))
+        if unhandled:
+            blockers.append("gcp.restrictNonCmekServices: %s 는 프로젝트 설치 옵션(--kms-key)만으로 설정할 수 없고 "
+                            "조직/폴더 수준의 Cloud Logging CMEK 설정이 필요합니다 (gcloud logging settings update "
+                            "--organization=<ORG_ID> --kms-key-name=<KEY>)." % ", ".join(unhandled))
+    else:
+        log_hint = ""
+        if unhandled:
+            log_hint = " (%s 는 조직/폴더 수준에서 gcloud logging settings update 로 별도 설정 필요)" % ", ".join(unhandled)
+        blockers.append("gcp.restrictNonCmekServices: %s 리소스를 고객 관리 암호화 키(CMEK) 없이 만들 수 없습니다. "
+                        "--kms-key auto 또는 --kms-key projects/P/locations/%s/keyRings/R/cryptoKeys/K 를 붙여 다시 실행하세요%s."
+                        % (", ".join(need), region, log_hint))
+        guide("cmek_required", blockers[-1], services=", ".join(need))
+elif cmek_cond:
+    warn_conditional("gcp.restrictNonCmekServices")
+if cmek_cond and need:
+    warn_conditional("gcp.restrictNonCmekServices")
 
 # 8. Restricted services: the legacy constraint (serviceuser.services) and its successor (gcp.restrictServiceUsage).
 for cname in ("serviceuser.services", "gcp.restrictServiceUsage"):
-    allowed, denied, allv = listed(lp(cname))
+    allowed, denied, allv, svc_cond = listed_with_cond(cname)
     allowed = [a[3:] if a.startswith("is:") else a for a in allowed]
     denied = [d[3:] if d.startswith("is:") else d for d in denied]
     if not (allowed or denied or allv == "DENY"):
+        if svc_cond:
+            warn_conditional(cname)
         continue
     blocked = set(denied)
     if allowed or allv == "DENY":
@@ -2907,9 +3060,11 @@ for cname in ("serviceuser.services", "gcp.restrictServiceUsage"):
         lines.append("WARN|%s: %s 금지 -> %s 기능 제한" % (cname, api, OPTIONAL_APIS[api]))
     if not blocked & (REQUIRED_APIS | set(OPTIONAL_APIS)):
         lines.append("OK|%s 적용됨: 이 설치가 쓰는 API 는 모두 허용되어 있습니다." % cname)
+    if svc_cond:
+        warn_conditional(cname)
 
 # 9. Cloud Build worker pools
-allowed, denied, allv = listed(lp("cloudbuild.allowedWorkerPools"))
+allowed, denied, allv, wp_cond = listed_with_cond("cloudbuild.allowedWorkerPools")
 if (allowed or allv == "DENY") and not prebuilt:
     if worker_pool:
         lines.append("AUTO|cloudbuild.allowedWorkerPools: 기본 빌드 풀 금지 -> 지정한 private pool(%s)로 빌드합니다." % worker_pool)
@@ -2924,6 +3079,8 @@ if (allowed or allv == "DENY") and not prebuilt:
                             "허용된 private pool 로 빌드하거나(--worker-pool projects/P/locations/R/workerPools/POOL), "
                             "미리 빌드한 이미지를 지정하거나(--image), Docker 가 있는 환경(Google Cloud Shell 등)에서 다시 실행하세요.")
             guide("build_pool_denied", blockers[-1])
+if wp_cond and not prebuilt:
+    warn_conditional("cloudbuild.allowedWorkerPools")
 
 # 10. Constraints this deployment already satisfies: buckets are created with uniform access and public access
 # prevention, no service account key is created, and the image is built and run by dedicated service accounts (not by
@@ -2938,8 +3095,10 @@ for name, text in (("storage.publicAccessPrevention", "버킷 공개 차단"), (
         lines.append("OK|%s(%s) 적용됨: 이 배포는 그대로 준수합니다." % (name, text))
 
 # 10a. Service account creation disabled: the dedicated accounts must already exist.
-sa_policy = "iam.disableServiceAccountCreation" if enforced("iam.disableServiceAccountCreation") else (
-    "iam.managed.disableServiceAccountCreation" if managed_on("iam.managed.disableServiceAccountCreation") else "")
+sa_leg_on, sa_leg_cond = enforced_with_cond("iam.disableServiceAccountCreation")
+sa_mgmt_on, sa_mgmt_cond = managed_state("iam.managed.disableServiceAccountCreation")
+sa_policy = "iam.disableServiceAccountCreation" if sa_leg_on else (
+    "iam.managed.disableServiceAccountCreation" if sa_mgmt_on else "")
 if sa_policy:
     missing_sas = []
     for email in needed_sas:
@@ -2956,11 +3115,29 @@ if sa_policy:
     else:
         lines.append("WARN|%s 적용됨: 설치는 전용 서비스 계정을 새로 만듭니다. 계정이 미리 만들어져 있지 않으면 3단계에서 멈춥니다."
                      % sa_policy)
+else:
+    if sa_leg_cond:
+        warn_conditional("iam.disableServiceAccountCreation")
+    if sa_mgmt_cond:
+        warn_conditional("iam.managed.disableServiceAccountCreation")
 
-# 10b. CMEK key projects: only matters with CMEK, which this installer does not use.
-if lp("gcp.restrictCmekCryptoKeyProjects") and not need:
-    lines.append("OK|gcp.restrictCmekCryptoKeyProjects 적용됨: 이 설치는 CMEK 키를 쓰지 않으므로 영향 없음 (CMEK 강제는 "
-                 "gcp.restrictNonCmekServices 로 따로 점검).")
+# 10b. CMEK key projects: check configured --kms-key when present; otherwise note CMEK is off.
+kp_allowed, kp_denied, kp_allv, kp_cond = listed_with_cond("gcp.restrictCmekCryptoKeyProjects")
+if kp_allowed or kp_denied or kp_allv == "DENY":
+    if has_kms:
+        parts = kms_key_arg.split("/")
+        key_proj = project.lower() if kms_key_arg.lower() == "auto" else (parts[1].lower() if len(parts) > 1 else "")
+        key_refs = {key_proj, "projects/" + key_proj}
+        if kp_allowed and not any(a in key_refs or a.startswith("under:") for a in kp_allowed):
+            lines.append("WARN|gcp.restrictCmekCryptoKeyProjects: 지정한 CMEK 키 프로젝트(%s)가 허용 목록(%s)에 없습니다. "
+                         "허용된 중앙 KMS 프로젝트의 키를 --kms-key 로 지정하세요." % (key_proj, ", ".join(kp_allowed[:4])))
+        else:
+            lines.append("OK|gcp.restrictCmekCryptoKeyProjects 적용됨: 지정한 CMEK 키 프로젝트(%s)가 허용 범위와 충돌하지 않습니다." % key_proj)
+    elif not need:
+        lines.append("OK|gcp.restrictCmekCryptoKeyProjects 적용됨: 이 설치는 CMEK 키를 쓰지 않으므로 영향 없음 (CMEK 강제는 "
+                     "gcp.restrictNonCmekServices 로 따로 점검).")
+if kp_cond:
+    warn_conditional("gcp.restrictCmekCryptoKeyProjects")
 
 # 10c. Shared VPC subnets (only with --vpc-network/--vpc-subnet).
 if has_vpc:
@@ -3066,7 +3243,7 @@ PYORG
       SET)
         var="${line%%=*}"
         case "$var" in
-          ORGPOL_DRS|ORGPOL_REQUIRE_INVOKER_IAM|ORGPOL_BINAUTHZ|ORGPOL_VPC_EGRESS|ORGPOL_NO_DEFAULT_POOL|VPCSC_RESTRICTED|ORGPOL_LOCATIONS_RESTRICTED|ORGPOL_MULTI_ORG)
+          ORGPOL_DRS|ORGPOL_REQUIRE_INVOKER_IAM|ORGPOL_INGRESS|ORGPOL_BINAUTHZ|ORGPOL_VPC_EGRESS|ORGPOL_NO_DEFAULT_POOL|VPCSC_RESTRICTED|ORGPOL_LOCATIONS_RESTRICTED|ORGPOL_MULTI_ORG)
             printf -v "$var" '%s' "${line#*=}" ;;
         esac ;;
     esac
@@ -3330,40 +3507,343 @@ PYSID
   fi
 }
 
+# ---------------------------------------------------------------------------
+# CMEK (gcp.restrictNonCmekServices): --kms-key auto|KEY [--dataset-kms-key KEY]
+# ---------------------------------------------------------------------------
+ACP_CMEK_RING="ai-control-plane"
+ACP_CMEK_KEY_ID="ai-control-plane-cmek"
+ACP_CMEK_ROLE="roles/cloudkms.cryptoKeyEncrypterDecrypter"
+ACP_KMS_KEY_RE='^projects/[a-z][a-z0-9.:-]{4,99}/locations/[a-z0-9-]+/keyRings/[A-Za-z0-9_-]+/cryptoKeys/[A-Za-z0-9_-]+$'
+REGION_KMS_KEY=""
+DATASET_KMS_KEY_EFFECTIVE=""
+CMEK_BUCKET_FLAGS=()
+CMEK_AR_FLAGS=()
+CMEK_RUN_FLAGS=()
+CMEK_BQ_FLAGS=()
+
+kms_key_project() { local k="${1#projects/}"; printf '%s' "${k%%/*}"; }
+kms_key_location() { local k="${1#*/locations/}"; printf '%s' "${k%%/*}"; }
+
+# validate_cmek_flags [ALLOW_DATASET_ONLY=0]
+validate_cmek_flags() {
+  local allow_ds_only="${1:-0}" lower_kms=""
+  KMS_KEY="$(trim_ws "${KMS_KEY:-}")"
+  DATASET_KMS_KEY="$(trim_ws "${DATASET_KMS_KEY:-}")"
+  if [[ -n "$KMS_KEY" ]]; then
+    lower_kms="$(printf '%s' "$KMS_KEY" | tr '[:upper:]' '[:lower:]')"
+    if [[ "$lower_kms" == "auto" ]]; then
+      KMS_KEY="auto"
+    elif [[ ! "$KMS_KEY" =~ $ACP_KMS_KEY_RE ]]; then
+      die "--kms-key must be 'auto' or projects/P/locations/L/keyRings/R/cryptoKeys/K"
+    fi
+  fi
+  if [[ -n "$DATASET_KMS_KEY" && ! "$DATASET_KMS_KEY" =~ $ACP_KMS_KEY_RE ]]; then
+    die "--dataset-kms-key must be projects/P/locations/L/keyRings/R/cryptoKeys/K"
+  fi
+  if [[ "$allow_ds_only" != "1" && -n "$DATASET_KMS_KEY" && -z "$KMS_KEY" ]]; then
+    die "--dataset-kms-key needs --kms-key"
+  fi
+  return 0
+}
+
+# kms_key_for PROJECT LOCATION -> key resource name ("" when KMS_KEY is unset).
+kms_key_for() {
+  local proj="$1" loc
+  loc="$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')"
+  [[ -z "${KMS_KEY:-}" ]] && return 0
+  if [[ "$KMS_KEY" == "auto" ]]; then
+    printf 'projects/%s/locations/%s/keyRings/%s/cryptoKeys/%s' "$proj" "$loc" "$ACP_CMEK_RING" "$ACP_CMEK_KEY_ID"
+  else
+    printf '%s' "$KMS_KEY"
+  fi
+}
+
+# cmek_vars PROJECT REGION DATASET_LOCATION
+cmek_vars() {
+  local proj="$1" reg="$2" dsloc="${3:-$2}"
+  REGION_KMS_KEY="$(kms_key_for "$proj" "$reg")"
+  DATASET_KMS_KEY_EFFECTIVE="${DATASET_KMS_KEY:-$(kms_key_for "$proj" "$dsloc")}"
+  CMEK_BUCKET_FLAGS=()
+  CMEK_AR_FLAGS=()
+  CMEK_RUN_FLAGS=()
+  CMEK_BQ_FLAGS=()
+  if [[ -n "$REGION_KMS_KEY" ]]; then
+    CMEK_BUCKET_FLAGS=(--default-encryption-key="$REGION_KMS_KEY")
+    CMEK_AR_FLAGS=(--kms-key="$REGION_KMS_KEY")
+    CMEK_RUN_FLAGS=(--key="$REGION_KMS_KEY")
+  fi
+  if [[ -n "$DATASET_KMS_KEY_EFFECTIVE" ]]; then
+    CMEK_BQ_FLAGS=(--default_kms_key="$DATASET_KMS_KEY_EFFECTIVE")
+  fi
+  return 0
+}
+
+_acp_ensure_kms_key() {
+  local key="$1" kproj loc ring kid next_rot
+  kproj="$(kms_key_project "$key")"
+  loc="$(kms_key_location "$key")"
+  ring="${key#*/keyRings/}"; ring="${ring%%/*}"
+  kid="${key##*/cryptoKeys/}"
+  if ! gcloud kms keyrings describe "$ring" --location="$loc" --project="$kproj" >/dev/null 2>&1 </dev/null; then
+    run gcloud kms keyrings create "$ring" --location="$loc" --project="$kproj" --quiet \
+      || die "could not create Cloud KMS key ring ${ring} in ${loc} (project ${kproj}; needs roles/cloudkms.admin)"
+  fi
+  if ! gcloud kms keys describe "$kid" --keyring="$ring" --location="$loc" --project="$kproj" >/dev/null 2>&1 </dev/null; then
+    next_rot="$(python3 -c 'import datetime;print((datetime.datetime.now(datetime.timezone.utc)+datetime.timedelta(days=90)).strftime("%Y-%m-%dT%H:%M:%SZ"))')"
+    run gcloud kms keys create "$kid" --keyring="$ring" --location="$loc" --project="$kproj" \
+      --purpose=encryption --rotation-period=90d --next-rotation-time="$next_rot" --quiet \
+      || die "could not create Cloud KMS key ${key}"
+  fi
+}
+
+_acp_kms_key_has_member() {
+  local key="$1" member="$2" kproj loc ring kid pol_json
+  kproj="$(kms_key_project "$key")"
+  loc="$(kms_key_location "$key")"
+  ring="${key#*/keyRings/}"; ring="${ring%%/*}"
+  kid="${key##*/cryptoKeys/}"
+  pol_json="$(gcloud kms keys get-iam-policy "$kid" --keyring="$ring" --location="$loc" \
+    --project="$kproj" --format=json </dev/null 2>/dev/null || true)"
+  [[ "$pol_json" == *"{"* ]] || return 1
+  python3 - "$pol_json" "$member" "$ACP_CMEK_ROLE" <<'PYKMS'
+import json, sys
+raw, want_m, want_r = sys.argv[1], sys.argv[2].lower(), sys.argv[3]
+try:
+    doc = json.loads(raw[raw.index("{"):])
+except ValueError:
+    sys.exit(1)
+for b in doc.get("bindings") or []:
+    if isinstance(b, dict) and b.get("role") == want_r and not b.get("condition"):
+        if any(str(m).lower() == want_m for m in (b.get("members") or [])):
+            sys.exit(0)
+sys.exit(1)
+PYKMS
+}
+
+# _acp_grant_cmek_key KEY MEMBER HUB_PROJECT [OPTIONAL=0]
+# Central-KMS pre-grant safe: checks get-iam-policy first and warns (without dying) on PERMISSION_DENIED
+# when the key lives in a separate KMS host project where a central KMS admin pre-grants service agents.
+_acp_grant_cmek_key() {
+  local key="$1" member="$2" hub="$3" optional="${4:-0}" kproj loc ring kid err attempt rc=0
+  kproj="$(kms_key_project "$key")"
+  loc="$(kms_key_location "$key")"
+  ring="${key#*/keyRings/}"; ring="${ring%%/*}"
+  kid="${key##*/cryptoKeys/}"
+  if _acp_kms_key_has_member "$key" "$member"; then
+    info "KMS key ${key} already grants ${ACP_CMEK_ROLE} to ${member}"
+    return 0
+  fi
+  err="$(mktemp)"
+  for attempt in 1 2 3 4; do
+    if gcloud kms keys add-iam-policy-binding "$kid" --keyring="$ring" --location="$loc" \
+        --project="$kproj" --member="$member" --role="$ACP_CMEK_ROLE" --condition=None --quiet >/dev/null 2>"$err" </dev/null; then
+      rm -f "$err"
+      return 0
+    fi
+    rc=$?
+    if [[ $attempt -lt 4 ]] && { is_service_disabled_error "$err" \
+        || { grep -Eiq 'does not exist|NOT_FOUND|ABORTED|CONFLICT|UNAVAILABLE|409|429|concurrent' "$err" \
+             && ! grep -Eiq 'PERMISSION_DENIED|does not have permission|403' "$err"; }; }; then
+      _retry_sleep_common 8
+      continue
+    fi
+    break
+  done
+  local manual_cmd="gcloud kms keys add-iam-policy-binding ${kid} --keyring=${ring} --location=${loc} --project=${kproj} --member=\"${member}\" --role=\"${ACP_CMEK_ROLE}\""
+  if [[ "$kproj" != "$hub" ]] && grep -Eiq 'PERMISSION_DENIED|does not have permission|403' "$err"; then
+    rm -f "$err"
+    warn "cannot grant ${ACP_CMEK_ROLE} on central KMS key ${key} to ${member} (no IAM admin permission on ${kproj}; continuing assuming a KMS administrator pre-granted it). If resource creation fails, run: ${manual_cmd}"
+    return 0
+  fi
+  local detail
+  detail="$(tail -n 2 "$err" 2>/dev/null | tr '\n' ' ')"
+  rm -f "$err"
+  if [[ "$optional" == "1" ]]; then
+    warn "could not grant ${ACP_CMEK_ROLE} on ${key} to ${member}: ${detail}. Run manually: ${manual_cmd}"
+    return 1
+  fi
+  die "could not grant ${ACP_CMEK_ROLE} on ${key} to ${member} (needs roles/cloudkms.admin on ${kproj}): ${detail}
+  Run: ${manual_cmd}"
+}
+
+_acp_grant_bq_cmek() {  # _acp_grant_bq_cmek DATASET_PROJECT KEY HUB_PROJECT [OPTIONAL=0]
+  local ds_proj="$1" key="$2" hub="$3" optional="${4:-0}" bq_sa="" pnum=""
+  [[ -n "$key" ]] || return 0
+  [[ "${DRY_RUN:-0}" == "1" ]] && { info "[dry-run] grant ${ACP_CMEK_ROLE} on ${key} to BigQuery encryption service account of ${ds_proj}"; return 0; }
+  gcloud services enable bigquery.googleapis.com --project="$ds_proj" --quiet >/dev/null 2>&1 </dev/null || true
+  bq_sa="$(bq --headless --project_id="$ds_proj" show --encryption_service_account 2>/dev/null \
+    | grep -Eo '[a-z0-9.-]+@bigquery-encryption\.iam\.gserviceaccount\.com' | head -n 1 || true)"
+  if [[ -z "$bq_sa" ]]; then
+    pnum="$(gcloud projects describe "$ds_proj" --format='value(projectNumber)' 2>/dev/null | tail -n 1 | tr -d '[:space:]' || true)"
+    [[ "$pnum" =~ ^[0-9]+$ ]] && bq_sa="bq-${pnum}@bigquery-encryption.iam.gserviceaccount.com"
+  fi
+  if [[ -z "$bq_sa" ]]; then
+    warn "could not determine BigQuery encryption service account for ${ds_proj}; grant ${ACP_CMEK_ROLE} on ${key} manually if dataset creation fails"
+    return 0
+  fi
+  _acp_grant_cmek_key "$key" "serviceAccount:${bq_sa}" "$hub" "$optional"
+}
+
+# ensure_cmek PROJECT REGION DATASET_LOCATION [DATASET_PROJECTS_CSV] [DATASET_ONLY=0]
+# Idempotent; no-op when neither KMS_KEY nor DATASET_KMS_KEY is set.
+# Skips enabling cloudkms.googleapis.com on PROJECT when all keys live in a central KMS host project.
+ensure_cmek() {
+  local project="$1" region="$2" dsloc="${3:-$2}" ds_csv="${4:-$1}" dataset_only="${5:-0}"
+  cmek_vars "$project" "$region" "$dsloc"
+  [[ -n "$REGION_KMS_KEY" || -n "$DATASET_KMS_KEY_EFFECTIVE" ]] || return 0
+  log "CMEK: Cloud KMS key(s) and service agent grants (${REGION_KMS_KEY:-$DATASET_KMS_KEY_EFFECTIVE})"
+  if [[ "${DRY_RUN:-0}" == "1" ]]; then
+    if [[ "$dataset_only" == "1" ]]; then
+      info "[dry-run] ensure Cloud KMS key ${DATASET_KMS_KEY_EFFECTIVE} and grant ${ACP_CMEK_ROLE} to BigQuery encryption service account(s) (${ds_csv})"
+    else
+      info "[dry-run] ensure Cloud KMS key ${REGION_KMS_KEY} (+ dataset key ${DATASET_KMS_KEY_EFFECTIVE}) and grant ${ACP_CMEK_ROLE} to GCS, Secret Manager, Artifact Registry, Cloud Run, Cloud Scheduler and BigQuery service agents"
+      info "[dry-run] gcloud scheduler cmek-config update --location=${region} --kms-key-name=${REGION_KMS_KEY} --project=${project}"
+    fi
+    return 0
+  fi
+  local need_local_kms=0
+  if [[ "${KMS_KEY:-}" == "auto" ]]; then
+    need_local_kms=1
+  else
+    [[ "$dataset_only" != "1" && -n "$REGION_KMS_KEY" && "$(kms_key_project "$REGION_KMS_KEY")" == "$project" ]] && need_local_kms=1
+    [[ -n "$DATASET_KMS_KEY_EFFECTIVE" && "$(kms_key_project "$DATASET_KMS_KEY_EFFECTIVE")" == "$project" ]] && need_local_kms=1
+  fi
+  if [[ "$need_local_kms" == "1" ]]; then
+    run gcloud services enable cloudkms.googleapis.com --project="$project" --quiet >/dev/null 2>&1 || true
+  else
+    info "CMEK key is in a separate KMS host project; skipping cloudkms.googleapis.com enable on ${project}"
+  fi
+  if [[ "${KMS_KEY:-}" == "auto" ]]; then
+    if [[ "$dataset_only" != "1" && -n "$REGION_KMS_KEY" ]]; then
+      _acp_ensure_kms_key "$REGION_KMS_KEY"
+    fi
+    if [[ -z "${DATASET_KMS_KEY:-}" && -n "$DATASET_KMS_KEY_EFFECTIVE" ]]; then
+      if [[ "$dataset_only" == "1" || "$DATASET_KMS_KEY_EFFECTIVE" != "$REGION_KMS_KEY" ]]; then
+        _acp_ensure_kms_key "$DATASET_KMS_KEY_EFFECTIVE"
+      fi
+    fi
+  fi
+  local rloc dloc lower_reg lower_ds
+  lower_reg="$(printf '%s' "$region" | tr '[:upper:]' '[:lower:]')"
+  lower_ds="$(printf '%s' "$dsloc" | tr '[:upper:]' '[:lower:]')"
+  if [[ "$dataset_only" != "1" && -n "$REGION_KMS_KEY" ]]; then
+    rloc="$(kms_key_location "$REGION_KMS_KEY")"
+    [[ "$rloc" == "$lower_reg" ]] \
+      || warn "--kms-key is in ${rloc}, deployment region is ${region}: Cloud Storage, Artifact Registry, Secret Manager, Cloud Run and Cloud Scheduler need a key in ${region}"
+  fi
+  if [[ -n "$DATASET_KMS_KEY_EFFECTIVE" ]]; then
+    dloc="$(kms_key_location "$DATASET_KMS_KEY_EFFECTIVE")"
+    [[ "$dloc" == "$lower_ds" ]] \
+      || die "BigQuery dataset KMS key is in ${dloc} but dataset location is ${dsloc}: pass --dataset-kms-key with a key in ${dsloc} (or --kms-key auto)"
+  fi
+  if [[ "$dataset_only" != "1" && -n "$REGION_KMS_KEY" ]]; then
+    local num="${PROJECT_NUMBER:-}" gcs_sa="" member=""
+    [[ "$num" =~ ^[0-9]+$ ]] || num="$(gcloud projects describe "$project" --format='value(projectNumber)' 2>/dev/null | tail -n 1 | tr -d '[:space:]' || true)"
+    [[ "$num" =~ ^[0-9]+$ ]] || die "cannot read project number of ${project}"
+    ensure_service_identities "$project" "$num" secretmanager.googleapis.com artifactregistry.googleapis.com run.googleapis.com
+    gcs_sa="$(gcloud storage service-agent --project="$project" 2>/dev/null </dev/null \
+      | grep -Eo '[a-z0-9.-]+@gs-project-accounts\.iam\.gserviceaccount\.com' | head -n 1 || true)"
+    [[ -n "$gcs_sa" ]] || gcs_sa="service-${num}@gs-project-accounts.iam.gserviceaccount.com"
+    for member in "serviceAccount:${gcs_sa}" \
+                  "serviceAccount:service-${num}@gcp-sa-secretmanager.iam.gserviceaccount.com" \
+                  "serviceAccount:service-${num}@gcp-sa-artifactregistry.iam.gserviceaccount.com" \
+                  "serviceAccount:service-${num}@serverless-robot-prod.iam.gserviceaccount.com"; do
+      _acp_grant_cmek_key "$REGION_KMS_KEY" "$member" "$project" 0
+    done
+    # Cloud Scheduler per-location CMEK config (required when gcp.restrictNonCmekServices lists cloudscheduler.googleapis.com).
+    if gcloud services enable cloudscheduler.googleapis.com --project="$project" --quiet >/dev/null 2>&1 </dev/null; then
+      local existing_sched_kms="" region_kms_by_num="${REGION_KMS_KEY/#projects\/${project}\//projects/${num}/}"
+      existing_sched_kms="$(gcloud scheduler cmek-config describe --location="$region" --project="$project" \
+        --format='value(kmsKeyName)' </dev/null 2>/dev/null | head -n 1 | tr -d '[:space:]' || true)"
+      if [[ -n "$existing_sched_kms" && "$existing_sched_kms" != "$REGION_KMS_KEY" && "$existing_sched_kms" != "$region_kms_by_num" ]]; then
+        warn "Cloud Scheduler in ${region} (project ${project}) already uses a different CMEK key (${existing_sched_kms}); skipping overwrite with ${REGION_KMS_KEY}. To replace it manually: gcloud scheduler cmek-config update --location=${region} --kms-key-name=${REGION_KMS_KEY} --project=${project}"
+      elif [[ -n "$existing_sched_kms" ]]; then
+        info "Cloud Scheduler CMEK config (${region}) already uses ${existing_sched_kms}"
+      else
+        ensure_service_identities "$project" "$num" cloudscheduler.googleapis.com
+        _acp_grant_cmek_key "$REGION_KMS_KEY" "serviceAccount:service-${num}@gcp-sa-cloudscheduler.iam.gserviceaccount.com" "$project" 1 || true
+        local sched_try sched_ok=0
+        for sched_try in 1 2 3 4 5; do
+          if gcloud scheduler cmek-config update --location="$region" --kms-key-name="$REGION_KMS_KEY" \
+              --project="$project" --quiet >/dev/null 2>&1 </dev/null; then
+            sched_ok=1
+            break
+          fi
+          [[ $sched_try -lt 5 ]] && _retry_sleep_common "$((sched_try * 10))"
+        done
+        if [[ "$sched_ok" == "1" ]]; then
+          info "Cloud Scheduler CMEK config (${region}) -> ${REGION_KMS_KEY}"
+        else
+          warn "could not set Cloud Scheduler CMEK config in ${region}; if cloudscheduler.googleapis.com requires CMEK run: gcloud scheduler cmek-config update --location=${region} --kms-key-name=${REGION_KMS_KEY} --project=${project}"
+        fi
+      fi
+    else
+      warn "cloudscheduler.googleapis.com could not be enabled; Scheduler CMEK config skipped"
+    fi
+  fi
+  if [[ -n "$DATASET_KMS_KEY_EFFECTIVE" && -n "$ds_csv" ]]; then
+    local -a ds_list=()
+    local dsp="" opt_ds=0
+    IFS=',' read -r -a ds_list <<<"$ds_csv"
+    for dsp in ${ds_list[@]+"${ds_list[@]}"}; do
+      dsp="$(trim_ws "$dsp")"
+      [[ -n "$dsp" ]] || continue
+      opt_ds=0
+      [[ "$dsp" != "$project" ]] && opt_ds=1
+      _acp_grant_bq_cmek "$dsp" "$DATASET_KMS_KEY_EFFECTIVE" "$project" "$opt_ds" || true
+    done
+  fi
+  return 0
+}
+
 # ensure_secret_created SECRET_NAME PROJECT REGION
 # Creates an empty Secret Manager secret if missing. Prefers regional user-managed replication in REGION so
-# organizations enforcing constraints/gcp.resourceLocations (for example asia-northeast3 only) succeed, and
-# falls back to automatic replication if needed.
+# organizations enforcing constraints/gcp.resourceLocations (for example asia-northeast3 only) succeed. When
+# REGION_KMS_KEY is set, uses a user-managed replication policy file with CMEK (never falls back to automatic).
 ensure_secret_created() {
   local secret="$1" project="$2" region="$3"
   if gcloud secrets describe "$secret" --project "$project" >/dev/null 2>&1; then
     return 0
   fi
   if [[ "${DRY_RUN:-0}" == "1" ]]; then
-    info "[dry-run] create secret ${secret} in ${region}"
+    info "[dry-run] create secret ${secret} in ${region}${REGION_KMS_KEY:+ (CMEK ${REGION_KMS_KEY})}"
     return 0
   fi
-  local sm_err sm_attempt
+  local sm_err sm_attempt repl_file=""
+  local -a repl_args=()
   sm_err="$(mktemp)"
-  for sm_attempt in 1 2 3; do
+  if [[ -n "${REGION_KMS_KEY:-}" ]]; then
+    repl_file="$(mktemp)"
+    printf '{"userManaged":{"replicas":[{"location":"%s","customerManagedEncryption":{"kmsKeyName":"%s"}}]}}' \
+      "$region" "$REGION_KMS_KEY" >"$repl_file"
+    repl_args=(--replication-policy-file="$repl_file")
+  else
+    repl_args=(--replication-policy=user-managed --locations="$region")
+  fi
+  for sm_attempt in 1 2 3 4 5; do
     if gcloud secrets create "$secret" --project "$project" \
-        --replication-policy=user-managed --locations="$region" \
+        "${repl_args[@]}" \
         --labels=app=ai-control-plane >/dev/null 2>"$sm_err"; then
-      rm -f "$sm_err"
+      rm -f "$sm_err" ${repl_file:+"$repl_file"}
       return 0
     fi
     if [[ $sm_attempt -lt 3 ]] && is_service_disabled_error "$sm_err"; then
       _retry_sleep_common "$((sm_attempt * 10))"
       continue
     fi
+    if [[ -n "${REGION_KMS_KEY:-}" && $sm_attempt -lt 5 ]] && is_kms_propagation_error "$sm_err"; then
+      warn "Secret Manager KMS IAM grant still propagating for ${secret} (attempt ${sm_attempt}/5); retrying..."
+      _retry_sleep_common "$((sm_attempt * 10))"
+      continue
+    fi
     break
   done
-  # Where the organization restricts resource locations, the secret is never created with automatic replication
-  # (Google-chosen locations) instead: the regional failure is shown as it is.
-  if [[ "${ORGPOL_LOCATIONS_RESTRICTED:-0}" == "1" ]] || grep -Eiq 'resourceLocations|violates constraint' "$sm_err"; then
+  rm -f ${repl_file:+"$repl_file"}
+  # Where the organization restricts resource locations or CMEK is configured, never fall back to automatic replication.
+  if [[ -n "${REGION_KMS_KEY:-}" || "${ORGPOL_LOCATIONS_RESTRICTED:-0}" == "1" ]] || grep -Eiq 'resourceLocations|violates constraint|restrictNonCmekServices' "$sm_err"; then
     cat "$sm_err" >&2
     rm -f "$sm_err"
-    warn "could not create secret ${secret} in ${region}; not falling back to automatic replication because resource locations are restricted [한국어] 시크릿 ${secret} 를 ${region} 에 만들지 못했습니다(위 오류). 리소스 위치가 제한된 프로젝트라 자동 복제(Google 이 위치 선택)로 대체하지 않았습니다. 확인: gcloud org-policies describe gcp.resourceLocations --project ${project} --effective"
+    warn "could not create secret ${secret} in ${region}; not falling back to automatic replication because resource locations or CMEK are enforced [한국어] 시크릿 ${secret} 를 ${region} 에 만들지 못했습니다(위 오류). 리소스 위치 제한 또는 CMEK 가 설정되어 자동 복제(Google 이 위치 선택)로 대체하지 않았습니다. 확인: gcloud org-policies describe gcp.resourceLocations --project ${project} --effective"
     return 1
   fi
   if gcloud secrets create "$secret" --project "$project" \
@@ -3867,22 +4347,39 @@ ensure_ai_log_sink() {
     # The dataset is created in LOCATION only. It is never moved to another location behind the administrator's back
     # (an earlier fallback to the US multi-region could put audit logs outside the chosen region): a failure stops
     # with its cause and the flag that picks another location.
-    local mk_err
+    local mk_err mk_try mk_ok=0
+    local -a bq_kms_args=()
+    [[ -n "${DATASET_KMS_KEY_EFFECTIVE:-}" ]] && bq_kms_args=(--default_kms_key="$DATASET_KMS_KEY_EFFECTIVE")
     mk_err="$(mktemp)"
     if [[ "${DRY_RUN:-0}" == "1" ]]; then
-      run bq --project_id "$project" --location "$location" mk --dataset \
+      run bq --project_id "$project" --location "$location" mk --dataset ${bq_kms_args[@]+"${bq_kms_args[@]}"} \
         --description "AI audit logs routed for AI Control Plane" "${project}:${dataset}"
-    elif ! bq --project_id "$project" --location "$location" mk --dataset \
-        --description "AI audit logs routed for AI Control Plane" "${project}:${dataset}" 2>"$mk_err"; then
-      if grep -qi "already exists" "$mk_err"; then
-        info "dataset ${project}:${dataset} already exists (reusing)"
-      else
-        cat "$mk_err" >&2
-        rm -f "$mk_err"
-        die "could not create the BigQuery dataset ${project}:${dataset} in ${location} (see the error above). Nothing was created in another location. If ${location} is not a BigQuery location or an organization policy refuses it, re-run with --dataset-location <allowed BigQuery location>.
+      mk_ok=1
+    else
+      for mk_try in 1 2 3 4 5; do
+        if bq --project_id "$project" --location "$location" mk --dataset ${bq_kms_args[@]+"${bq_kms_args[@]}"} \
+            --description "AI audit logs routed for AI Control Plane" "${project}:${dataset}" 2>"$mk_err"; then
+          mk_ok=1
+          break
+        fi
+        if [[ -n "${DATASET_KMS_KEY_EFFECTIVE:-}" && $mk_try -lt 5 ]] && is_kms_propagation_error "$mk_err"; then
+          warn "BigQuery KMS IAM grant still propagating for ${project}:${dataset} (attempt ${mk_try}/5); retrying..."
+          _retry_sleep_common "$((mk_try * 10))"
+          continue
+        fi
+        if grep -qi "already exists" "$mk_err"; then
+          info "dataset ${project}:${dataset} already exists (reusing)"
+          mk_ok=1
+        fi
+        break
+      done
+    fi
+    if [[ "$mk_ok" != "1" ]]; then
+      cat "$mk_err" >&2
+      rm -f "$mk_err"
+      die "could not create the BigQuery dataset ${project}:${dataset} in ${location} (see the error above). Nothing was created in another location. If ${location} is not a BigQuery location or an organization policy refuses it, re-run with --dataset-location <allowed BigQuery location>.
   [한국어 안내] BigQuery 데이터세트 ${project}:${dataset} 를 ${location} 에 만들지 못했습니다(위 오류 참고). 다른 위치(US 등)에 대신 만들지 않았습니다. ${location} 이(가) BigQuery 위치가 아니거나 조직 정책(gcp.resourceLocations)이 막는다면 --dataset-location <허용된 BigQuery 위치> 를 붙여 다시 실행하세요.
    확인: bq --project_id ${project} --location ${location} mk --dataset ${project}:${dataset}_probe (만든 뒤 bq rm -d 로 삭제) / gcloud org-policies describe gcp.resourceLocations --project ${project} --effective"
-      fi
     fi
     rm -f "$mk_err"
   fi
@@ -3939,10 +4436,17 @@ prepare_linked_project_telemetry() {
     if ! bq --project_id "$project" show --dataset "${project}:${dataset}" >/dev/null 2>&1; then
       # Created in the hub's dataset location, or in the configured one: never in a location nobody chose (an earlier
       # fallback to the US multi-region could put a linked project's audit logs outside the chosen region).
-      bq --project_id "$project" --location "$location" mk --dataset \
+      local -a lp_kms_args=() lp_fb_kms_args=()
+      if [[ -n "${DATASET_KMS_KEY_EFFECTIVE:-}" ]]; then
+        [[ "$(kms_key_location "$DATASET_KMS_KEY_EFFECTIVE")" == "$(printf '%s' "$location" | tr '[:upper:]' '[:lower:]')" ]] \
+          && lp_kms_args=(--default_kms_key="$DATASET_KMS_KEY_EFFECTIVE")
+        [[ -n "$fallback_loc" && "$(kms_key_location "$DATASET_KMS_KEY_EFFECTIVE")" == "$(printf '%s' "$fallback_loc" | tr '[:upper:]' '[:lower:]')" ]] \
+          && lp_fb_kms_args=(--default_kms_key="$DATASET_KMS_KEY_EFFECTIVE")
+      fi
+      bq --project_id "$project" --location "$location" mk --dataset ${lp_kms_args[@]+"${lp_kms_args[@]}"} \
         --description "AI audit logs routed for AI Control Plane" "${project}:${dataset}" >/dev/null 2>&1 \
         || { [[ -n "$fallback_loc" && "$fallback_loc" != "$location" ]] \
-             && bq --project_id "$project" --location "$fallback_loc" mk --dataset \
+             && bq --project_id "$project" --location "$fallback_loc" mk --dataset ${lp_fb_kms_args[@]+"${lp_fb_kms_args[@]}"} \
                --description "AI audit logs routed for AI Control Plane" "${project}:${dataset}" >/dev/null 2>&1; } \
         || warn "linked project ${project}: could not create the audit dataset ${project}:${dataset} in ${location}${fallback_loc:+ or ${fallback_loc}}; its audit logs are not routed [한국어] 연결 프로젝트 ${project}: 감사 로그 데이터세트 ${project}:${dataset} 를 ${location} 에 만들지 못해 이 프로젝트의 감사 로그 라우팅을 건너뜁니다. [담당: 연결 프로젝트 소유자] 권한(roles/bigquery.admin) 또는 조직 정책(gcp.resourceLocations)을 확인하세요: bq --project_id ${project} --location ${location} mk --dataset ${project}:${dataset}"
     fi

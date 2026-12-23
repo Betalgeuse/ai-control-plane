@@ -8,7 +8,7 @@ import { h, mount, append, debounce, safeImageUrl } from '../core/dom.js';
 import { icon } from '../core/icons.js';
 import { t, getLocale } from '../core/i18n.js';
 import { fmt, isNum, DASH, initials } from '../core/format.js';
-import { api, isAbort } from '../core/api.js';
+import { api, isAbort, setCsrfToken } from '../core/api.js';
 import { store, isAdmin, session, isModuleEnabled } from '../core/state.js';
 import {
   pageHeader, card, button, banner, badge, statusBadge, switchInput, selectInput, field, textInput, toast, setBusy, kv, chip,
@@ -2191,7 +2191,8 @@ export function openChangePasswordDialog(account) {
     if (newPassword !== confirmIn.value) { errEl.textContent = t('Passwords do not match.'); confirmIn.focus(); return; }
     setBusy(saveBtn, true, t('Saving'));
     try {
-      await api.post('/api/v1/auth/change-password', { currentPassword, newPassword, next: '/' });
+      const res = await api.post('/api/v1/auth/change-password', { currentPassword, newPassword, next: '/' });
+      if (res && res.data && res.data.csrfToken) setCsrfToken(res.data.csrfToken);
       m.close();
       toast({ title: t('Password changed'), text: t('Other sessions of this account were signed out.'), tone: 'success', timeout: 6000 });
     } catch (e) {

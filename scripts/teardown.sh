@@ -32,6 +32,8 @@
 #   --delete-data           also delete the settings bucket, the log sink and the routed telemetry dataset
 #   --delete-roles          also delete the custom roles nothing holds any more
 #   --restore-blocked-users also restore users an administrator blocked
+#   --force-delete-sa       delete service accounts even if some IAM bindings could not be removed (may leave
+#                           deleted:serviceAccount: tombstones)
 #   --dry-run               print what would be removed and change nothing
 #   -y, --yes               do not ask for the project id (required when there is no terminal: CI, pipes)
 #   -h, --help              show this help
@@ -51,6 +53,7 @@ CLI_JOB_REGION=""
 DELETE_DATA=0
 DELETE_ROLES=0
 RESTORE_BLOCKED="false"
+FORCE_DELETE_SA=0
 DRY_RUN=0
 YES=0
 # Prints the comment block at the top of this file.
@@ -69,6 +72,7 @@ while [[ $# -gt 0 ]]; do
     --delete-data) DELETE_DATA=1; shift ;;
     --delete-roles) DELETE_ROLES=1; shift ;;
     --restore-blocked-users) RESTORE_BLOCKED="true"; shift ;;
+    --force-delete-sa) FORCE_DELETE_SA=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     -y|--yes) YES=1; shift ;;
     -h|--help) usage 0 ;;
@@ -202,7 +206,10 @@ ADMIN_SECRET_NAME="$(trim_ws "${ADMIN_SECRET_NAME:-${SERVICE_NAME}-admin-passwor
 CAPS_KEY_SECRET_NAME="$(trim_ws "${CAPS_KEY_SECRET_NAME:-${SERVICE_NAME}-caps-api-key}")"
 CAPS_API_PROJECT="$(normalize_project_id "${CAPS_API_PROJECT:-}")"
 CAPS_API_BASE_URL="$(trim_ws "${CAPS_API_BASE_URL:-}")"
+CAPS_API_SERVICE="$(trim_ws "${CAPS_API_SERVICE:-gcp-ai-usage-caps-api}")"
 [[ -n "$SETTINGS_BUCKET" ]] || SETTINGS_BUCKET="$(default_settings_bucket "$PROJECT_ID" "$SERVICE_NAME")"
+BUILD_BUCKET="$(trim_ws "${BUILD_BUCKET:-}")"
+[[ -n "$BUILD_BUCKET" ]] || BUILD_BUCKET="$(default_build_bucket "$PROJECT_ID" "$SERVICE_NAME")"
 
 SA_EMAIL="${SERVICE_ACCOUNT_ID}@${PROJECT_ID}.iam.gserviceaccount.com"
 BUILD_SA="${SERVICE_NAME:0:21}-build@${PROJECT_ID}.iam.gserviceaccount.com"
@@ -371,12 +378,16 @@ if [[ "$DRY_RUN" == "1" ]]; then
   info "[dry-run] managed deny policy ${DENY_POLICY_ID} on ${PROJECT_ID}${SCAN_PROJECTS:+ and linked projects} (iam_deny deployments: ends every suspension and block it lists): ${DENY_POINTS[*]}"
   info "[dry-run] telemetry route sinks (description \"AI Control Plane telemetry route\") on ${PROJECT_ID}${SCAN_PROJECTS:+ and linked projects}"
   info "[dry-run] IAM bindings on ${PROJECT_ID}${SCAN_PROJECTS:+ and linked projects (${SCAN_PROJECTS})}${QUOTA_PROJECT_ID:+ (quota project: ${QUOTA_PROJECT_ID})} for ${SA_EMAIL}, ${BUILD_SA}, ${SCHEDULER_SA}, ${BRIDGE_SA} (and ${ENFORCER_SA}); scope/org IAM bindings; dataset access on ${AUDIT_PROJECT:-$PROJECT_ID}:${AUDIT_DATASET}"
-  info "[dry-run] service accounts: ${SA_EMAIL}, ${BUILD_SA}, ${SCHEDULER_SA}, ${BRIDGE_SA}, ${ENFORCER_SA}"
+  info "[dry-run] build staging bucket: gs://${BUILD_BUCKET}"
+  if [[ -n "$CAPS_API_PROJECT" && "$CAPS_API_PROJECT" == "$PROJECT_ID" ]]; then
+    info "[dry-run] Caps API invoker binding: roles/run.invoker for serviceAccount:${SA_EMAIL} on ${CAPS_API_SERVICE} (${PROJECT_ID})"
+  fi
+  info "[dry-run] service accounts: ${SA_EMAIL}, ${BUILD_SA}, ${SCHEDULER_SA}, ${BRIDGE_SA}, ${ENFORCER_SA} (skipped if any IAM binding removal fails unless --force-delete-sa)"
   info "[dry-run] secrets: ${SESSION_SECRET_NAME}, ${OAUTH_SECRET_NAME}, ${OAUTH_CONNECT_SECRET_NAME}, ${ADMIN_SECRET_NAME}, ${CAPS_KEY_SECRET_NAME}"
   if [[ "$DELETE_ROLES" == "1" ]]; then
     info "[dry-run] custom roles nothing holds: ${CAP_ROLE_IDS//,/, }, ${ADMIN_MARKER_ID}, ${GATEWAY_MANAGER_ROLE_ID}, ${LICENSE_READER_ROLE_ID}, ${GE_FEATURE_MANAGER_ROLE_ID} (also on linked projects)"
   fi
-  [[ "$DELETE_DATA" == "1" ]] && info "[dry-run] delete gs://${SETTINGS_BUCKET}, log sink ${SINK} and the routed telemetry dataset ${TELEMETRY_DATASET} (only if labelled managed-by=ai-control-plane)"
+  [[ "$DELETE_DATA" == "1" ]] && info "[dry-run] delete gs://${SETTINGS_BUCKET}, log sink ${SINK} (on ${PROJECT_ID}${SCAN_PROJECTS:+ and linked projects}) and the routed telemetry dataset ${TELEMETRY_DATASET} (only if labelled managed-by=ai-control-plane)"
   exit 0
 fi
 if [[ "$YES" != "1" ]]; then
@@ -469,17 +480,77 @@ for rp in ${LINKED_TO_CLEAN[@]+"${LINKED_TO_CLEAN[@]}"}; do
 done
 
 log "Project IAM bindings"
+# Track every SA whose IAM bindings could not be cleanly read or removed (Bash 3.2 safe, no associative arrays).
+# Deleting an SA while any binding remains leaves permanent deleted:serviceAccount: tombstones.
+FAILED_BINDING_MEMBERS=""
+mark_binding_failed() {  # mark_binding_failed MEMBER_OR_EMAIL REASON
+  local email
+  email="$(printf '%s' "${1#serviceAccount:}" | tr '[:upper:]' '[:lower:]')"
+  [[ -n "$email" ]] || return 0
+  if [[ " ${FAILED_BINDING_MEMBERS} " != *" ${email} "* ]]; then
+    FAILED_BINDING_MEMBERS="${FAILED_BINDING_MEMBERS}${FAILED_BINDING_MEMBERS:+ }${email}"
+  fi
+  warn "IAM binding cleanup incomplete for ${email}: $2"
+}
+has_binding_failure() {  # has_binding_failure EMAIL
+  local email
+  email="$(printf '%s' "${1#serviceAccount:}" | tr '[:upper:]' '[:lower:]')"
+  [[ " ${FAILED_BINDING_MEMBERS} " == *" ${email} "* ]]
+}
+_is_iam_binding_absent_err() {
+  grep -Eiq 'NOT_FOUND|not found|does not exist|does not contain|Policy modification failed|no matching binding|not present' "$1" 2>/dev/null
+}
+_is_iam_perm_err() {
+  grep -Eiq 'PERMISSION_DENIED|does not have permission|not authorized|403|forbidden' "$1" 2>/dev/null
+}
+_remove_iam_binding_with_retry() {  # _remove_iam_binding_with_retry ERR_FILE CMD...
+  local err_file="$1" attempt
+  shift
+  for attempt in 1 2 3; do
+    if "$@" >/dev/null 2>"$err_file"; then
+      return 0
+    fi
+    if [[ $attempt -lt 3 ]] && { is_service_disabled_error "$err_file" \
+        || { grep -Eiq 'ABORTED|CONFLICT|UNAVAILABLE|409|429|concurrent' "$err_file" \
+             && ! _is_iam_perm_err "$err_file"; }; }; then
+      _retry_sleep_common 4
+      continue
+    fi
+    return 1
+  done
+  return 1
+}
+
 remove_bindings() {  # remove_bindings PROJECT MEMBER
-  local roles
-  roles="$(gcloud projects get-iam-policy "$1" --flatten='bindings[].members' \
-    --filter="bindings.members:$2" --format='value(bindings.role)' 2>/dev/null | sort -u || true)"
+  local project="$1" member="$2" roles role err_file all_err
+  if ! roles="$(gcloud projects get-iam-policy "$project" --flatten='bindings[].members' \
+      --filter="bindings.members:${member}" --format='value(bindings.role)' 2>/dev/null | sort -u)"; then
+    mark_binding_failed "$member" "could not read IAM policy of project ${project}"
+    return 0
+  fi
+  err_file="$(mktemp)"
+  all_err="$(mktemp)"
   for role in $roles; do
-    if retry quiet gcloud projects remove-iam-policy-binding "$1" --member "$2" --role "$role" --condition=None --quiet; then
-      info "removed ${role} from $2 on $1"
+    if _remove_iam_binding_with_retry "$err_file" gcloud projects remove-iam-policy-binding "$project" \
+        --member "$member" --role "$role" --condition=None --quiet; then
+      info "removed ${role} from ${member} on ${project}"
+      # Also clear any conditional binding for the same (member, role) so no tombstone can survive.
+      if _remove_iam_binding_with_retry "$all_err" gcloud projects remove-iam-policy-binding "$project" \
+          --member "$member" --role "$role" --all --quiet; then
+        :
+      elif ! _is_iam_binding_absent_err "$all_err"; then
+        mark_binding_failed "$member" "could not remove conditional ${role} on project ${project}; run: gcloud projects remove-iam-policy-binding ${project} --member=${member} --role=${role} --all"
+      fi
+    elif _is_iam_perm_err "$err_file"; then
+      mark_binding_failed "$member" "could not remove ${role} on project ${project} (permission denied); run: gcloud projects remove-iam-policy-binding ${project} --member=${member} --role=${role} --all"
+    elif _remove_iam_binding_with_retry "$all_err" gcloud projects remove-iam-policy-binding "$project" \
+        --member "$member" --role "$role" --all --quiet; then
+      info "removed ${role} (including conditional binding) from ${member} on ${project}"
     else
-      info "could not remove ${role} from $2 on $1; remove it in IAM & Admin > IAM"
+      mark_binding_failed "$member" "could not remove ${role} on project ${project}; run: gcloud projects remove-iam-policy-binding ${project} --member=${member} --role=${role} --all"
     fi
   done
+  rm -f "$err_file" "$all_err"
   return 0
 }
 remove_bindings "$PROJECT_ID" "serviceAccount:${SA_EMAIL}"
@@ -487,9 +558,49 @@ remove_bindings "$PROJECT_ID" "serviceAccount:${BUILD_SA}"
 remove_bindings "$PROJECT_ID" "serviceAccount:${SCHEDULER_SA}"
 remove_bindings "$PROJECT_ID" "serviceAccount:${BRIDGE_SA}"
 [[ "$ENFORCER_FOUND" == "1" ]] && remove_bindings "$PROJECT_ID" "serviceAccount:${ENFORCER_SA}"
-quiet gcloud artifacts repositories remove-iam-policy-binding "$AR_REPOSITORY" \
-  --location "$REGION" --project "$PROJECT_ID" \
-  --member "serviceAccount:${BUILD_SA}" --role roles/artifactregistry.writer --quiet || true
+
+# Clean AR repo binding, legacy BUILD_SA bindings on SETTINGS_BUCKET, and dedicated build staging bucket before SA delete.
+_td_err="$(mktemp)"
+if ! gcloud artifacts repositories remove-iam-policy-binding "$AR_REPOSITORY" \
+    --location "$REGION" --project "$PROJECT_ID" \
+    --member "serviceAccount:${BUILD_SA}" --role roles/artifactregistry.writer --quiet >/dev/null 2>"$_td_err"; then
+  if [[ -s "$_td_err" ]] && ! _is_iam_binding_absent_err "$_td_err" && ! grep -Eiq 'was not found|Repository .* not found' "$_td_err"; then
+    mark_binding_failed "$BUILD_SA" "could not remove roles/artifactregistry.writer on AR repo ${AR_REPOSITORY}"
+  fi
+fi
+for _legacy_role in roles/storage.objectAdmin roles/storage.objectViewer; do
+  if gcloud storage buckets remove-iam-policy-binding "gs://${SETTINGS_BUCKET}" \
+      --member "serviceAccount:${BUILD_SA}" --role "$_legacy_role" --quiet >/dev/null 2>"$_td_err"; then
+    info "removed ${_legacy_role} from serviceAccount:${BUILD_SA} on gs://${SETTINGS_BUCKET}"
+  elif [[ -s "$_td_err" ]] && ! _is_iam_binding_absent_err "$_td_err" && ! grep -Eiq 'bucket .* does not exist|was not found' "$_td_err"; then
+    mark_binding_failed "$BUILD_SA" "could not remove ${_legacy_role} on gs://${SETTINGS_BUCKET}"
+  fi
+done
+if gcloud storage buckets describe "gs://${BUILD_BUCKET}" --project "$PROJECT_ID" >/dev/null 2>&1; then
+  for _bb_role in roles/storage.objectViewer roles/storage.objectAdmin; do
+    gcloud storage buckets remove-iam-policy-binding "gs://${BUILD_BUCKET}" \
+      --member "serviceAccount:${BUILD_SA}" --role "$_bb_role" --quiet >/dev/null 2>&1 || true
+  done
+  quiet gcloud storage rm --recursive --all-versions "gs://${BUILD_BUCKET}" --project "$PROJECT_ID" \
+    && info "deleted build staging bucket gs://${BUILD_BUCKET}" \
+    || warn "could not delete build staging bucket gs://${BUILD_BUCKET}; delete it manually: gcloud storage rm --recursive gs://${BUILD_BUCKET}"
+fi
+# Remove Caps API roles/run.invoker binding when hosted in the same project (cross-project command printed in summary).
+if [[ -n "$CAPS_API_PROJECT" && "$CAPS_API_PROJECT" == "$PROJECT_ID" ]]; then
+  _caps_td_region="${CAPS_API_REGION:-}"
+  if [[ -z "$_caps_td_region" && "$CAPS_API_BASE_URL" =~ \.([a-z]+-[a-z]+[0-9]+)\.run\.app ]]; then
+    _caps_td_region="${BASH_REMATCH[1]}"
+  fi
+  [[ -n "$_caps_td_region" ]] || _caps_td_region="$REGION"
+  if gcloud run services remove-iam-policy-binding "$CAPS_API_SERVICE" --project "$CAPS_API_PROJECT" \
+      --region "$_caps_td_region" --member "serviceAccount:${SA_EMAIL}" --role roles/run.invoker \
+      --all --quiet >/dev/null 2>"$_td_err"; then
+    info "removed roles/run.invoker from serviceAccount:${SA_EMAIL} on Caps API ${CAPS_API_SERVICE} (${_caps_td_region})"
+  elif [[ -s "$_td_err" ]] && ! _is_iam_binding_absent_err "$_td_err"; then
+    mark_binding_failed "$SA_EMAIL" "could not remove roles/run.invoker on Caps API ${CAPS_API_SERVICE} (${CAPS_API_PROJECT}/${_caps_td_region}); run: gcloud run services remove-iam-policy-binding ${CAPS_API_SERVICE} --project ${CAPS_API_PROJECT} --region ${_caps_td_region} --member=serviceAccount:${SA_EMAIL} --role=roles/run.invoker --all"
+  fi
+fi
+rm -f "$_td_err"
 
 TORN_LINKED=()
 for lp in ${LINKED_TO_CLEAN[@]+"${LINKED_TO_CLEAN[@]}"}; do
@@ -546,21 +657,33 @@ fi
 remove_dataset_access "${AUDIT_PROJECT:-$PROJECT_ID}" "$AUDIT_DATASET" "$SA_EMAIL"
 
 # Remove folder/organization IAM bindings BEFORE deleting service accounts so no deleted:serviceAccount:
-# tombstones are left behind.
+# tombstones are left behind. Uses `gcloud resource-manager folders` (there is no `gcloud folders` CLI).
 remove_resource_bindings() {  # remove_resource_bindings KIND (folders|organizations) ID MEMBER
-  local kind="$1" rid="$2" member="$3" roles role
-  if roles="$(gcloud "$kind" get-iam-policy "$rid" --flatten='bindings[].members' \
+  local kind="$1" rid="$2" member="$3" roles role err_file cmd_label
+  local -a cmd_prefix=()
+  if [[ "$kind" == "folders" ]]; then
+    cmd_prefix=(gcloud resource-manager folders)
+    cmd_label="gcloud resource-manager folders"
+  else
+    cmd_prefix=(gcloud "$kind")
+    cmd_label="gcloud ${kind}"
+  fi
+  if roles="$("${cmd_prefix[@]}" get-iam-policy "$rid" --flatten='bindings[].members' \
       --filter="bindings.members:${member}" --format='value(bindings.role)' 2>/dev/null | sort -u)"; then
+    err_file="$(mktemp)"
     for role in $roles; do
-      if retry quiet gcloud "$kind" remove-iam-policy-binding "$rid" --member="$member" \
-          --role="$role" --condition=None --quiet; then
+      if _remove_iam_binding_with_retry "$err_file" "${cmd_prefix[@]}" remove-iam-policy-binding "$rid" \
+          --member="$member" --role="$role" --all --quiet; then
         info "removed ${role} from ${member} on ${kind%s} ${rid}"
+      elif _is_iam_binding_absent_err "$err_file"; then
+        :
       else
-        info "could not remove ${role} from ${member} on ${kind%s} ${rid}; run: gcloud ${kind} remove-iam-policy-binding ${rid} --member=${member} --role=${role} --condition=None"
+        mark_binding_failed "$member" "could not remove ${role} on ${kind%s} ${rid}; run: ${cmd_label} remove-iam-policy-binding ${rid} --member=${member} --role=${role} --all"
       fi
     done
+    rm -f "$err_file"
   else
-    info "could not read IAM policy of ${kind%s} ${rid} for ${member}; remove any remaining bindings manually (e.g. roles/browser, roles/iam.securityReviewer)"
+    mark_binding_failed "$member" "could not read IAM policy of ${kind%s} ${rid}; remove any remaining bindings manually (e.g. roles/browser, roles/iam.securityReviewer)"
   fi
   return 0
 }
@@ -579,9 +702,21 @@ fi
 [[ -n "$ORG_ID" ]] || ORG_ID="$(project_org_id "$PROJECT_ID" || true)"
 if [[ -n "$ORG_ID" && "$ORG_ID" =~ ^[0-9]+$ \
     && " ${CLEANED_ORGS[*]-} " != *" ${ORG_ID} "* ]]; then
-  if quiet gcloud organizations remove-iam-policy-binding "$ORG_ID" \
-      --member="serviceAccount:${SA_EMAIL}" --role="roles/iam.securityReviewer" --condition=None --quiet; then
-    info "removed roles/iam.securityReviewer from serviceAccount:${SA_EMAIL} on organization ${ORG_ID}"
+  _org_sa_roles=""
+  if _org_sa_roles="$(gcloud organizations get-iam-policy "$ORG_ID" --flatten='bindings[].members' \
+      --filter="bindings.members:serviceAccount:${SA_EMAIL}" --format='value(bindings.role)' 2>/dev/null)"; then
+    if printf '%s\n' "$_org_sa_roles" | grep -qx 'roles/iam.securityReviewer'; then
+      _org_err="$(mktemp)"
+      if _remove_iam_binding_with_retry "$_org_err" gcloud organizations remove-iam-policy-binding "$ORG_ID" \
+          --member="serviceAccount:${SA_EMAIL}" --role="roles/iam.securityReviewer" --all --quiet; then
+        info "removed roles/iam.securityReviewer from serviceAccount:${SA_EMAIL} on organization ${ORG_ID}"
+      elif ! _is_iam_binding_absent_err "$_org_err"; then
+        mark_binding_failed "$SA_EMAIL" "could not remove roles/iam.securityReviewer on organization ${ORG_ID}; run: gcloud organizations remove-iam-policy-binding ${ORG_ID} --member=serviceAccount:${SA_EMAIL} --role=roles/iam.securityReviewer --all"
+      fi
+      rm -f "$_org_err"
+    fi
+  else
+    info "could not read organization ${ORG_ID} IAM policy for serviceAccount:${SA_EMAIL}; if you granted roles/iam.securityReviewer at org level, remove it manually"
   fi
 fi
 
@@ -589,20 +724,34 @@ if [[ "$ENFORCER_FOUND" == "1" ]]; then
   # Organization roles of deny-policy enforcement, removed while the accounts still exist (bindings of a deleted
   # account remain as deleted:serviceAccount:... entries, which grant nothing).
   log "Organization roles"
+  _org_err="$(mktemp)"
   for pair in "serviceAccount:${ENFORCER_SA}|roles/iam.denyAdmin" "serviceAccount:${SA_EMAIL}|roles/iam.denyReviewer"; do
     member="${pair%%|*}"
     role="${pair#*|}"
-    if [[ -n "$ORG_ID" ]] && quiet gcloud organizations remove-iam-policy-binding "$ORG_ID" --member="$member" \
-        --role="$role" --condition=None --quiet; then
-      info "removed ${role} from ${member} on organization ${ORG_ID}"
+    if [[ -n "$ORG_ID" ]]; then
+      if _remove_iam_binding_with_retry "$_org_err" gcloud organizations remove-iam-policy-binding "$ORG_ID" \
+          --member="$member" --role="$role" --all --quiet; then
+        info "removed ${role} from ${member} on organization ${ORG_ID}"
+      elif _is_iam_binding_absent_err "$_org_err"; then
+        info "${role} of ${member} not present on organization ${ORG_ID}"
+      else
+        mark_binding_failed "$member" "could not remove ${role} on organization ${ORG_ID}; run: gcloud organizations remove-iam-policy-binding ${ORG_ID} --member=${member} --role=${role} --all"
+      fi
     else
       info "${role} of ${member} not removed (absent, or an organization administrator removes it): gcloud organizations remove-iam-policy-binding ${ORG_ID:-ORGANIZATION_ID} --member=${member} --role=${role} --condition=None"
     fi
   done
+  rm -f "$_org_err"
 fi
 
 log "Service accounts"
+SKIPPED_SA_DELETE=0
 for sa in "$SA_EMAIL" "$BUILD_SA" "$SCHEDULER_SA" "$BRIDGE_SA" "$ENFORCER_SA"; do
+  if has_binding_failure "$sa" && [[ "$FORCE_DELETE_SA" != "1" ]]; then
+    warn "refusing to delete ${sa}: one or more IAM bindings could not be removed (deleting now would leave permanent deleted:serviceAccount: tombstones). Remove the remaining bindings above and re-run, or pass --force-delete-sa to override."
+    SKIPPED_SA_DELETE=$((SKIPPED_SA_DELETE + 1))
+    continue
+  fi
   quiet gcloud iam service-accounts delete "$sa" --project "$PROJECT_ID" --quiet && info "deleted ${sa}" || info "${sa} not found"
 done
 
@@ -676,11 +825,15 @@ if [[ "$DELETE_DATA" == "1" ]]; then
     && info "deleted gs://${SETTINGS_BUCKET}" || info "gs://${SETTINGS_BUCKET} not found"
   # The sink's writer identity is usually the project's shared Logging service agent: its roles are
   # never touched here (other sinks depend on them).
-  if gcloud logging sinks describe "$SINK" --project "$PROJECT_ID" >/dev/null 2>&1; then
-    quiet gcloud logging sinks delete "$SINK" --project "$PROJECT_ID" --quiet && info "deleted sink ${SINK}"
-  else
-    info "sink ${SINK} not found"
-  fi
+  for _lp_sink in "$PROJECT_ID" ${TORN_LINKED[@]+"${TORN_LINKED[@]}"}; do
+    if gcloud logging sinks describe "$SINK" --project "$_lp_sink" >/dev/null 2>&1; then
+      quiet gcloud logging sinks delete "$SINK" --project "$_lp_sink" --quiet \
+        && info "deleted sink ${SINK} on ${_lp_sink}" \
+        || warn "could not delete sink ${SINK} on ${_lp_sink}"
+    else
+      info "sink ${SINK} not found on ${_lp_sink}"
+    fi
+  done
   # The routed telemetry dataset is deleted only when this control plane created it (label managed-by).
   if bq --project_id "$PROJECT_ID" show --format=json "${PROJECT_ID}:${TELEMETRY_DATASET}" 2>/dev/null \
       | python3 -c 'import json,sys; raw=sys.stdin.read(); data=json.loads(raw[raw.index("{"):]); sys.exit(0 if (data.get("labels") or {}).get("managed-by") == "ai-control-plane" else 3)' 2>/dev/null; then
@@ -696,11 +849,27 @@ fi
 log "Kept on purpose"
 info "BigQuery dataset (your audit logs):   bq rm -r -d ${PROJECT_ID}:${AUDIT_DATASET}"
 if [[ ${#TORN_LINKED[@]} -gt 0 ]]; then
-  info "Linked project audit datasets and log sinks (kept by default):"
-  for lp in "${TORN_LINKED[@]}"; do
-    info "  bq rm -r -d ${lp}:${AUDIT_DATASET}"
-    info "  gcloud logging sinks delete ${SINK} --project ${lp}"
-  done
+  if [[ "$DELETE_DATA" == "1" ]]; then
+    info "Linked project audit datasets (kept by default):"
+    for lp in "${TORN_LINKED[@]}"; do
+      info "  bq rm -r -d ${lp}:${AUDIT_DATASET}"
+    done
+  else
+    info "Linked project audit datasets and log sinks (kept by default):"
+    for lp in "${TORN_LINKED[@]}"; do
+      info "  bq rm -r -d ${lp}:${AUDIT_DATASET}"
+      info "  gcloud logging sinks delete ${SINK} --project ${lp}"
+    done
+  fi
+fi
+if [[ -n "$CAPS_API_PROJECT" && "$CAPS_API_PROJECT" != "$PROJECT_ID" ]]; then
+  _caps_hint_region="${CAPS_API_REGION:-}"
+  if [[ -z "$_caps_hint_region" && "$CAPS_API_BASE_URL" =~ \.([a-z]+-[a-z]+[0-9]+)\.run\.app ]]; then
+    _caps_hint_region="${BASH_REMATCH[1]}"
+  fi
+  [[ -n "$_caps_hint_region" ]] || _caps_hint_region="$REGION"
+  info "Caps API invoker binding (cross-project ${CAPS_API_PROJECT}): if granted, remove it:"
+  info "  gcloud run services remove-iam-policy-binding ${CAPS_API_SERVICE} --project ${CAPS_API_PROJECT} --region ${_caps_hint_region} --member=serviceAccount:${SA_EMAIL} --role=roles/run.invoker --all"
 fi
 CAPS_KEY_PROJ_HINT="${CAPS_API_PROJECT:-<CAPS_PROJECT_ID>}"
 CAPS_KEY_LABEL="ai-control-plane@${PROJECT_ID}"
@@ -721,4 +890,8 @@ if [[ "$DELETE_ROLES" != "1" ]]; then
     info "  gcloud iam roles delete ${LICENSE_READER_ROLE_ID} --project ${lr_project}"
     info "  gcloud iam roles delete ${GE_FEATURE_MANAGER_ROLE_ID} --project ${lr_project}"
   done
+fi
+if [[ "${SKIPPED_SA_DELETE:-0}" -gt 0 ]]; then
+  warn "teardown finished with ${SKIPPED_SA_DELETE} service account(s) kept to prevent deleted:serviceAccount: tombstones; remove remaining IAM bindings and re-run (or pass --force-delete-sa)."
+  exit 1
 fi

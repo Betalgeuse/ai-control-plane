@@ -24,6 +24,8 @@
 #   --ge-locations LIST     Gemini Enterprise locations to check (default: global,us,eu)
 #   --dataset NAME          BigQuery dataset name (default: ge_analytics)
 #   --service-name NAME     dashboard service name; the sink is NAME-ai-logs (default: ai-control-plane)
+#   --kms-key auto|KEY      CMEK key for the BigQuery dataset (auto creates ai-control-plane-cmek in --dataset-location)
+#   --dataset-kms-key KEY   explicit CMEK key for the BigQuery dataset (overrides --kms-key location)
 #   --dry-run               print what would change and change nothing
 set -euo pipefail
 export CLOUDSDK_CORE_DISABLE_PROMPTS=1
@@ -42,9 +44,11 @@ SERVICE_NAME="ai-control-plane"
 GE_LOCATIONS="$GE_LOCATIONS_ALL"
 DATA_ACCESS_LOGS=true
 LOG_PROMPTS=true
+KMS_KEY="${KMS_KEY:-}"
+DATASET_KMS_KEY="${DATASET_KMS_KEY:-}"
 DRY_RUN=0
 
-usage() { sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"; exit "${1:-0}"; }
 need() { [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || die "$1 needs a value"; }
 normalize_cli_args "$@"
 set -- ${NORMALIZED_ARGS[@]+"${NORMALIZED_ARGS[@]}"}
@@ -62,6 +66,8 @@ while [[ $# -gt 0 ]]; do
     --no-data-access-logs) DATA_ACCESS_LOGS=false; shift ;;
     --log-prompts) LOG_PROMPTS=true; shift ;;
     --no-log-prompts) LOG_PROMPTS=false; shift ;;
+    --kms-key) need "$@"; KMS_KEY="$2"; shift 2 ;;
+    --dataset-kms-key) need "$@"; DATASET_KMS_KEY="$2"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help) GUIDE_SKIP_REPORT=1; usage 0 ;;
     *) echo "unknown argument: $1" >&2; GUIDE_SKIP_REPORT=1; usage 2 ;;
@@ -100,6 +106,7 @@ validate_project_id "$PROJECT_ID" "--project"
 [[ "$SERVICE_NAME" =~ ^[a-z][a-z0-9-]{1,40}[a-z0-9]$ ]] || die "--service-name must be 3-42 lowercase letters, digits and hyphens, starting with a letter and ending with a letter or digit"
 GE_LOCATIONS="$(printf '%s' "$GE_LOCATIONS" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
 [[ "$GE_LOCATIONS" =~ ^[a-z0-9-]+(,[a-z0-9-]+)*$ ]] || die "--ge-locations must be a comma-separated list such as global,us,eu"
+validate_cmek_flags 1
 
 bootstrap_foundation_apis "$PROJECT_ID"
 export CLOUDSDK_CORE_PROJECT="$PROJECT_ID"
@@ -115,6 +122,7 @@ log "1/5 Enabling AI, Logging, BigQuery and Governance APIs"
 enable_project_apis "$PROJECT_ID" 0 0 1
 ensure_service_identities "$PROJECT_ID" "$PROJECT_NUMBER" \
   logging.googleapis.com bigquery.googleapis.com discoveryengine.googleapis.com aiplatform.googleapis.com modelarmor.googleapis.com dlp.googleapis.com
+ensure_cmek "$PROJECT_ID" "$DATASET_LOCATION" "$DATASET_LOCATION" "$PROJECT_ID" 1
 
 log "2/5 Routing AI logs to BigQuery (${PROJECT_ID}:${DATASET} in ${DATASET_LOCATION})"
 ensure_ai_log_sink "$PROJECT_ID" "$DATASET" "$DATASET_LOCATION" "${SERVICE_NAME}-ai-logs"

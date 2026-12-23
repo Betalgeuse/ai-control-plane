@@ -64,6 +64,11 @@
 #   --vpc-subnet NAME       Subnet for --vpc-network (enable Private Google Access on it; "none" clears)
 #   --vpc-egress MODE       Cloud Run VPC egress mode when --vpc-network is set: all-traffic (default) or
 #                           private-ranges-only
+#   --ingress MODE          Cloud Run ingress: all | internal-and-cloud-load-balancing | internal (auto-adapted under
+#                           run.allowedIngress when omitted)
+#   --kms-key auto|KEY      CMEK key for GCS buckets, Artifact Registry, secrets, BigQuery dataset, Cloud Run and
+#                           Cloud Scheduler (auto creates ai-control-plane/ai-control-plane-cmek in --region)
+#   --dataset-kms-key KEY   explicit CMEK key for the BigQuery dataset when --dataset-location differs from --region
 #   --settings-bucket NAME  Cloud Storage bucket of the dashboard's settings (default: PROJECT-SERVICE-settings, or the
 #                           bucket the running dashboard uses)
 #   --session-secret NAME   Secret Manager secret that signs sessions (default: SERVICE-session-secret, or the one the
@@ -141,6 +146,9 @@ CLI_MAINTENANCE_SCHEDULE=""
 CLI_VPC_NETWORK=""
 CLI_VPC_SUBNET=""
 CLI_VPC_EGRESS=""
+CLI_INGRESS=""
+CLI_KMS_KEY=""
+CLI_DATASET_KMS_KEY=""
 CLI_PREFLIGHT_STRICT=""
 CLI_IMAGE=""
 CLI_WORKER_POOL=""
@@ -209,6 +217,9 @@ while [[ $# -gt 0 ]]; do
     --vpc-network) need_arg "$@"; CLI_VPC_NETWORK="$2"; shift 2 ;;
     --vpc-subnet) need_arg "$@"; CLI_VPC_SUBNET="$2"; shift 2 ;;
     --vpc-egress) need_arg "$@"; CLI_VPC_EGRESS="$2"; shift 2 ;;
+    --ingress) need_arg "$@"; CLI_INGRESS="$2"; shift 2 ;;
+    --kms-key) need_arg "$@"; CLI_KMS_KEY="$2"; shift 2 ;;
+    --dataset-kms-key) need_arg "$@"; CLI_DATASET_KMS_KEY="$2"; shift 2 ;;
     --image) need_arg "$@"; CLI_IMAGE="$2"; shift 2 ;;
     --worker-pool) need_arg "$@"; CLI_WORKER_POOL="$2"; shift 2 ;;
     --settings-bucket) need_arg "$@"; CLI_SETTINGS_BUCKET="$2"; shift 2 ;;
@@ -346,6 +357,9 @@ fi
 [[ -n "$CLI_VPC_NETWORK" ]] && VPC_NETWORK="$CLI_VPC_NETWORK"
 [[ -n "$CLI_VPC_SUBNET" ]] && VPC_SUBNET="$CLI_VPC_SUBNET"
 [[ -n "$CLI_VPC_EGRESS" ]] && VPC_EGRESS="$CLI_VPC_EGRESS"
+[[ -n "$CLI_INGRESS" ]] && INGRESS="$CLI_INGRESS"
+[[ -n "$CLI_KMS_KEY" ]] && KMS_KEY="$CLI_KMS_KEY"
+[[ -n "$CLI_DATASET_KMS_KEY" ]] && DATASET_KMS_KEY="$CLI_DATASET_KMS_KEY"
 [[ -n "$CLI_IMAGE" ]] && IMAGE="$CLI_IMAGE"
 [[ -n "$CLI_WORKER_POOL" ]] && CLOUD_BUILD_WORKER_POOL="$CLI_WORKER_POOL"
 [[ -n "$CLI_PREFLIGHT_STRICT" ]] && PREFLIGHT_STRICT="$CLI_PREFLIGHT_STRICT"
@@ -530,8 +544,8 @@ CAPS_API_SERVICE="$(trim_ws "${CAPS_API_SERVICE:-gcp-ai-usage-caps-api}")"
 AUTO_UPGRADE_CAPS_API="$(trim_ws "${AUTO_UPGRADE_CAPS_API:-true}" | tr '[:upper:]' '[:lower:]')"
 # The Caps API release the hub auto-upgrade (maybe_upgrade_hub_caps_api) builds: a release tag AND the commit that tag
 # must be. Both are fixed in this file on purpose (no environment override): updating them is a reviewed change.
-readonly CAPS_UPGRADE_TAG="v1.10.1"
-readonly CAPS_UPGRADE_COMMIT="172ac0df67ea0a1d759c7f9c1dc1864edad622c6"
+readonly CAPS_UPGRADE_TAG="v1.10.2"
+readonly CAPS_UPGRADE_COMMIT="bcab63930344c8bbdea7f3c8a0f7b8c8a75fda9f"
 case "$(trim_ws "${ROTATE_CAPS_API_KEY:-0}" | tr '[:upper:]' '[:lower:]')" in
   1|true|yes) ROTATE_CAPS_API_KEY=1 ;;
   *) ROTATE_CAPS_API_KEY=0 ;;
@@ -571,6 +585,10 @@ CLOUD_BUILD_WORKER_POOL="$(trim_ws "${CLOUD_BUILD_WORKER_POOL:-}")"
 AR_REPOSITORY="$(trim_ws "${AR_REPOSITORY:-ai-control-plane}")"
 SERVICE_ACCOUNT_ID="$(trim_ws "${SERVICE_ACCOUNT_ID:-${SERVICE_NAME:0:27}-sa}")"
 SETTINGS_BUCKET="$(trim_ws "${SETTINGS_BUCKET:-}")"
+BUILD_BUCKET="$(trim_ws "${BUILD_BUCKET:-}")"
+INGRESS="$(trim_ws "${INGRESS:-}" | tr '[:upper:]' '[:lower:]')"
+KMS_KEY="$(trim_ws "${KMS_KEY:-}")"
+DATASET_KMS_KEY="$(trim_ws "${DATASET_KMS_KEY:-}")"
 SESSION_SECRET_NAME="$(trim_ws "${SESSION_SECRET_NAME:-${SERVICE_NAME}-session-secret}")"
 OAUTH_SECRET_NAME="$(trim_ws "${OAUTH_SECRET_NAME:-${SERVICE_NAME}-oauth-client-secret}")"
 OAUTH_CONNECT_SECRET_NAME="$(trim_ws "${OAUTH_CONNECT_SECRET_NAME:-${SERVICE_NAME}-oauth-connected-secret}")"
@@ -621,6 +639,15 @@ fi
 [[ "$SERVICE_ACCOUNT_ID" =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]$ ]] || die "SERVICE_ACCOUNT_ID '${SERVICE_ACCOUNT_ID}' must be 6-30 lowercase letters, digits and hyphens, starting with a letter and ending with a letter or digit"
 [[ -n "$SETTINGS_BUCKET" ]] || SETTINGS_BUCKET="$(default_settings_bucket "$PROJECT_ID" "$SERVICE_NAME")"
 [[ ${#SETTINGS_BUCKET} -le 63 ]] || die "SETTINGS_BUCKET '${SETTINGS_BUCKET}' is longer than 63 characters; set a shorter SETTINGS_BUCKET"
+[[ -n "$BUILD_BUCKET" ]] || BUILD_BUCKET="$(default_build_bucket "$PROJECT_ID" "$SERVICE_NAME")"
+[[ ${#BUILD_BUCKET} -le 63 ]] || die "BUILD_BUCKET '${BUILD_BUCKET}' is longer than 63 characters; set a shorter BUILD_BUCKET"
+if [[ -n "$INGRESS" ]]; then
+  case "$INGRESS" in
+    all|internal-and-cloud-load-balancing|internal) ;;
+    *) die "--ingress must be all, internal-and-cloud-load-balancing or internal (got '${INGRESS}')" ;;
+  esac
+fi
+validate_cmek_flags 0
 
 # An update must never quietly fork the deployment: a second dashboard in another region, another (empty or stale)
 # settings bucket or another session secret (everybody signed out) is a stop with a guide unless --allow-config-change.
@@ -1016,7 +1043,7 @@ else
   [[ "$CAPS_HEALTH_CODE" == "200" ]] \
     || guide_block caps_api_unhealthy "GET /v1/health returned HTTP ${CAPS_HEALTH_CODE}" "code=${CAPS_HEALTH_CODE}"
   [[ "$CAPS_HEALTH_CODE" == "200" ]] \
-    || preflight_stop "Caps API ${CAPS_API_BASE_URL} is not reachable or not healthy (GET /v1/health returned HTTP ${CAPS_HEALTH_CODE}$( [[ "$CAPS_HEALTH_CODE" == "000" ]] && printf ': %s' "$(tail -n 1 "${CAPS_KEY_DIR}/curl.err" 2>/dev/null)" )). Install the Caps API first or fix CAPS_API_BASE_URL (--caps-api-url), then re-run."
+    || preflight_stop "Caps API ${CAPS_API_BASE_URL} is not reachable or not healthy (GET /v1/health returned HTTP ${CAPS_HEALTH_CODE}$( [[ "$CAPS_HEALTH_CODE" == "000" ]] && printf ': %s' "$(tail -n 1 "${CAPS_KEY_DIR}/curl.err" 2>/dev/null)" )$( [[ "$CAPS_HEALTH_CODE" == "401" || "$CAPS_HEALTH_CODE" == "403" ]] && printf ' - if Cloud Run invoker IAM is enforced, ensure the caller has roles/run.invoker on the Caps API service' )). Install the Caps API first or fix CAPS_API_BASE_URL (--caps-api-url), then re-run."
   _CAPS_HEALTH_META="$(python3 - "${CAPS_KEY_DIR}/body" <<'PYHEALTH'
 import json, sys
 try:
@@ -1084,6 +1111,10 @@ preflight_iap_signin_risk "$PROJECT_ID" "$PROJECT_NUMBER" "$REGION" "$SERVICE_NA
 # Linked projects (--link-projects): access, organization and perimeter of each one (warnings, never a stop).
 preflight_linked_projects "$PROJECT_ID" "$ACCOUNT" "$SA_EMAIL" "${SCAN_PROJECTS:-}"
 preflight_finish
+if [[ -z "$INGRESS" && -n "${ORGPOL_INGRESS-}" ]]; then
+  INGRESS="$ORGPOL_INGRESS"
+  info "run.allowedIngress: using --ingress=${INGRESS}"
+fi
 if [[ "$ORGPOL_VPC_EGRESS" == "1" && -n "$VPC_NETWORK" && "$VPC_EGRESS" != "all-traffic" ]]; then
   warn "run.allowedVPCEgress requires all-traffic; overriding --vpc-egress ${VPC_EGRESS} -> all-traffic"
   VPC_EGRESS="all-traffic"
@@ -1161,6 +1192,7 @@ SID_APIS=(
   bigquery.googleapis.com
 )
 ensure_service_identities "$PROJECT_ID" "$PROJECT_NUMBER" "${SID_APIS[@]}"
+ensure_cmek "$PROJECT_ID" "$REGION" "$DATASET_LOCATION" "${AUDIT_PROJECT:-$PROJECT_ID}" 0
 
 # Caps API key (Secret Manager: SERVICE_NAME-caps-api-key), in this order: CAPS_API_KEY from the environment (stored as a
 # new version), the key the secret already holds (re-run; --rotate-caps-api-key skips it), or a new key issued with the
@@ -1408,16 +1440,36 @@ log "2/8 Settings bucket gs://${SETTINGS_BUCKET}"
 if ! gcloud storage buckets describe "gs://${SETTINGS_BUCKET}" --project "$PROJECT_ID" >/dev/null 2>&1; then
   if [[ "$DRY_RUN" == "1" ]]; then
     run gcloud storage buckets create "gs://${SETTINGS_BUCKET}" --project "$PROJECT_ID" --location "$REGION" \
-      --uniform-bucket-level-access --public-access-prevention
-  elif ! gcloud storage buckets create "gs://${SETTINGS_BUCKET}" --project "$PROJECT_ID" --location "$REGION" \
-      --uniform-bucket-level-access --public-access-prevention 2>"$GCLOUD_ERR"; then
-    if grep -Eiq 'not available|already exists|409|CONFLICT' "$GCLOUD_ERR"; then
-      die "settings bucket name gs://${SETTINGS_BUCKET} is already taken globally in Cloud Storage: $(tail -n 2 "$GCLOUD_ERR")
+      --uniform-bucket-level-access --public-access-prevention ${CMEK_BUCKET_FLAGS[@]+"${CMEK_BUCKET_FLAGS[@]}"}
+    run gcloud storage buckets update "gs://${SETTINGS_BUCKET}" --versioning
+    info "[dry-run] set 50-version noncurrent lifecycle rule on gs://${SETTINGS_BUCKET}"
+  else
+    _sb_ok=0
+    for _sb_try in 1 2 3 4 5; do
+      if gcloud storage buckets create "gs://${SETTINGS_BUCKET}" --project "$PROJECT_ID" --location "$REGION" \
+          --uniform-bucket-level-access --public-access-prevention ${CMEK_BUCKET_FLAGS[@]+"${CMEK_BUCKET_FLAGS[@]}"} 2>"$GCLOUD_ERR"; then
+        _sb_ok=1
+        break
+      fi
+      if grep -Eiq 'not available|already exists|409|CONFLICT' "$GCLOUD_ERR"; then
+        die "settings bucket name gs://${SETTINGS_BUCKET} is already taken globally in Cloud Storage: $(tail -n 2 "$GCLOUD_ERR")
   Set a unique SETTINGS_BUCKET (for example SETTINGS_BUCKET=\"${PROJECT_ID}-acp-settings-2\") in deploy.${PROJECT_ID}.env or deploy.env and re-run."
-    fi
-    die "could not create settings bucket gs://${SETTINGS_BUCKET}: $(tail -n 3 "$GCLOUD_ERR")"
+      fi
+      if [[ -n "${REGION_KMS_KEY-}" && $_sb_try -lt 5 ]] && is_kms_propagation_error "$GCLOUD_ERR"; then
+        warn "Cloud Storage KMS IAM grant still propagating for gs://${SETTINGS_BUCKET} (attempt ${_sb_try}/5); retrying..."
+        _retry_sleep "$((_sb_try * 10))"
+        continue
+      fi
+      break
+    done
+    [[ "$_sb_ok" == "1" ]] || die "could not create settings bucket gs://${SETTINGS_BUCKET}: $(tail -n 3 "$GCLOUD_ERR")"
+    run gcloud storage buckets update "gs://${SETTINGS_BUCKET}" --versioning
+    _sb_lc="$(mktemp)"
+    printf '%s' '{"rule":[{"action":{"type":"Delete"},"condition":{"numNewerVersions":50,"isLive":false}}]}' >"$_sb_lc"
+    run gcloud storage buckets update "gs://${SETTINGS_BUCKET}" --lifecycle-file="$_sb_lc" >/dev/null 2>&1 \
+      || warn "could not set 50-version noncurrent lifecycle rule on gs://${SETTINGS_BUCKET}"
+    rm -f "$_sb_lc"
   fi
-  run gcloud storage buckets update "gs://${SETTINGS_BUCKET}" --versioning
 fi
 
 # ------------------------------------------------------------------------------- 3. identity & IAM
@@ -1610,6 +1662,56 @@ grant_optional_role "$PROJECT_ID" "serviceAccount:${RUN_SERVICE_AGENT}" "roles/r
 run retry gcloud storage buckets add-iam-policy-binding "gs://${SETTINGS_BUCKET}" \
   --member "serviceAccount:${SA_EMAIL}" --role roles/storage.objectAdmin >/dev/null
 
+# Grant roles/run.invoker on the Caps API Cloud Run service to the ACP runtime service account so runtime calls
+# succeed under run.managed.requireInvokerIam + Domain Restricted Sharing (via X-Serverless-Authorization).
+grant_caps_api_invoker() {
+  local caps_region="${CAPS_API_REGION:-}" manual_cmd="" err="" attempt rc=0
+  if [[ -z "$caps_region" && "$CAPS_API_BASE_URL" =~ \.([a-z]+-[a-z]+[0-9]+)\.run\.app ]]; then
+    caps_region="${BASH_REMATCH[1]}"
+  fi
+  if [[ -z "$CAPS_API_PROJECT" ]]; then
+    [[ -n "$caps_region" ]] || caps_region="$REGION"
+    if [[ "$ORGPOL_REQUIRE_INVOKER_IAM" == "1" || -f "${CAPS_KEY_DIR}/use_id_token" ]]; then
+      warn "CAPS_API_PROJECT is not set; if the Caps API enforces Cloud Run invoker IAM, grant roles/run.invoker to serviceAccount:${SA_EMAIL} manually:"
+      warn "  gcloud run services add-iam-policy-binding ${CAPS_API_SERVICE} --project <CAPS_PROJECT_ID> --region ${caps_region} --member=\"serviceAccount:${SA_EMAIL}\" --role=\"roles/run.invoker\""
+    fi
+    return 0
+  fi
+  if [[ -z "$caps_region" ]]; then
+    caps_region="$(gcloud run services list --project "$CAPS_API_PROJECT" --filter="metadata.name=${CAPS_API_SERVICE}" \
+      --format='value(region)' --limit=1 2>/dev/null | head -n 1 | tr -d '[:space:]' || true)"
+  fi
+  [[ -n "$caps_region" ]] || caps_region="$REGION"
+  manual_cmd="gcloud run services add-iam-policy-binding ${CAPS_API_SERVICE} --project ${CAPS_API_PROJECT} --region ${caps_region} --member=\"serviceAccount:${SA_EMAIL}\" --role=\"roles/run.invoker\""
+  if [[ "$DRY_RUN" == "1" ]]; then
+    info "[dry-run] grant roles/run.invoker to serviceAccount:${SA_EMAIL} on Caps API ${CAPS_API_SERVICE} (${CAPS_API_PROJECT}/${caps_region})"
+    return 0
+  fi
+  err="$(mktemp)"
+  for attempt in 1 2 3; do
+    if gcloud run services add-iam-policy-binding "$CAPS_API_SERVICE" --project "$CAPS_API_PROJECT" \
+        --region "$caps_region" --member "serviceAccount:${SA_EMAIL}" --role roles/run.invoker \
+        --condition=None --quiet >/dev/null 2>"$err"; then
+      rm -f "$err"
+      info "granted roles/run.invoker to serviceAccount:${SA_EMAIL} on Caps API ${CAPS_API_SERVICE} (${CAPS_API_PROJECT}/${caps_region})"
+      return 0
+    fi
+    rc=$?
+    if [[ $attempt -lt 3 ]] && { is_service_disabled_error "$err" \
+        || { grep -Eiq 'does not exist|NOT_FOUND|ABORTED|CONFLICT|UNAVAILABLE|409|429' "$err" \
+             && ! grep -Eiq 'PERMISSION_DENIED|does not have permission|403|service .* could not be found' "$err"; }; }; then
+      _retry_sleep 4
+      continue
+    fi
+    break
+  done
+  warn "could not grant roles/run.invoker to serviceAccount:${SA_EMAIL} on Caps API ${CAPS_API_SERVICE} (${CAPS_API_PROJECT}/${caps_region}): $(tail -n 2 "$err" 2>/dev/null | tr '\n' ' '). If Cloud Run invoker IAM is enforced, ask a ${CAPS_API_PROJECT} administrator to run:
+  ${manual_cmd}"
+  rm -f "$err"
+  return 0
+}
+grant_caps_api_invoker
+
 # Auto-discover BigQuery Billing Export table when BILLING_TABLE is not configured.
 BILLING_SCAN_PROJECT="${BILLING_PROJECT_ID:-$PROJECT_ID}"
 if [[ -z "$BILLING_TABLE" ]]; then
@@ -1735,19 +1837,69 @@ CB_DIR=""
 CAPS_BUILD_TMP=""
 
 cleanup_build_staging() {
-  if [[ "${BUILD_UPLOADED-0}" == "1" && -n "${SETTINGS_BUCKET-}" && -n "${PROJECT_ID-}" ]]; then
-    gcloud storage rm --recursive "gs://${SETTINGS_BUCKET}/_build/**" --project "$PROJECT_ID" >/dev/null 2>&1 || true
+  if [[ "${BUILD_UPLOADED-0}" == "1" && -n "${BUILD_BUCKET-}" && -n "${PROJECT_ID-}" ]]; then
+    gcloud storage rm --recursive "gs://${BUILD_BUCKET}/_build/**" --project "$PROJECT_ID" >/dev/null 2>&1 || true
     BUILD_UPLOADED=0
   fi
-  if [[ "${CAPS_BUILD_STAGED-0}" == "1" && -n "${SETTINGS_BUCKET-}" && -n "${PROJECT_ID-}" ]]; then
-    gcloud storage rm --recursive "gs://${SETTINGS_BUCKET}/_build/caps-source" --project "$PROJECT_ID" >/dev/null 2>&1 || true
+  if [[ "${CAPS_BUILD_STAGED-0}" == "1" && -n "${BUILD_BUCKET-}" && -n "${PROJECT_ID-}" ]]; then
+    gcloud storage rm --recursive "gs://${BUILD_BUCKET}/_build/caps-source" --project "$PROJECT_ID" >/dev/null 2>&1 || true
     CAPS_BUILD_STAGED=0
   fi
-  if [[ "${BUILD_BUCKET_GRANTED-0}" == "1" && -n "${SETTINGS_BUCKET-}" && -n "${BUILD_SA-}" ]]; then
-    gcloud storage buckets remove-iam-policy-binding "gs://${SETTINGS_BUCKET}" \
-      --member "serviceAccount:${BUILD_SA}" --role roles/storage.objectAdmin >/dev/null 2>&1 || true
+  if [[ "${BUILD_BUCKET_GRANTED-0}" == "1" && -n "${BUILD_BUCKET-}" && -n "${BUILD_SA-}" ]]; then
+    gcloud storage buckets remove-iam-policy-binding "gs://${BUILD_BUCKET}" \
+      --member "serviceAccount:${BUILD_SA}" --role roles/storage.objectViewer >/dev/null 2>&1 || true
     BUILD_BUCKET_GRANTED=0
   fi
+}
+
+# Ensures a dedicated staging bucket for Cloud Build source uploads, isolated from production SETTINGS_BUCKET.
+# Configured with UBLA, PAP, optional CMEK, 7-day delete lifecycle, and roles/storage.objectViewer for BUILD_SA.
+ensure_build_bucket() {
+  if ! gcloud storage buckets describe "gs://${BUILD_BUCKET}" --project "$PROJECT_ID" >/dev/null 2>&1; then
+    if [[ "$DRY_RUN" == "1" ]]; then
+      run gcloud storage buckets create "gs://${BUILD_BUCKET}" --project "$PROJECT_ID" --location "$REGION" \
+        --uniform-bucket-level-access --public-access-prevention ${CMEK_BUCKET_FLAGS[@]+"${CMEK_BUCKET_FLAGS[@]}"} --quiet
+      info "[dry-run] set 7-day delete lifecycle rule on gs://${BUILD_BUCKET}"
+    else
+      local bb_try bb_ok=0 bb_lc=""
+      for bb_try in 1 2 3 4 5; do
+        if gcloud storage buckets create "gs://${BUILD_BUCKET}" --project "$PROJECT_ID" --location "$REGION" \
+            --uniform-bucket-level-access --public-access-prevention ${CMEK_BUCKET_FLAGS[@]+"${CMEK_BUCKET_FLAGS[@]}"} --quiet 2>"$GCLOUD_ERR"; then
+          bb_ok=1
+          break
+        fi
+        if grep -Eiq 'already exists|already own|409|CONFLICT' "$GCLOUD_ERR"; then
+          bb_ok=1
+          break
+        fi
+        if [[ -n "${REGION_KMS_KEY-}" && $bb_try -lt 5 ]] && is_kms_propagation_error "$GCLOUD_ERR"; then
+          warn "Cloud Storage KMS IAM grant still propagating for gs://${BUILD_BUCKET} (attempt ${bb_try}/5); retrying..."
+          _retry_sleep "$((bb_try * 10))"
+          continue
+        fi
+        break
+      done
+      if [[ "$bb_ok" != "1" ]]; then
+        warn "could not create build staging bucket gs://${BUILD_BUCKET}: $(tail -n 2 "$GCLOUD_ERR")"
+        return 1
+      fi
+      bb_lc="$(mktemp)"
+      printf '%s' '{"rule":[{"action":{"type":"Delete"},"condition":{"age":7}}]}' >"$bb_lc"
+      gcloud storage buckets update "gs://${BUILD_BUCKET}" --lifecycle-file="$bb_lc" >/dev/null 2>&1 \
+        || warn "could not set 7-day delete lifecycle rule on gs://${BUILD_BUCKET}"
+      rm -f "$bb_lc"
+    fi
+  fi
+  if [[ "$DRY_RUN" != "1" && "$BUILD_BUCKET_GRANTED" != "1" ]]; then
+    if retry gcloud storage buckets add-iam-policy-binding "gs://${BUILD_BUCKET}" \
+        --member "serviceAccount:${BUILD_SA}" --role roles/storage.objectViewer >/dev/null; then
+      BUILD_BUCKET_GRANTED=1
+    else
+      warn "could not grant roles/storage.objectViewer on gs://${BUILD_BUCKET} to ${BUILD_SA}; Cloud Build upload may fail"
+      return 1
+    fi
+  fi
+  return 0
 }
 
 cleanup_build_on_exit() {
@@ -1773,16 +1925,10 @@ cloud_build() {
   if [[ "$source" == "git" ]]; then
     args=(--no-source)
   else
-    args=("$ROOT" --gcs-source-staging-dir "gs://${SETTINGS_BUCKET}/_build/source")
+    args=("$ROOT" --gcs-source-staging-dir "gs://${BUILD_BUCKET}/_build/source")
     if [[ "$BUILD_UPLOADED" != "1" ]]; then
       register_build_cleanup
-      # The build service account reads the uploaded archive: bucket access only while builds run (removed below and on exit).
-      if retry gcloud storage buckets add-iam-policy-binding "gs://${SETTINGS_BUCKET}" \
-          --member "serviceAccount:${BUILD_SA}" --role roles/storage.objectAdmin >/dev/null; then
-        BUILD_BUCKET_GRANTED=1
-      else
-        warn "could not grant temporary roles/storage.objectAdmin on gs://${SETTINGS_BUCKET} to ${BUILD_SA}; Cloud Build upload may fail unless ${BUILD_SA} already has bucket access"
-      fi
+      ensure_build_bucket || true
       BUILD_UPLOADED=1
     fi
   fi
@@ -1843,7 +1989,7 @@ log "4/8 Container image"
 if [[ -z "$IMAGE" ]]; then
   if ! gcloud artifacts repositories describe "$AR_REPOSITORY" --location "$REGION" --project "$PROJECT_ID" >/dev/null 2>&1; then
     run gcloud artifacts repositories create "$AR_REPOSITORY" --repository-format=docker --location "$REGION" \
-      --project "$PROJECT_ID" --description "AI Control Plane images"
+      --project "$PROJECT_ID" --description "AI Control Plane images" ${CMEK_AR_FLAGS[@]+"${CMEK_AR_FLAGS[@]}"}
   fi
   # Guarantee Cloud Run service agent can pull images immediately on freshly created projects.
   run gcloud artifacts repositories add-iam-policy-binding "$AR_REPOSITORY" \
@@ -1899,7 +2045,7 @@ if [[ -z "$IMAGE" ]]; then
   if [[ -n "$BUILD_GIT_URL" ]]; then
     info "build source: ${BUILD_GIT_URL} @ ${BUILD_GIT_SHA:0:12}, fetched by Cloud Build (nothing is uploaded to Cloud Storage)"
   elif [[ ${#BUILD_PLAN[@]} -gt 0 ]]; then
-    info "build source: this folder, uploaded to gs://${SETTINGS_BUCKET}/_build (Git source not used: ${BUILD_GIT_WHY})"
+    info "build source: this folder, uploaded to gs://${BUILD_BUCKET}/_build (Git source not used: ${BUILD_GIT_WHY})"
   fi
   if [[ -n "$CLOUD_BUILD_WORKER_POOL" ]]; then info "Cloud Build private pool: ${CLOUD_BUILD_WORKER_POOL}"; fi
   if [[ -z "$BUILD_GIT_URL" && -z "$CLOUD_BUILD_WORKER_POOL" && ${#BUILD_PLAN[@]} -gt 0 && "$VPCSC_STORAGE" == "1" ]]; then
@@ -2085,8 +2231,8 @@ if containers and isinstance(containers[0], dict):
     --condition=None --quiet >/dev/null \
     || warn "could not grant roles/iam.serviceAccountTokenCreator on ${BUILD_SA} to ${CB_SERVICE_AGENT} for Caps API auto-upgrade"
   if ! gcloud artifacts repositories describe "$AR_REPOSITORY" --location "$REGION" --project "$PROJECT_ID" >/dev/null 2>&1; then
-    gcloud artifacts repositories create "$AR_REPOSITORY" --repository-format=docker --location "$REGION" \
-      --project "$PROJECT_ID" --description "AI Control Plane images" --quiet >/dev/null \
+    run gcloud artifacts repositories create "$AR_REPOSITORY" --repository-format=docker --location "$REGION" \
+      --project "$PROJECT_ID" --description "AI Control Plane images" ${CMEK_AR_FLAGS[@]+"${CMEK_AR_FLAGS[@]}"} --quiet >/dev/null \
       || warn "could not create Artifact Registry repository ${AR_REPOSITORY} in ${REGION} for Caps API auto-upgrade"
   fi
   retry_quiet gcloud artifacts repositories add-iam-policy-binding "$AR_REPOSITORY" --location "$REGION" --project "$PROJECT_ID" \
@@ -2150,18 +2296,15 @@ options:
   logging: CLOUD_LOGGING_ONLY
 YAML
       register_build_cleanup
-      if retry gcloud storage buckets add-iam-policy-binding "gs://${SETTINGS_BUCKET}" \
-          --member "serviceAccount:${BUILD_SA}" --role roles/storage.objectAdmin >/dev/null; then
-        BUILD_BUCKET_GRANTED=1
-      else
-        warn "could not grant temporary roles/storage.objectAdmin on gs://${SETTINGS_BUCKET} to ${BUILD_SA} for Caps API auto-upgrade; trying Git-source build instead"
+      if ! ensure_build_bucket; then
+        warn "could not prepare build staging bucket gs://${BUILD_BUCKET} for Caps API auto-upgrade; trying Git-source build instead"
         caps_src=""
       fi
       if [[ -n "$caps_src" ]]; then
         CAPS_BUILD_STAGED=1
         if _caps_builds_submit "$caps_src" --project "$PROJECT_ID" --region "$POOL_REGION" \
             --worker-pool "$CLOUD_BUILD_WORKER_POOL" \
-            --gcs-source-staging-dir "gs://${SETTINGS_BUCKET}/_build/caps-source" \
+            --gcs-source-staging-dir "gs://${BUILD_BUCKET}/_build/caps-source" \
             --config "$caps_cfg" --quiet; then
           build_ok="1"
         fi
@@ -2576,6 +2719,9 @@ else
 fi
 if [[ ${#CLEAN_LINKED[@]} -gt 0 && "$PREPARE_LINKED_PROJECTS" == "true" ]]; then
   for lp in "${CLEAN_LINKED[@]}"; do
+    if [[ -n "${DATASET_KMS_KEY_EFFECTIVE-}" && "$CREATE_LOG_SINK" == "true" ]]; then
+      _acp_grant_bq_cmek "$lp" "$DATASET_KMS_KEY_EFFECTIVE" "$PROJECT_ID" 1 || true
+    fi
     prepare_linked_project_telemetry "$lp" "$AUDIT_DATASET" "$LINKED_DATASET_LOCATION" "${SERVICE_NAME}-ai-logs" \
       "$CREATE_LOG_SINK" "$ENABLE_DATA_ACCESS_LOGS" "$ENABLE_GE_OBSERVABILITY" "$GE_PROMPT_LOGGING" "$DATASET_LOCATION"
   done
@@ -2642,6 +2788,20 @@ fi
 # every variable of the service, so an update also takes them off an existing service.
 add_env CAPS_API_BASE_URL "$CAPS_API_BASE_URL"
 add_env CAPS_API_PROJECT "$CAPS_API_PROJECT"
+# Attach Google OIDC ID tokens in X-Serverless-Authorization when calling Caps API under Cloud Run Invoker IAM.
+_caps_invoker_mode="$(trim_ws "${CAPS_API_INVOKER_IAM:-}" | tr '[:upper:]' '[:lower:]')"
+if [[ -z "$_caps_invoker_mode" ]]; then
+  if [[ "$ORGPOL_REQUIRE_INVOKER_IAM" == "1" ]]; then
+    _caps_invoker_mode="true"
+  else
+    _caps_invoker_mode="auto"
+  fi
+fi
+case "$_caps_invoker_mode" in
+  auto|true|false) ;;
+  *) die "CAPS_API_INVOKER_IAM must be auto, true or false (got '${_caps_invoker_mode}')" ;;
+esac
+add_env CAPS_API_INVOKER_IAM "$_caps_invoker_mode"
 # The maintenance tick authenticates as this deployment's own service account.
 add_env RUNTIME_SERVICE_ACCOUNT "$SA_EMAIL"
 add_env PRICING_SYNC_TIME "$PRICING_SYNC_TIME"
@@ -2691,6 +2851,8 @@ if [[ "$EXISTING_IN_REGION" == "1" ]]; then
 fi
 MAIN_SECRETS+="${EXTRA_SECRETS}"
 COMMON=(--image "$IMAGE" --project "$PROJECT_ID" --region "$REGION" --cpu-boost --quiet)
+[[ -n "${INGRESS:-}" ]] && COMMON+=(--ingress "$INGRESS")
+[[ -n "${REGION_KMS_KEY-}" ]] && COMMON+=(--key "$REGION_KMS_KEY")
 [[ -n "$ORGPOL_BINAUTHZ" ]] && COMMON+=(--binary-authorization "$ORGPOL_BINAUTHZ")
 [[ -n "$VPC_NETWORK" ]] && COMMON+=(--network "$VPC_NETWORK" --subnet "$VPC_SUBNET" --vpc-egress "$VPC_EGRESS")
 MAIN=("${COMMON[@]}" --service-account "$SA_EMAIL" --session-affinity)  # sticky sessions keep the per-instance Caps cache warm for one admin
@@ -2769,17 +2931,27 @@ ${err_tail}
 # 2) If Cloud Run fails with a transient 'Failed to prepare network interface' error, prints a clear English+Korean
 #    hint, waits 15s, and retries once (stopping immediately if the retry still fails with the same error).
 run_gcloud_deploy_with_nic_retry() {
-  local log_file="$1" sd_attempt wait_s
+  local log_file="$1" sd_retries=0 kms_retries=0 wait_s
   local -a sd_waits=(10 20 30)
+  local -a kms_waits=(10 15 20 30)
   shift
-  for sd_attempt in 1 2 3 4; do
+  while :; do
     if gcloud run deploy "$@" 2>&1 | tee "$log_file"; then
-      [[ $sd_attempt -eq 1 ]] || guide_auto "Cloud Run API 활성화 전파 지연(SERVICE_DISABLED): $((sd_attempt - 1))회 자동 재시도 후 배포 성공"
+      [[ $sd_retries -eq 0 ]] || guide_auto "Cloud Run API 활성화 전파 지연(SERVICE_DISABLED): ${sd_retries}회 자동 재시도 후 배포 성공"
+      [[ $kms_retries -eq 0 ]] || guide_auto "Cloud Run KMS IAM 전파 지연(CMEK): ${kms_retries}회 자동 재시도 후 배포 성공"
       return 0
     fi
-    if [[ $sd_attempt -lt 4 ]] && is_service_disabled_error "$log_file"; then
-      wait_s="${sd_waits[$((sd_attempt - 1))]}"
-      warn "Cloud Run API activation still propagating (SERVICE_DISABLED, attempt ${sd_attempt}/4); retrying in ${wait_s}s..."
+    if [[ $sd_retries -lt 3 ]] && is_service_disabled_error "$log_file"; then
+      wait_s="${sd_waits[$sd_retries]}"
+      sd_retries=$((sd_retries + 1))
+      warn "Cloud Run API activation still propagating (SERVICE_DISABLED, attempt $((sd_retries + 1))/4); retrying in ${wait_s}s..."
+      _retry_sleep "$wait_s"
+      continue
+    fi
+    if [[ -n "${REGION_KMS_KEY-}" && $kms_retries -lt 4 ]] && is_kms_propagation_error "$log_file"; then
+      wait_s="${kms_waits[$kms_retries]}"
+      kms_retries=$((kms_retries + 1))
+      warn "Cloud Run KMS IAM grant still propagating (retry ${kms_retries}/4); retrying in ${wait_s}s..."
       _retry_sleep "$wait_s"
       continue
     fi
@@ -2801,25 +2973,60 @@ run_gcloud_deploy_with_nic_retry() {
   return 1
 }
 
+# Verifies that allUsers actually received roles/run.invoker after `gcloud run deploy --allow-unauthenticated`
+# (gcloud can exit 0 even when Domain Restricted Sharing silently rejects the IAM policy update).
+# Returns 0 when confirmed bound (or unreadable without DRS evidence), 1 when confirmed absent.
+verify_run_allusers_bound() {
+  local svc="$1" deploy_log="${2:-}" pol_json="" rc=0
+  pol_json="$(gcloud run services get-iam-policy "$svc" --project "$PROJECT_ID" --region "$REGION" \
+    --format=json 2>/dev/null)" || rc=$?
+  if [[ "$rc" != "0" ]]; then
+    if [[ -n "$deploy_log" ]] && grep -Eiq 'Setting IAM policy failed|allowedPolicyMemberDomains|allowedPolicyMembers|Domain restricted' "$deploy_log" 2>/dev/null; then
+      return 1
+    fi
+    warn "could not read IAM policy of ${svc} to confirm allUsers invoker binding (continuing)"
+    return 0
+  fi
+  if [[ "$pol_json" != *"{"* ]]; then
+    if [[ -n "$deploy_log" ]] && grep -Eiq 'Setting IAM policy failed|allowedPolicyMemberDomains|allowedPolicyMembers|Domain restricted' "$deploy_log" 2>/dev/null; then
+      return 1
+    fi
+    return 0
+  fi
+  python3 - "$pol_json" <<'PYAU'
+import json, sys
+raw = sys.argv[1]
+try:
+    doc = json.loads(raw[raw.index("{"):])
+except ValueError:
+    sys.exit(0)
+for b in doc.get("bindings") or []:
+    if isinstance(b, dict) and b.get("role") == "roles/run.invoker" and not b.get("condition"):
+        if "allUsers" in (b.get("members") or []):
+            sys.exit(0)
+sys.exit(1)
+PYAU
+}
+
 # Deploys the public-entry dashboard service (which enforces signed session cookies on every route).
 # 1) Tries --no-invoker-iam-check (succeeds under Domain Restricted Sharing without allUsers).
-# 2) Falls back to --allow-unauthenticated.
+# 2) Falls back to --allow-unauthenticated and verifies allUsers was actually bound (not dropped by DRS).
 # 3) If enterprise org policies block BOTH (--no-invoker-iam-check AND allUsers), switches the dashboard itself to
-#    Direct Cloud Run IAP. IAP is then the allowlist: ADMIN_EMAILS / ALLOWED_USERS (and IAP_MEMBERS) are admitted, the
-#    dashboard adds accounts approved later, and the summary says so (ID/password sign-in sits behind IAP too).
+#    Direct Cloud Run IAP (setting CLOUD_RUN_INVOKER_IAM=true because invoker IAM is enforced with no allUsers).
 deploy_main_resilient() {
   local public_env="$1" deploy_log=""
+  local unauth_env="${public_env}##CLOUD_RUN_INVOKER_IAM=false"
   if [[ "$DRY_RUN" == "1" ]]; then
     run gcloud run deploy "$SERVICE_NAME" "${MAIN[@]}" ${NO_IAP_ARGS[@]+"${NO_IAP_ARGS[@]}"} --no-invoker-iam-check \
       --memory "$MEMORY" --cpu "$CPU" --min-instances "$MIN_INSTANCES" --max-instances "$MAX_INSTANCES" --timeout 300 \
-      --set-env-vars "$public_env" --set-secrets "$MAIN_SECRETS"
+      --set-env-vars "$unauth_env" --set-secrets "$MAIN_SECRETS"
     return 0
   fi
   deploy_log="$(mktemp)"
   if [[ "$RUN_DEPLOY_HELP" == *"--no-invoker-iam-check"* && "$ORGPOL_REQUIRE_INVOKER_IAM" != "1" ]]; then
     if run_gcloud_deploy_with_nic_retry "$deploy_log" "$SERVICE_NAME" "${MAIN[@]}" ${NO_IAP_ARGS[@]+"${NO_IAP_ARGS[@]}"} --no-invoker-iam-check \
         --memory "$MEMORY" --cpu "$CPU" --min-instances "$MIN_INSTANCES" --max-instances "$MAX_INSTANCES" --timeout 300 \
-        --set-env-vars "$public_env" --set-secrets "$MAIN_SECRETS"; then
+        --set-env-vars "$unauth_env" --set-secrets "$MAIN_SECRETS"; then
       rm -f "$deploy_log"
       return 0
     fi
@@ -2831,15 +3038,19 @@ deploy_main_resilient() {
     info "organization policies allow neither --no-invoker-iam-check nor allUsers; deploying with Cloud Run IAP"
   elif run_gcloud_deploy_with_nic_retry "$deploy_log" "$SERVICE_NAME" "${MAIN[@]}" ${NO_IAP_ARGS[@]+"${NO_IAP_ARGS[@]}"} ${INVOKER_CHECK_ARGS[@]+"${INVOKER_CHECK_ARGS[@]}"} --allow-unauthenticated \
       --memory "$MEMORY" --cpu "$CPU" --min-instances "$MIN_INSTANCES" --max-instances "$MAX_INSTANCES" --timeout 300 \
-      --set-env-vars "$public_env" --set-secrets "$MAIN_SECRETS"; then
-    rm -f "$deploy_log"
-    return 0
+      --set-env-vars "$unauth_env" --set-secrets "$MAIN_SECRETS"; then
+    if verify_run_allusers_bound "$SERVICE_NAME" "$deploy_log"; then
+      rm -f "$deploy_log"
+      return 0
+    fi
+    warn "allUsers was NOT bound on ${SERVICE_NAME} after --allow-unauthenticated (likely blocked by Domain Restricted Sharing); switching to Direct Cloud Run IAP..."
+    guide_auto "Cloud Run --allow-unauthenticated 후 allUsers 미바인딩(DRS 차단) 감지 -> Direct Cloud Run IAP 로 자동 전환"
   else
     is_vpc_deploy_error "$deploy_log" && die_vpc_deploy_error "$deploy_log"
   fi
   rm -f "$deploy_log"
   warn "organization policy blocks unauthenticated Cloud Run entry; automatically switching ${SERVICE_NAME} to Direct Cloud Run IAP..."
-  local iap_env="${ENV_VARS}##AUTH_MODE=iap##IAP_AUDIENCE=/projects/${PROJECT_NUMBER}/locations/${REGION}/services/${SERVICE_NAME}"
+  local iap_env="${ENV_VARS}##AUTH_MODE=iap##IAP_AUDIENCE=/projects/${PROJECT_NUMBER}/locations/${REGION}/services/${SERVICE_NAME}##CLOUD_RUN_INVOKER_IAM=true"
   local iap_attempt iap_ok=0
   deploy_log="$(mktemp)"
   for iap_attempt in 1 2 3 4 5 6; do
@@ -2956,7 +3167,7 @@ case "$ACCESS_MODE" in
     deploy_main_resilient "${ENV_VARS}##AUTH_MODE=google##GOOGLE_OAUTH_CLIENT_ID=${OAUTH_CLIENT_ID}##PUBLIC_BASE_URL=${BASE_URL}"
     ;;
   iap)
-    IAP_ENV="${ENV_VARS}##AUTH_MODE=iap##IAP_AUDIENCE=/projects/${PROJECT_NUMBER}/locations/${REGION}/services/${SERVICE_NAME}"
+    IAP_ENV="${ENV_VARS}##AUTH_MODE=iap##IAP_AUDIENCE=/projects/${PROJECT_NUMBER}/locations/${REGION}/services/${SERVICE_NAME}##CLOUD_RUN_INVOKER_IAM=true"
     if [[ "$DRY_RUN" == "1" ]]; then
       run retry gcloud run deploy "$SERVICE_NAME" "${MAIN[@]}" --iap ${INVOKER_CHECK_ARGS[@]+"${INVOKER_CHECK_ARGS[@]}"} --no-allow-unauthenticated \
         --memory "$MEMORY" --cpu "$CPU" --min-instances "$MIN_INSTANCES" --max-instances "$MAX_INSTANCES" --timeout 300 \
@@ -3029,7 +3240,7 @@ if [[ "$MAINTENANCE_SCHEDULE" != "off" && "$EFFECTIVE_ACCESS_MODE" != "iap" ]]; 
   else
     MAINT_ARGS=(--project "$PROJECT_ID" --location "$REGION" --schedule "$MAINTENANCE_SCHEDULE"
       --time-zone "Etc/UTC" --uri "$MAINT_URL" --http-method POST --message-body '{}'
-      --oidc-service-account-email "$SA_EMAIL" --oidc-token-audience "$MAINT_URL"
+      --oidc-service-account-email "$SA_EMAIL" --oidc-token-audience="${BASE_URL}"
       --attempt-deadline 300s --max-retry-attempts 1 --quiet)
     gcloud run services add-iam-policy-binding "$SERVICE_NAME" --project "$PROJECT_ID" --region "$REGION" \
       --member "serviceAccount:${SA_EMAIL}" --role roles/run.invoker --condition=None --quiet >/dev/null 2>&1 || true
@@ -3080,6 +3291,8 @@ PYPROBE
   done
   if [[ "$HTTP_CODE" == "200" || "$HTTP_CODE" == "302" || "$HTTP_CODE" == "401" ]]; then
     info "live readiness verified (${BASE_URL} responded HTTP ${HTTP_CODE})"
+  elif [[ "$HTTP_CODE" == "404" && -n "${INGRESS:-}" && "$INGRESS" != "all" ]]; then
+    info "readiness probe from this environment returned HTTP 404 (expected with --ingress=${INGRESS}; reach ${BASE_URL} via your HTTPS Load Balancer or internal VPC)"
   else
     warn "readiness probe ${BASE_URL}/api/v1/auth/state returned HTTP ${HTTP_CODE}; if the dashboard does not open, inspect Cloud Run logs: gcloud run services logs read ${SERVICE_NAME} --project ${PROJECT_ID} --region ${REGION} --limit 50"
   fi
@@ -3140,6 +3353,8 @@ fi
 info "Audit dataset : ${PROJECT_ID}:${AUDIT_DATASET} (${AUDIT_DATASET_DISPLAY_LOC}, Data Access=${ENABLE_DATA_ACCESS_LOGS}, GE Prompt Logging=${GE_PROMPT_LOGGING})"
 [[ -n "$NORMALIZED_SCAN_PROJECTS" ]] && info "Linked scan   : ${NORMALIZED_SCAN_PROJECTS}"
 info "Settings store: gs://${SETTINGS_BUCKET}"
+[[ -n "${INGRESS:-}" && "$INGRESS" != "all" ]] && info "Ingress       : ${INGRESS} (reach via external HTTPS Load Balancer or internal VPC)"
+[[ -n "${REGION_KMS_KEY-}" ]] && info "CMEK key      : ${REGION_KMS_KEY}${DATASET_KMS_KEY_EFFECTIVE:+ (BigQuery: ${DATASET_KMS_KEY_EFFECTIVE})}"
 info "Container     : ${IMAGE}${BUILD_USED:+ (${BUILD_USED})}"
 # A hub without Gemini Enterprise and no linked project usually means Gemini Enterprise runs in another project the
 # runtime service account cannot read (its pages stay empty). Advice only: never fails the deployment, and a dry run

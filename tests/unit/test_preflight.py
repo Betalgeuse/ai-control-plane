@@ -150,8 +150,12 @@ class PreflightTest(unittest.TestCase):
         self.assertIn("[주의] gcp.resourceLocations", err)
 
     def test_internal_only_ingress_is_a_blocker(self):
+        # Auto-adapts when no conflicting --ingress=all is forced, and blocks when --ingress=all conflicts.
         policies = {"run.allowedIngress": {"listPolicy": {"allowedValues": ["internal", "internal-and-cloud-load-balancing"]}}}
-        rc, out, err = self.run_preflight(policies)
+        rc_auto, out_auto, err_auto = self.run_preflight(policies)
+        self.assertEqual(rc_auto, 0, err_auto)
+        self.assertIn("internal-and-cloud-load-balancing", out_auto + err_auto)
+        rc, out, err = self.run_preflight(policies, extra_env={"INGRESS": "all"})
         self.assertEqual(rc, 1)
         self.assertIn("[중단] run.allowedIngress", err)
 
@@ -262,7 +266,7 @@ class PreflightTest(unittest.TestCase):
 
     def test_strict_mode_can_be_relaxed(self):
         policies = {"run.allowedIngress": {"listPolicy": {"allowedValues": ["internal"]}}}
-        rc, out, err = self.run_preflight(policies, extra_env={"PREFLIGHT_STRICT": "false"})
+        rc, out, err = self.run_preflight(policies, extra_env={"INGRESS": "all", "PREFLIGHT_STRICT": "false"})
         self.assertEqual(rc, 0, err)
         self.assertIn("PREFLIGHT_STRICT=false", err)
 

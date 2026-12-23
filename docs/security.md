@@ -327,8 +327,11 @@ AI 애널리스트는 모델이 쓴 SQL을 실행하므로 매개변수 바인�
   읽기 권한을 줍니다.
 - `--read-only`(`ENABLE_GOVERNANCE_ACTIONS=false`)로 설치하면 두 커스텀 관리 역할과 `projectIamAdmin`을 부여하지 않습니다.
 - Terraform: `grant_project_iam_admin` 기본값 `false`(스크립트와 같음. 이전 이름 `enable_governance_actions`도 `true`이면
-  같은 역할을 부여). Terraform은 `roles/iap.admin`, `roles/bigquery.user`, `roles/logging.configWriter`, 커스텀 역할을
-  부여하지 않습니다.
+  같은 역할을 부여). Terraform도 `roles/bigquery.user`, `roles/logging.configWriter`를 프로젝트에 부여하며,
+  `enable_iap=true`일 때 해당 Cloud Run 서비스의 IAP 리소스에 한해 `roles/iap.admin`을 부여합니다(`terraform/main.tf`).
+  커스텀 역할(`CustomAiControlPlaneLicenseReader`, `CustomAiControlPlaneGeFeatureManager`,
+  `CustomAiControlPlaneGatewayManager`)은 Terraform이 생성·부여하지 않습니다. `grant_caps_api_invoker=true`이면
+  Caps API Cloud Run 서비스에 `roles/run.invoker`를 추가합니다.
 - 업그레이드: 설치 스크립트는 역할을 회수하지 않습니다. 이전 설치에서 받은 `projectIamAdmin`, 프로젝트 수준
   `roles/iap.admin`, 대체로 받은 편집자 역할(`roles/discoveryengine.editor`, `roles/networkservices.editor`,
   `roles/networksecurity.editor`)이 남아 있으면 설치 중 "NOTE"로 알리고 제거 명령을 보여 줍니다. 동작하던 기능이 설치만으로

@@ -25,7 +25,7 @@ variable "service_account_id" {
 
 variable "container_image" {
   type        = string
-  description = "Container image to deploy, for example REGION-docker.pkg.dev/PROJECT/REPOSITORY/ai-control-plane:2.11.1."
+  description = "Container image to deploy, for example REGION-docker.pkg.dev/PROJECT/REPOSITORY/ai-control-plane:2.11.2."
 }
 
 variable "audit_dataset_id" {
@@ -300,6 +300,30 @@ variable "caps_api_project_id" {
   description = "Optional Google Cloud project hosting the Caps API (CAPS_API_PROJECT)."
 }
 
+variable "caps_api_project" {
+  type        = string
+  default     = ""
+  description = "Optional Google Cloud project hosting the Caps API for roles/run.invoker. Empty falls back to caps_api_project_id, then project_id."
+}
+
+variable "caps_api_service_name" {
+  type        = string
+  default     = ""
+  description = "Optional Cloud Run service name of the Caps API (for example gcp-ai-usage-caps-api). Required when grant_caps_api_invoker is true."
+}
+
+variable "caps_api_region" {
+  type        = string
+  default     = ""
+  description = "Optional Cloud Run region of the Caps API. Empty means var.region."
+}
+
+variable "grant_caps_api_invoker" {
+  type        = bool
+  default     = false
+  description = "Grant roles/run.invoker on the Caps API Cloud Run service to the AI Control Plane runtime service account. Required when run.managed.requireInvokerIam and Domain Restricted Sharing block allUsers on the Caps API."
+}
+
 variable "iap_org_domain" {
   type        = string
   default     = ""
@@ -410,5 +434,11 @@ variable "kms_key_name" {
     condition     = var.kms_key_name == "" || can(regex("^projects/[^/]+/locations/[^/]+/keyRings/[^/]+/cryptoKeys/[^/]+$", var.kms_key_name))
     error_message = "kms_key_name must be empty or a full Cloud KMS crypto key resource name."
   }
+}
+
+variable "manage_kms_iam" {
+  type        = bool
+  default     = true
+  description = "When kms_key_name is set, create the Google-managed service identities and grant roles/cloudkms.cryptoKeyEncrypterDecrypter on the key. Set false when a central KMS administrator pre-grants the key."
 }
 

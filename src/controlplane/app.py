@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import secrets
 import signal
 import sys
 import threading
@@ -19,7 +20,7 @@ from .httpkit import MAX_DRAIN_BYTES, ApiError, BaseHandler, Router, Server, Sta
 from .schema import SchemaRegistry
 from .security import GUEST_MODE, GUEST_READ_ONLY_MESSAGE, Identity, IapVerifier, LoginThrottle, RateLimiter, \
     anonymous_key, authenticate, guest_scrub, is_loopback_host, mask_billing_ids, mask_for_viewer, resolve_auth_mode, \
-    scheduler_identity
+    scheduler_identity, set_uid_secret
 from .settings_store import AuxDocStore, SettingsManager, UserDocStore, make_store
 from .services import base as svc_base
 from .services import route_snapshots
@@ -60,7 +61,7 @@ ROUTE_CACHE_PARAMS = {
     "/api/v1/agent-platform/agent/evaluation": frozenset(("project", "region", "engine")),
     "/api/v1/model-armor/events": frozenset(("project", "verdict", "filter", "limit", "email")),
     "/api/v1/gemini-enterprise/file-uploads": frozenset(("project", "limit")),
-    "/api/v1/users/detail": frozenset(("project", "uid", "email", "part")),
+    "/api/v1/users/detail": frozenset(("project", "uid", "part")),
     "/api/v1/governance/antigravity/usage": frozenset(("project", "start", "end", "month", "days")),
     "/api/v1/governance/antigravity/billing-report": frozenset(("project", "month")),
     "/api/v1/governance/antigravity/groups": frozenset(("project", "start", "end", "month", "days")),
@@ -130,7 +131,8 @@ _route("POST", "/api/v1/ai/test", system.ai_test, admin=True, rate="ai")
 _route("GET", "/api/v1/layouts", layouts.get_layouts, mask=False)
 _route("POST", "/api/v1/layouts", layouts.save_layout, mask=False)
 # Modules
-_route("GET", "/api/v1/overview/summary", overview.summary, module="overview", range=True, cache=True)
+_route("GET", "/api/v1/overview/summary", overview.summary, module="overview", range=True, cache=True,
+       viewer_view=overview.summary_viewer_view)
 _route("GET", "/api/v1/gemini-enterprise/summary", gemini_enterprise.summary, module="gemini_enterprise", range=True,
        cache=True)
 _route("GET", "/api/v1/gemini-enterprise/licenses", gemini_enterprise.licenses, module="gemini_enterprise", cache=True)
@@ -144,7 +146,7 @@ _route("GET", "/api/v1/gemini-enterprise/features", ge_features.inventory, modul
 _route("POST", "/api/v1/gemini-enterprise/features/apply", ge_features.apply, module="gemini_enterprise", admin=True,
        rate="governance", mask=False)
 _route("GET", "/api/v1/gemini-enterprise/dev-tools", ge_features.dev_tools_inventory, module="gemini_enterprise",
-       cache=True, ttl=60, refreshable=True)
+       cache=True, ttl=60, refreshable=True, viewer_view=ge_features.dev_tools_viewer_view)
 _route("GET", "/api/v1/notebooklm/summary", notebooklm.summary, module="notebooklm", range=True, cache=True)
 _route("GET", "/api/v1/models/usage", models.usage, module="model_usage", range=True, cache=True)
 _route("GET", "/api/v1/models/detail", models.detail, module="model_usage", range=True, cache=True)
@@ -154,9 +156,10 @@ _route("GET", "/api/v1/agent-platform/gateway", gateway.summary, module="agent_g
 # Agent Gateway (the product): gateways with their authorization policies, extensions, telemetry policies and
 # bound workloads; traffic from the gateway request log, access decisions and metrics. The POST routes create,
 # update and delete gateways and switch access authorization; each call is written to the governance audit log.
-_route("GET", "/api/v1/agent-platform/gateways", agent_gateway.inventory, module="agent_gateway", cache=True, ttl=60)
+_route("GET", "/api/v1/agent-platform/gateways", agent_gateway.inventory, module="agent_gateway", cache=True, ttl=60,
+       viewer_view=agent_gateway.inventory_viewer_view)
 _route("GET", "/api/v1/agent-platform/gateways/traffic", agent_gateway.traffic, module="agent_gateway", range=True,
-       cache=True)
+       cache=True, viewer_view=agent_gateway.traffic_viewer_view)
 _route("GET", "/api/v1/agent-platform/gateways/operation", agent_gateway.operation, module="agent_gateway",
        admin_read=True, mask=False)
 _route("POST", "/api/v1/agent-platform/gateways", agent_gateway.create, module="agent_gateway", admin=True,
@@ -208,7 +211,7 @@ _CAPS = caps_governance.require
 _route("GET", "/api/v1/governance/antigravity/status", _CAPS(caps_governance.status), module="antigravity", cache=True,
        ttl=60, snapshot=True, refreshable=True, viewer_view=caps_governance.status_viewer_view)
 _route("GET", "/api/v1/governance/antigravity/usage", _CAPS(caps_governance.historical_usage), module="antigravity",
-       cache=True, ttl=120)
+       cache=True, ttl=120, viewer_view=caps_governance.usage_viewer_view)
 _route("GET", "/api/v1/governance/antigravity/billing-report", _CAPS(caps_chargeback.governance_billing_report),
        module="antigravity", cache=True, ttl=300)
 # Retired with the local enforcement engine (410 Gone): the ad hoc cap run and the marker role setup (D2).
@@ -288,7 +291,7 @@ _route("POST", caps_governance.USAGE_EVENT_ROUTE, caps_governance.usage_event, m
 # guests get only whether spend caps are on (viewer_view, after the cache): caps are keyed by project id.
 # Gemini Enterprise WTU pools (refill clock, forecast) and per-person quota status (Caps API v1.6+).
 _route("GET", "/api/v1/governance/antigravity/wtu", _CAPS(caps_wtu.pools), module="antigravity", cache=True, ttl=30,
-       refreshable=True)
+       refreshable=True, viewer_view=caps_wtu.pools_viewer_view)
 _route("GET", "/api/v1/governance/antigravity/quota-status", _CAPS(caps_wtu.quota_status), module="antigravity",
        admin_read=True)
 # Requests of people for a higher cap (Caps API). They hold names and reasons, so only administrators read or decide them.
@@ -413,6 +416,11 @@ class App:
             if mode != "iap":
                 raise ValueError("security.bridge_return_url (BRIDGE_RETURN_URL) requires auth_mode=iap")
             self.bridge = SignInBridge(base, self.environ)
+        uid_secret = (self.environ.get("UID_SECRET") or self.environ.get("SESSION_SECRET") or "").strip()
+        if not uid_secret and self.environ.get("K_SERVICE"):
+            uid_secret = (self.environ.get("CAPS_API_KEY") or "").strip() or secrets.token_hex(32)
+        self._uid_secret = uid_secret or None
+        set_uid_secret(self._uid_secret)
 
     def on_settings_changed(self):
         self.cache.clear()
@@ -490,7 +498,7 @@ class ControlPlaneHandler(BaseHandler):
         bearer = opts.get("scheduler") and (self.headers.get("Authorization") or "")[:7].lower() == "bearer "
         if bearer:
             # Cloud Scheduler: Google-signed OIDC token of an allowed service account (no cookies).
-            identity = scheduler_identity(self.headers, settings, app.verifier, path)
+            identity = scheduler_identity(self.headers, settings, app.verifier, path, environ=app.environ)
         elif opts.get("public"):
             mode = resolve_auth_mode(settings["security"]["auth_mode"], app.environ)
             identity = Identity("anonymous", "viewer", mode,
@@ -630,11 +638,15 @@ class ControlPlaneHandler(BaseHandler):
                     redacted_warnings.append(w)
             warnings = redacted_warnings
         mask = opts.get("mask")
-        if mask is not False and identity.role != "admin" and \
-                (guest or settings["security"].get("mask_pii_for_viewers", False)):
-            data = mask_for_viewer(data, restrict_keys=mask.get("restrict", ()),
-                                   ip_keys=mask.get("ips", ("callerIp",)), null_keys=mask.get("nulls", ()))
-            warnings = mask_for_viewer(warnings)
+        if mask is not False and not identity.can_write:
+            mask_emails = guest or bool(settings["security"].get("mask_pii_for_viewers", False))
+            restrict_keys = mask.get("restrict", ()) if isinstance(mask, dict) else ()
+            ip_keys = mask.get("ips", ("callerIp",)) if isinstance(mask, dict) else ("callerIp",)
+            null_keys = mask.get("nulls", ()) if isinstance(mask, dict) else ()
+            data = mask_for_viewer(data, restrict_keys=restrict_keys, ip_keys=ip_keys, null_keys=null_keys,
+                                   mask_emails=mask_emails)
+            if mask_emails:
+                warnings = mask_for_viewer(warnings)
         if guest:
             # Public demo: identifiers are removed from everything a guest receives, including the routes that
             # opt out of viewer masking (bootstrap, session, settings view).
@@ -739,9 +751,31 @@ def _refuse_unprotected_bind(base, environ):
                          "AUTH_MODE=local explicitly for development on one computer" % base["server"].get("host"))
 
 
+_ACTIVE_SERVERS = set()
+_ACTIVE_SERVERS_LOCK = threading.Lock()
+
+
+class _AppServer(Server):
+    def __init__(self, server_address, handler_cls, app):
+        self._app = app
+        super().__init__(server_address, handler_cls)
+        with _ACTIVE_SERVERS_LOCK:
+            _ACTIVE_SERVERS.add(id(self))
+
+    def server_close(self):
+        try:
+            super().server_close()
+        finally:
+            with _ACTIVE_SERVERS_LOCK:
+                _ACTIVE_SERVERS.discard(id(self))
+                remaining = len(_ACTIVE_SERVERS)
+            if remaining == 0 and not os.environ.get("K_SERVICE"):
+                set_uid_secret(None)
+
+
 def make_server(app, host, port):
     handler = type("Handler", (ControlPlaneHandler,), {"app": app, "site": app.site})
-    return Server((host, port), handler)
+    return _AppServer((host, port), handler, app)
 
 
 def _configure_logging():

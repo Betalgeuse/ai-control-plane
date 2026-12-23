@@ -19,7 +19,7 @@ ACP_REF=<릴리스 태그> bash <(curl -fsSL https://github.com/ldu1225/ai-contr
   --preflight-only --project PROJECT_ID --caps-api-url https://CAPS_API_URL --caps-api-project CAPS_PROJECT_ID
 ```
 
-`<릴리스 태그>` 는 설치할 릴리스(예: `v2.11.1`)입니다. `ACP_REF` 를 주면 그 태그의 소스를 내려받아 실행하고, 리포트의
+`<릴리스 태그>` 는 설치할 릴리스(예: `v2.11.2`)입니다. `ACP_REF` 를 주면 그 태그의 소스를 내려받아 실행하고, 리포트의
 재실행 명령도 같은 릴리스로 적힙니다. 주지 않으면 `main` 을 내려받습니다(리포트의 재실행 명령은 내려받은 소스의 버전
 태그로 고정해서 적습니다).
 

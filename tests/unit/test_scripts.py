@@ -2394,8 +2394,8 @@ class TerraformAndTutorialTest(unittest.TestCase):
         for name in ("public_base_url", "enable_optional_apis", "caps_api_base_url", "caps_api_key_secret"):
             self.assertIn('variable "%s"' % name, variables)
             self.assertRegex(example, r"(?m)^%s\s+=" % name)
-        self.assertIn("ai-control-plane:2.11.1", variables)
-        self.assertIn("ai-control-plane:2.11.1", example)
+        self.assertIn("ai-control-plane:2.11.2", variables)
+        self.assertIn("ai-control-plane:2.11.2", example)
         self.assertIn("Not created by this module", tf)
         # Caps API: required https URL, key from an existing secret mounted as CAPS_API_KEY, accessor for the runtime only.
         caps_var = variables[variables.index('variable "caps_api_base_url"'):]
@@ -3089,11 +3089,12 @@ class BuildSourceAndVpcScTest(unittest.TestCase):
         submits = [c for c in calls if c.startswith("builds submit ")]
         self.assertEqual(len(submits), 1, submits)
         self.assertIn("--gcs-source-staging-dir", submits[0])
+        # Build SA gets only objectViewer on the isolated build staging bucket, NEVER objectAdmin on SETTINGS_BUCKET.
         self.assertTrue([c for c in calls if "storage buckets add-iam-policy-binding" in c
-                         and "ai-control-plane-build@" in c and "roles/storage.objectAdmin" in c])
+                         and "demo-hub-proj-ai-control-plane-build" in c
+                         and "ai-control-plane-build@" in c and "roles/storage.objectViewer" in c])
+        self.assertFalse([c for c in calls if "ai-control-plane-build@" in c and "roles/storage.objectAdmin" in c])
         self.assertTrue([c for c in calls if "storage rm --recursive" in c and "_build/**" in c])
-        self.assertTrue([c for c in calls if "storage buckets remove-iam-policy-binding" in c
-                         and "ai-control-plane-build@" in c and "roles/storage.objectAdmin" in c])
         self.assertIn("(Cloud Build, upload source)", res.stdout)
 
     def test_deploy_worker_pool_expands_bare_name_and_uses_upload_in_auto_mode(self):

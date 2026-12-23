@@ -62,6 +62,7 @@ MONTHS = ("January", "February", "March", "April", "May", "June", "July", "Augus
 
 FORBIDDEN = {"INSERT", "UPDATE", "DELETE", "MERGE", "CREATE", "DROP", "ALTER", "TRUNCATE", "GRANT", "REVOKE",
              "EXPORT", "LOAD", "CALL", "DECLARE", "SET", "EXECUTE", "BEGIN", "COMMIT", "ROLLBACK", "ASSERT", "RAISE"}
+FORBIDDEN_COMPUTE = {"GENERATE_ARRAY", "GENERATE_DATE_ARRAY", "GENERATE_TIMESTAMP_ARRAY"}
 DML_DDL = {"INSERT", "UPDATE", "DELETE", "MERGE", "CREATE", "DROP", "ALTER", "TRUNCATE", "GRANT", "REVOKE",
            "EXPORT", "LOAD"}
 GUARD_MESSAGES = ("does not meet the safety rules for this workspace", "안전 규칙")
@@ -373,6 +374,9 @@ def guard_check(sql, allow, default_project):
     bad = sorted(words & FORBIDDEN)
     if bad:
         issues.append("forbidden keyword(s): " + ",".join(bad))
+    bad_compute = sorted(words & FORBIDDEN_COMPUTE)
+    if bad_compute:
+        issues.append("forbidden compute function(s): " + ",".join(bad_compute))
     datasets = sorted(table_datasets(body, default_project))
     outside = [d for d in datasets if d not in allow]
     if outside:

@@ -162,8 +162,8 @@ class ViewerAccessTest(unittest.TestCase):
         viewer = Identity("viewer@example.com", "viewer", "google", "google:viewer@example.com")
         self.assertFalse(available_to(viewer, self.settings()))
         self.assertTrue(available_to(viewer, self.settings(allow_viewers=True)))
-        # Without viewer masking the dashboards already show raw text, so the analyst adds no exposure.
-        self.assertTrue(available_to(viewer, self.settings(mask=False)))
+        # Even with mask_pii_for_viewers=False, analyst.allow_viewers=False must strictly deny viewers.
+        self.assertFalse(available_to(viewer, self.settings(mask=False)))
 
     def test_setting_is_validated_as_boolean(self):
         from controlplane import config

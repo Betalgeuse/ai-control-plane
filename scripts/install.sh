@@ -36,11 +36,11 @@ export INSTALL_GUIDE_REPORT_DIR="${INSTALL_GUIDE_REPORT_DIR:-$PWD}"
 
 REPO_URL="${ACP_REPO_URL:-https://github.com/ldu1225/ai-control-plane.git}"
 INSTALL_DIR="${ACP_INSTALL_DIR:-$HOME/ai-control-plane}"
-# Branch or release tag to install. Production installs pin a release, for example ACP_REF=v2.11.1 (the install report
+# Branch or release tag to install. Production installs pin a release, for example ACP_REF=v2.11.2 (the install report
 # prints its follow-up commands with the release of the checkout it ran from). Default: main.
 REPO_REF="${ACP_REF:-main}"
 [[ "$REPO_REF" =~ ^[A-Za-z0-9._/-]{1,80}$ && "$REPO_REF" != -* ]] || {
-  echo "error: ACP_REF must be a branch or tag name such as v2.11.1 (got '${REPO_REF}') [한국어] ACP_REF 는 브랜치나 릴리스 태그 이름이어야 합니다(예: v2.11.1)." >&2
+  echo "error: ACP_REF must be a branch or tag name such as v2.11.2 (got '${REPO_REF}') [한국어] ACP_REF 는 브랜치나 릴리스 태그 이름이어야 합니다(예: v2.11.2)." >&2
   exit 1
 }
 export ACP_REF="$REPO_REF"
@@ -105,6 +105,8 @@ Options
   --iap-oauth-client-json FILE        Web application OAuth client JSON wired into Cloud Run IAP (gcloud iap settings set)
   --dataset NAME  --dataset-location LOC  --ge-locations LIST
   --vpc-network NAME  --vpc-subnet NAME  --vpc-egress MODE  ("none" clears --vpc-network/--vpc-subnet)
+  --ingress MODE                      Cloud Run ingress (all | internal-and-cloud-load-balancing | internal; auto-adapted under run.allowedIngress)
+  --kms-key auto|KEY  --dataset-kms-key KEY   CMEK Cloud KMS key for buckets, secrets, AR, BigQuery, Cloud Run & Scheduler
   --read-only | --no-read-only  --[no-]data-access-logs  --[no-]log-prompts
   --[no-]prepare-linked-projects  --[no-]auto-discover-projects
   --maintenance-schedule CRON | --no-maintenance-schedule
@@ -348,6 +350,15 @@ while [[ $# -gt 0 ]]; do
     --vpc-egress)
       need_val "$@"; one_of "$1" "$(lower_trim "$2")" all-traffic private-ranges-only
       save_setting VPC_EGRESS "$(lower_trim "$2")"; EXTRA_ARGS+=("$1" "$(lower_trim "$2")"); shift 2 ;;
+    --ingress)
+      need_val "$@"; one_of "$1" "$(lower_trim "$2")" all internal internal-and-cloud-load-balancing
+      save_setting INGRESS "$(lower_trim "$2")"; EXTRA_ARGS+=("$1" "$(lower_trim "$2")"); shift 2 ;;
+    --kms-key)
+      need_val "$@"
+      save_setting KMS_KEY "$2"; EXTRA_ARGS+=("$1" "$2"); PREPARE_ARGS+=("$1" "$2"); shift 2 ;;
+    --dataset-kms-key)
+      need_val "$@"
+      save_setting DATASET_KMS_KEY "$2"; EXTRA_ARGS+=("$1" "$2"); PREPARE_ARGS+=("$1" "$2"); shift 2 ;;
     --maintenance-schedule) need_val "$@"; save_setting MAINTENANCE_SCHEDULE "$2"; EXTRA_ARGS+=("$1" "$2"); shift 2 ;;
     --caps-api-url)
       need_val "$@"

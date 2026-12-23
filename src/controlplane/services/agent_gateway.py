@@ -760,6 +760,70 @@ def inventory(ctx):
     return _inventory(ctx)
 
 
+def inventory_viewer_view(data):
+    """GET /api/v1/agent-platform/gateways for viewers and guests: redacts endpoint SA/mTLS, network topology,
+    policies, labels, etags, Log Router exports, and management scope without mutating cached payload."""
+    if not isinstance(data, dict):
+        return data
+    out = dict(data)
+    out["exports"] = None
+    out["manage"] = None
+    if isinstance(data.get("scope"), dict):
+        sc = dict(data["scope"])
+        sc["projects"] = []
+        out["scope"] = sc
+    if isinstance(data.get("gateways"), list):
+        redacted = []
+        for g in data["gateways"]:
+            if not isinstance(g, dict):
+                redacted.append(g)
+                continue
+            item = dict(g)
+            item["projectRef"] = None
+            item["resource"] = None
+            item["labels"] = {}
+            item["etag"] = None
+            item["policies"] = None
+            item["consoleUrl"] = None
+            ep = g.get("endpoint")
+            if isinstance(ep, dict):
+                item["endpoint"] = {
+                    "mtls": None,
+                    "rootCertificates": ep.get("rootCertificates"),
+                    "serviceAccount": None,
+                }
+            net = g.get("network")
+            if isinstance(net, dict):
+                item["network"] = {
+                    "attachment": None,
+                    "connectivityTemplate": None,
+                    "dnsDomains": [],
+                    "dnsNetwork": None,
+                    "proxies": [],
+                }
+            cs = g.get("contentSecurity")
+            if isinstance(cs, dict):
+                item["contentSecurity"] = {
+                    k: (None if k in ("requestTemplate", "responseTemplate") else v)
+                    for k, v in cs.items()
+                }
+            redacted.append(item)
+        out["gateways"] = redacted
+    if isinstance(data.get("workloads"), list):
+        w_out = []
+        for w in data["workloads"]:
+            if not isinstance(w, dict):
+                w_out.append(w)
+                continue
+            item = dict(w)
+            for edge in ("egress", "ingress"):
+                if isinstance(item.get(edge), dict):
+                    item[edge] = dict(item[edge], ref=None)
+            w_out.append(item)
+        out["workloads"] = w_out
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Traffic: gateway request log, access decisions and metrics
 # ---------------------------------------------------------------------------
@@ -1304,6 +1368,20 @@ def traffic(ctx):
             ({"name": name, "kind": attached[name], "invocations": row["invocations"],
               "failedOpen": row["failedOpen"]} for name, row in extensions.items() if name in attached),
             key=lambda r: (-r["invocations"], r["name"]))
+    return out
+
+
+def traffic_viewer_view(data):
+    """GET /api/v1/agent-platform/gateways/traffic for viewers and guests: keeps aggregate KPIs and trends
+    while redacting denied request paths/hosts, MCP tool details, IAP decisions, and extensions."""
+    if not isinstance(data, dict):
+        return data
+    out = dict(data)
+    out["destinations"] = None
+    out["mcp"] = None
+    out["deniedRequests"] = None
+    out["decisions"] = None
+    out["extensions"] = None
     return out
 
 

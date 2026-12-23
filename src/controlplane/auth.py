@@ -463,6 +463,9 @@ class GoogleSignIn:
             initial = self.initial_admin_password()
             if initial:
                 verified = hmac.compare_digest(password.encode("utf-8"), initial.encode("utf-8"))
+                # Run the same PBKDF2 work as stored-hash logins so latency never reveals whether 'admin' still
+                # uses its initial password.
+                verify_password(password, _DUMMY_PASSWORD_HASH)
             else:
                 self._warn_no_initial_admin_password()
                 verify_password(password, _DUMMY_PASSWORD_HASH)   # same work as for any other refused sign-in
@@ -516,6 +519,7 @@ class GoogleSignIn:
             initial = self.initial_admin_password()
             verified = bool(initial) and hmac.compare_digest(current_password.encode("utf-8"),
                                                              initial.encode("utf-8"))
+            verify_password(current_password, _DUMMY_PASSWORD_HASH)
         else:
             raise ApiError("bad_request", "This account does not use a password.")
         if not verified:
@@ -561,10 +565,12 @@ class GoogleSignIn:
         new_claims = {"email": username, "name": display_name, "picture": "", "sub": "local:" + username,
                       "pw": True, "role": role, "ims": rotated_ims["value"]}
         new_session = self.sessions.sign(new_claims, hours * 3600)
+        new_csrf, csrf_cookie = issue_csrf_token(headers, https, rotate=True)
         cookies = [self._cookie(SESSION_COOKIE, new_session, https, hours * 3600),
+                   csrf_cookie,
                    self._clear(NOTICE_COOKIE, https)]
         LOG.info("password changed uid=%s", uid_for(username))
-        return {"ok": True, "redirect": safe_next(next_path or "/")}, cookies
+        return {"ok": True, "redirect": safe_next(next_path or "/"), "csrfToken": new_csrf}, cookies
 
     def issue_rotated_session_cookie(self, identity, headers, settings, issued_ms):
         """Builds a fresh signed session cookie for the caller after an administrative self-password update."""

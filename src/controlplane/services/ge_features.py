@@ -1052,3 +1052,31 @@ def dev_tools_inventory(ctx):
         "writeSupported": False,
         "writeSupportReason": "console_only",
     }
+
+
+def dev_tools_viewer_view(data):
+    """GET /api/v1/gemini-enterprise/dev-tools for viewers and guests: redacts resourceName (12-digit project
+    number), mcpAllowlist, localServerIds, remoteServerIds, and unreadableProjects without mutating cache."""
+    if not isinstance(data, dict):
+        return data
+    out = dict(data)
+    out["unreadableProjects"] = []
+    if isinstance(data.get("configs"), list):
+        redacted = []
+        for cfg in data["configs"]:
+            if not isinstance(cfg, dict):
+                redacted.append(cfg)
+                continue
+            item = dict(cfg)
+            item["resourceName"] = None
+            mcp = cfg.get("mcp")
+            if isinstance(mcp, dict):
+                item["mcp"] = dict(
+                    mcp,
+                    localServerIds=[],
+                    remoteServerIds=[],
+                    mcpAllowlist=None,
+                )
+            redacted.append(item)
+        out["configs"] = redacted
+    return out

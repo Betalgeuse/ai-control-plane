@@ -855,7 +855,13 @@ class FirstLoginPasswordChangeTest(unittest.TestCase):
         old_sess = sess
         ok = change_pw("admin", "NewStrongPass!2026")
         self.assertEqual(ok.status, 200, ok.body)
-        self.assertEqual(ok.json()["data"], {"ok": True, "redirect": "/"})
+        data_ok = ok.json()["data"]
+        self.assertTrue(data_ok["ok"])
+        self.assertEqual(data_ok["redirect"], "/")
+        self.assertTrue(data_ok.get("csrfToken"))
+        self.assertIn("cp_csrf", ok.cookies())
+        self.assertEqual(ok.cookies()["cp_csrf"][0], data_ok["csrfToken"])
+        self.assertNotEqual(data_ok["csrfToken"], csrf)
         self.assertIn("cp_session", ok.cookies())
         sess = ok.cookies()["cp_session"][0]
         self.assertNotEqual(sess, old_sess)

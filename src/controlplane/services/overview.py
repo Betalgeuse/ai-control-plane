@@ -492,3 +492,13 @@ def summary(ctx):
                        "target": item["target"], "result": item["result"]})
     return {"kpis": kpis, "spendTrend": spend_trend, "tokenTrend": token_trend, "armorTrend": armor_trend,
             "topUsers": top_users, "recentActions": recent}
+
+
+def summary_viewer_view(data):
+    """GET /api/v1/overview/summary for viewers and guests: drops recentActions (governance audit log is
+    admin-only) without mutating the cached payload."""
+    if not isinstance(data, dict):
+        return data
+    out = dict(data)
+    out["recentActions"] = None
+    return out

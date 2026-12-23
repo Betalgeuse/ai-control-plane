@@ -19,6 +19,7 @@ The control plane is a backend-for-frontend here: the browser never talks to the
 
 from __future__ import annotations
 
+import base64
 import calendar
 import concurrent.futures
 import contextvars
@@ -58,6 +59,13 @@ MAX_CACHE_ENTRIES = 512
 USER_AGENT = "ai-control-plane-caps-client/1.0"
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 _SECRET_RE = re.compile(r"(gcpai_[A-Za-z0-9_\-]+|[Bb]earer\s+[A-Za-z0-9._\-]+)")
+_METADATA_IDENTITY_URL = ("http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/"
+                          "identity?audience=%s&format=full")
+ID_TOKEN_REFRESH_MARGIN = 120.0
+ID_TOKEN_DEFAULT_TTL = 300.0
+ID_TOKEN_MAX_TTL = 3300.0
+ID_TOKEN_MIN_TTL = 30.0
+INVOKER_IAM_MODES = ("auto", "true", "false")
 
 
 class CapsApiError(Exception):
@@ -163,13 +171,80 @@ def _retry_after(headers, cap=MAX_RETRY_AFTER):
     return max(0.0, min(cap, ts - time.time()))
 
 
+def _invoker_iam_mode(environ):
+    raw = str((environ or {}).get("CAPS_API_INVOKER_IAM") or "auto").strip().lower()
+    if raw in ("", "auto"):
+        return "auto"
+    if raw in ("1", "true", "yes", "on"):
+        return "true"
+    if raw in ("0", "false", "no", "off"):
+        return "false"
+    LOG.warning("ignoring invalid CAPS_API_INVOKER_IAM=%r; defaulting to auto", raw)
+    return "auto"
+
+
+def _jwt_exp(token):
+    """Extracts the numeric `exp` claim from an OIDC ID token payload (for cache TTL only), or None."""
+    if not isinstance(token, str) or token.count(".") != 2:
+        return None
+    try:
+        seg = token.split(".")[1]
+        seg += "=" * (-len(seg) % 4)
+        claims = json.loads(base64.urlsafe_b64decode(seg.encode("ascii")).decode("utf-8"))
+        exp = claims.get("exp") if isinstance(claims, dict) else None
+        if isinstance(exp, (int, float)) and not isinstance(exp, bool):
+            return float(exp)
+    except Exception:  # pylint: disable=broad-except
+        return None
+    return None
+
+
+def _is_caps_json_error(raw):
+    """True when an HTTP error body is a Caps API JSON error envelope ({"error": {...}})."""
+    stripped = (raw or "").lstrip()
+    if not stripped.startswith("{"):
+        return False
+    try:
+        parsed = json.loads(stripped)
+    except ValueError:
+        return False
+    return isinstance(parsed, dict) and isinstance(parsed.get("error"), dict)
+
+
+def _fetch_google_id_token(audience, on_gce=True):
+    """Mints a Google OIDC ID token for `audience`. Tries the GCE/Cloud Run metadata server first when on GCE/Cloud
+    Run, then falls back to google.oauth2.id_token.fetch_id_token (ADC / impersonated credentials)."""
+    last_err = None
+    if on_gce:
+        url = _METADATA_IDENTITY_URL % urllib.parse.quote(audience, safe="")
+        req = urllib.request.Request(url, headers={"Metadata-Flavor": "Google"})
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:  # nosec B310 - fixed metadata server URL
+                tok = resp.read(16384).decode("utf-8").strip()
+            if tok and tok.count(".") == 2:
+                return tok
+        except Exception as err:  # pylint: disable=broad-except
+            last_err = err
+    try:
+        from google.auth.transport import requests as ga_requests  # lazy import
+        from google.oauth2 import id_token as google_id_token
+        tok = google_id_token.fetch_id_token(ga_requests.Request(), audience)
+        if isinstance(tok, str) and tok.strip():
+            return tok.strip()
+    except Exception as err:  # pylint: disable=broad-except
+        last_err = err
+    raise RuntimeError("ID token unavailable (%s)" % (type(last_err).__name__ if last_err else "empty"))
+
+
 class CapsClient:
     """See the module docstring. One instance per process (App.caps_client)."""
 
     def __init__(self, base_url="", api_key="", *, environ=None, read_timeout=READ_TIMEOUT,
                  write_timeout=WRITE_TIMEOUT, max_retries=MAX_RETRIES, cache_ttl=CACHE_TTL, stale_ttl=STALE_TTL,
-                 swr_ttl=0, sleep=time.sleep, clock=time.monotonic):
-        self.base_url = validate_base_url(base_url, environ)
+                 swr_ttl=0, sleep=time.sleep, clock=time.monotonic, wall_clock=time.time,
+                 id_token_fetcher=None):
+        env = os.environ if environ is None else environ
+        self.base_url = validate_base_url(base_url, env)
         self._api_key = (api_key or "").strip()
         self.read_timeout = read_timeout
         self.write_timeout = write_timeout
@@ -179,6 +254,17 @@ class CapsClient:
         self.swr_ttl = min(self.stale_ttl, max(0, int(swr_ttl or 0)))
         self._sleep = sleep
         self._clock = clock
+        self._wall_clock = wall_clock
+        self._on_cloud_run = bool(env.get("K_SERVICE"))
+        self._has_gce_metadata = bool(env.get("K_SERVICE") or env.get("GCE_METADATA_HOST"))
+        self._invoker_iam_mode = _invoker_iam_mode(env)
+        self._use_invoker_iam = (
+            self._invoker_iam_mode == "true"
+            or (self._invoker_iam_mode == "auto" and self._on_cloud_run)
+        ) and self._is_https_remote()
+        self._id_token_fetcher = id_token_fetcher
+        self._id_token_lock = threading.Lock()
+        self._id_token_cache = None  # (expires_at_mono, token)
         ctx = ssl.create_default_context()
         ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         self._opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx), _NoRedirect())
@@ -193,6 +279,48 @@ class CapsClient:
         # Monotonic time of the last write (successful or not): status reads shortly after a write ask the Caps API for
         # fresh data (fresh=true), so the page shows the change at once.
         self.last_write_at = None
+
+    def _origin(self):
+        if not self.base_url:
+            return ""
+        parts = urllib.parse.urlsplit(self.base_url)
+        return "%s://%s" % (parts.scheme, parts.netloc) if (parts.scheme and parts.netloc) else ""
+
+    def _is_https_remote(self):
+        if not self.base_url:
+            return False
+        parts = urllib.parse.urlsplit(self.base_url)
+        return parts.scheme == "https" and (parts.hostname or "").lower() not in LOOPBACK_HOSTS
+
+    def _get_id_token(self, force_refresh=False):
+        """Returns a cached Google OIDC ID token for the Caps API origin audience (exp - 120s TTL, thread-safe)."""
+        audience = self._origin()
+        if not audience or not self._is_https_remote():
+            return None
+        now = self._clock()
+        with self._id_token_lock:
+            if not force_refresh and self._id_token_cache is not None and self._id_token_cache[0] > now:
+                return self._id_token_cache[1]
+            fetcher = self._id_token_fetcher
+            if fetcher is not None:
+                tok = str(fetcher(audience) or "").strip()
+                if not tok:
+                    raise RuntimeError("ID token fetcher returned empty token")
+            else:
+                tok = _fetch_google_id_token(audience, on_gce=self._has_gce_metadata)
+            exp = _jwt_exp(tok)
+            if exp is not None:
+                remaining = exp - self._wall_clock() - ID_TOKEN_REFRESH_MARGIN
+                ttl = max(0.0, min(ID_TOKEN_MAX_TTL, remaining))
+                if ttl > 0:
+                    ttl = max(ID_TOKEN_MIN_TTL, ttl) if remaining >= ID_TOKEN_MIN_TTL else remaining
+            else:
+                ttl = ID_TOKEN_DEFAULT_TTL
+            if ttl > 0:
+                self._id_token_cache = (self._clock() + ttl, tok)
+            else:
+                self._id_token_cache = None
+            return tok
 
     def __repr__(self):  # never shows the key
         return "CapsClient(base_url=%r, configured=%s)" % (self.base_url, self.configured)
@@ -438,7 +566,7 @@ class CapsClient:
         url = self.base_url + path + query
         req_headers = {"Accept": "application/json", "User-Agent": USER_AGENT}
         for name, value in (headers or {}).items():
-            if str(name).lower() not in ("authorization", "host"):
+            if str(name).lower() not in ("authorization", "x-serverless-authorization", "host"):
                 req_headers[name] = value
         payload = None
         if body is not None:
@@ -450,10 +578,31 @@ class CapsClient:
             attempts = max(1, min(attempts, int(max_attempts)))
         timeout = self.read_timeout if read else self.write_timeout
         last = None
-        for attempt in range(attempts):
+        invoker_retried = False
+        attempt = 0
+        while attempt < attempts:
             req = urllib.request.Request(url, data=payload, headers=req_headers, method=method)
-            # Added separately so it is never part of req_headers (which callers could log).
+            # Added separately so credentials are never part of req_headers (which callers could log).
             req.add_unredirected_header("Authorization", "Bearer " + self._api_key)
+            sent_id_token = False
+            if self._invoker_iam_mode != "false" and self._use_invoker_iam and self._is_https_remote():
+                try:
+                    id_tok = self._get_id_token()
+                except Exception as tok_err:  # pylint: disable=broad-except
+                    LOG.warning("caps api invoker ID token mint failed mode=%s reason=%s",
+                                self._invoker_iam_mode, type(tok_err).__name__)
+                    if self._invoker_iam_mode == "true":
+                        raise CapsApiError(
+                            503,
+                            "caps_api_invoker_denied",
+                            "Could not mint a Google OIDC ID token for the Caps API. Check the runtime service "
+                            "account and roles/run.invoker.",
+                            "upstream_error",
+                        )
+                    id_tok = None
+                if id_tok:
+                    req.add_unredirected_header("X-Serverless-Authorization", "Bearer " + id_tok)
+                    sent_id_token = True
             delay = None
             with self._lock:
                 self.upstream_calls += 1
@@ -468,10 +617,42 @@ class CapsClient:
                         raise CapsApiError(502, "caps_api_bad_response", "The Caps API returned invalid JSON.",
                                            "upstream_error")
             except urllib.error.HTTPError as err:
-                last = self._http_error(err)
+                last, is_json_err = self._http_error_ex(err)
                 last.request_id = _request_id(err.headers)
                 if meta is not None:
                     meta["request_id"] = last.request_id
+                if err.code in (401, 403) and not is_json_err:
+                    # Cloud Run IAM edge (run.managed.requireInvokerIam) returns non-JSON 401/403 before the
+                    # request ever reaches the Caps API container. In auto mode, enable ID tokens and retry once;
+                    # if a cached token received a non-JSON 401, force-refresh once before failing.
+                    should_retry_invoker = (
+                        not invoker_retried
+                        and self._is_https_remote()
+                        and (
+                            (self._invoker_iam_mode == "auto" and not sent_id_token)
+                            or (sent_id_token and err.code == 401 and self._invoker_iam_mode != "false")
+                        )
+                    )
+                    if should_retry_invoker:
+                        invoker_retried = True
+                        try:
+                            id_tok = self._get_id_token(force_refresh=True)
+                        except Exception as tok_err:  # pylint: disable=broad-except
+                            LOG.warning("caps api edge %d detected; ID token mint failed reason=%s",
+                                        err.code, type(tok_err).__name__)
+                            id_tok = None
+                        if id_tok:
+                            self._use_invoker_iam = True
+                            LOG.info("caps api edge %d detected; retrying with X-Serverless-Authorization ID token",
+                                     err.code)
+                            continue
+                    raise CapsApiError(
+                        err.code,
+                        "caps_api_invoker_denied",
+                        "The Caps API Cloud Run service rejected the request at the IAM layer (HTTP %d). Grant "
+                        "roles/run.invoker to the control plane runtime service account." % err.code,
+                        "upstream_error",
+                    )
                 if read and err.code in RETRY_STATUSES:
                     delay = _retry_after(err.headers)
                 else:
@@ -491,28 +672,31 @@ class CapsClient:
                     # hold the page before the last good copy is shown anyway (connection errors, 429 and 5xx answers
                     # come back fast and keep their retries).
                     raise last
-            if attempt + 1 < attempts:
+            attempt += 1
+            if attempt < attempts:
                 if delay is None:
-                    delay = min(MAX_RETRY_AFTER, 0.5 * (2 ** attempt)) + random.uniform(0, 0.25)  # nosec B311
+                    delay = min(MAX_RETRY_AFTER, 0.5 * (2 ** (attempt - 1))) + random.uniform(0, 0.25)  # nosec B311
                 self._sleep(delay)
         raise last
 
     @staticmethod
-    def _http_error(err):
+    def _http_error_ex(err):
         try:
             raw = err.read().decode("utf-8", "replace")
         except Exception:  # pylint: disable=broad-except
             raw = ""
+        is_json_err = _is_caps_json_error(raw)
         info = {}
-        try:
-            parsed = json.loads(raw) if raw else {}
-            if isinstance(parsed, dict) and isinstance(parsed.get("error"), dict):
+        if is_json_err:
+            try:
+                parsed = json.loads(raw)
                 info = parsed["error"]
-        except ValueError:
-            info = {}
+            except (ValueError, KeyError, TypeError):
+                info = {}
+                is_json_err = False
         if 300 <= err.code < 400:
             return CapsApiError(502, "caps_api_redirect_refused", "The Caps API answered with a redirect, which is "
-                                                                   "refused.", "upstream_error")
+                                                                   "refused.", "upstream_error"), False
         code = str(info.get("code") or "http_%d" % err.code)
         out = CapsApiError(err.code, code, info.get("message") or "The Caps API request failed (HTTP %d)." % err.code,
                            str(info.get("type") or "api_error"))
@@ -521,7 +705,11 @@ class CapsClient:
         out.details = {k: v for k, v in info.items() if k not in ("code", "message", "type", "details")}
         if isinstance(info.get("details"), dict):
             out.details.update(info["details"])
-        return out
+        return out, is_json_err
+
+    @classmethod
+    def _http_error(cls, err):
+        return cls._http_error_ex(err)[0]
 
 
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._:\-]{1,80}\Z")
@@ -558,6 +746,16 @@ def api_error_for(err, saving=False):
         if err.code and "code" not in details:
             details["code"] = err.code
         return ApiError(caller[err.status], "Caps API: %s" % err.message, details=details or None)
+    if isinstance(err, CapsApiError) and err.code == "caps_api_invoker_denied":
+        LOG.warning("caps api Cloud Run invoker IAM denied status=%d code=%s (grant roles/run.invoker on the "
+                    "Caps API Cloud Run service to the control plane runtime service account; check "
+                    "CAPS_API_INVOKER_IAM)", err.status, err.code)
+        return ApiError(
+            "unavailable",
+            "The Caps API rejected this service at Cloud Run IAM (missing roles/run.invoker). Grant "
+            "roles/run.invoker on the Caps API service to the control plane runtime service account.",
+            details={"code": "caps_api_invoker_denied"},
+        )
     if isinstance(err, CapsApiError) and err.status in (401, 403):
         # Same (translated) message for the page; the log names the real cause for the operator.
         LOG.warning("caps api refused the control plane key status=%d code=%s (check CAPS_API_KEY and its "

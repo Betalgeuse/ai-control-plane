@@ -93,10 +93,13 @@ CATALOG = {
                    "Buckets, datasets, secrets and the image repository cannot be created."),
         "owner": "org_policy_admin",
         "actions": [
-            "# 이 설치 스크립트는 CMEK 를 지원하지 않습니다. 이 프로젝트만 예외를 요청하세요.",
+            "# 설치자: CMEK 키를 자동으로 만들고 연결하도록 --kms-key auto 를 붙여 다시 실행 (Cloud KMS 권한 필요)",
+            "# 또는 기존 키 사용: --kms-key projects/P/locations/{region}/keyRings/R/cryptoKeys/K",
+            "# CMEK 를 쓸 수 없다면 조직 정책 관리자에게 이 프로젝트만 예외를 요청하세요:",
             "cat > cmek-exception.yaml <<'YAML'\nname: projects/{project}/policies/gcp.restrictNonCmekServices\nspec:\n"
             "  rules:\n  - allowAll: true\nYAML\ngcloud org-policies set-policy cmek-exception.yaml",
         ],
+        "rerun_extra": ["--kms-key", "auto"],
         "verify": ["gcloud org-policies describe gcp.restrictNonCmekServices --project {project} --effective"],
         "product": {
             "caps": {

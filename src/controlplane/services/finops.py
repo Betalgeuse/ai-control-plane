@@ -773,6 +773,8 @@ def analyze_spike(ctx):
     if day > today or (today - day).days > timeutil.MAX_SPAN_DAYS:
         raise ApiError("bad_request", "Field 'date' must be within the last 400 days.")
     project = validate_project(body.get("project"))
+    if project != "all" and project not in set(getattr(ctx, "all_projects", None) or (ctx.project,)):
+        raise ApiError("bad_request", "Field 'project' must be 'all' or a project in this workspace.")
     locale = body.get("locale") or ctx.settings["branding"].get("default_locale") or "en"
     if locale not in ("en", "ko"):
         raise ApiError("bad_request", "Field 'locale' must be 'en' or 'ko'.")

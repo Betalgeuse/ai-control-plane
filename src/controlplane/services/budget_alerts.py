@@ -37,14 +37,21 @@ def webhook_url(ctx):
 
 
 def send_webhook(ctx, text):
-    """Posts {"text": the sanitized text} to the webhook (no redirects, 5 s). True when it answered 2xx."""
+    """Posts {"text": the sanitized text} to the webhook via DNS-pinned HTTPS (no redirects, 5 s).
+    True when it answered 2xx."""
     url = webhook_url(ctx)
     if not url:
         return False
     try:
-        import requests
-        resp = requests.post(url, json={"text": webhook_text(text)}, timeout=5, allow_redirects=False)
-        return 200 <= resp.status_code < 300
+        import json
+        from . import base as _base
+        body = json.dumps({"text": webhook_text(text)}).encode("utf-8")
+        with _base.open_pinned_https(url, method="POST", body=body,
+                                     headers={"Content-Type": "application/json"},
+                                     timeout=5, allowed_hosts=config.WEBHOOK_HOSTS,
+                                     allow_redirects=False, check_status=False) as resp:
+            resp.read(256)
+            return 200 <= resp.status < 300
     except Exception as err:  # pylint: disable=broad-except
         LOG.warning("webhook delivery failed: %s", type(err).__name__)
         return False

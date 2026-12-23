@@ -601,9 +601,9 @@ class OrgPolicyRetryAndVpcScCleanupTest(unittest.TestCase):
                 if args[:2] == ["projects", "get-ancestors"]:
                     print(json.dumps([{{"id": "demo-hub-proj", "type": "project"}}]))
                     sys.exit(0)
-                if args[:3] == ["resource-manager", "org-policies", "describe"]:
-                    constraint = args[3]
-                    if constraint == "constraints/iam.allowedPolicyMemberDomains":
+                if args[:3] == ["resource-manager", "org-policies", "describe"] or args[:2] == ["org-policies", "describe"]:
+                    constraint = args[3] if args[0] == "resource-manager" else args[2]
+                    if constraint in ("constraints/iam.allowedPolicyMemberDomains", "iam.allowedPolicyMemberDomains"):
                         n = 0
                         if os.path.exists("{counter_file}"):
                             with open("{counter_file}", encoding="utf-8") as fh:
@@ -612,13 +612,10 @@ class OrgPolicyRetryAndVpcScCleanupTest(unittest.TestCase):
                         with open("{counter_file}", "w", encoding="utf-8") as fh:
                             fh.write(str(n))
                         if n < 3:
-                            sys.stderr.write("ERROR: (gcloud.resource-manager.org-policies.describe) HTTPSConnectionPool: Temporary failure in name resolution\\n")
+                            sys.stderr.write("ERROR: (gcloud.org-policies.describe) HTTPSConnectionPool: Temporary failure in name resolution\\n")
                             sys.exit(1)
-                        print(json.dumps({{"listPolicy": {{"allowedValues": ["C01234567"]}}}}))
+                        print(json.dumps({{"spec": {{"rules": [{{"values": {{"allowedValues": ["C01234567"]}}}}]}}}}))
                         sys.exit(0)
-                    sys.stderr.write("ERROR: NOT_FOUND\\n")
-                    sys.exit(1)
-                if args[:2] == ["org-policies", "describe"]:
                     sys.stderr.write("ERROR: NOT_FOUND\\n")
                     sys.exit(1)
                 print("")

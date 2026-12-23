@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import ipaddress
 import json
 import logging
@@ -12,9 +13,10 @@ import os
 import re
 import threading
 import time
+import urllib.parse
 from dataclasses import dataclass
 
-from .httpkit import ApiError
+from .httpkit import ApiError, coalesce_header, trust_proxy_hops
 from .identity import SERVICE_ACCOUNT, mask_workforce_in_text, parse as parse_principal
 
 LOG = logging.getLogger("controlplane.security")
@@ -26,7 +28,10 @@ IAP_HEADER = "x-goog-iap-jwt-assertion"
 GOOGLE_CERTS_URL = "https://www.googleapis.com/oauth2/v1/certs"
 GOOGLE_ISSUERS = ("accounts.google.com", "https://accounts.google.com")
 CACHED_CERT_URLS = (IAP_CERTS_URL, GOOGLE_CERTS_URL)
+STRIPPED_SIGNATURE_SENTINEL = "SIGNATURE_REMOVED_BY_GOOGLE"
 UID_SALT = "cp-uid-v1"
+_UID_SECRET = None
+_UID_SECRET_LOCK = threading.Lock()
 LOCAL_IDENTITY = "local-admin@localhost"
 
 AUTH_MODES = ("auto", "iap", "google", "local")
@@ -160,6 +165,41 @@ def _unverified_header(token):
         return {}
 
 
+def _unverified_payload(token):
+    try:
+        segment = token.split(".")[1]
+        segment += "=" * (-len(segment) % 4)
+        obj = json.loads(base64.urlsafe_b64decode(segment.encode("ascii")).decode("utf-8"))
+        return obj if isinstance(obj, dict) else {}
+    except Exception:  # pylint: disable=broad-except
+        return {}
+
+
+def cloud_run_invoker_iam_enabled(environ=None):
+    """True ONLY when running on Cloud Run (K_SERVICE set) AND CLOUD_RUN_INVOKER_IAM is explicitly true.
+    Edge-stripped SIGNATURE_REMOVED_BY_GOOGLE OIDC tokens are strictly rejected otherwise."""
+    environ = os.environ if environ is None else environ
+    if not environ.get("K_SERVICE"):
+        return False
+    return str(environ.get("CLOUD_RUN_INVOKER_IAM") or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _root_service_urls(audiences):
+    """Exact root service URLs (no path beyond '/') allowed as `aud` for Cloud Run edge-verified OIDC tokens."""
+    out = set()
+    for aud in audiences or ():
+        raw = str(aud or "").strip()
+        if not raw:
+            continue
+        parts = urllib.parse.urlsplit(raw)
+        if parts.scheme in ("https", "http") and parts.netloc and parts.path in ("", "/") and not parts.query \
+                and not parts.fragment:
+            root = "%s://%s" % (parts.scheme, parts.netloc)
+            out.add(root)
+            out.add(root + "/")
+    return out
+
+
 class IapVerifier:
     def __init__(self):
         self._request = None
@@ -193,9 +233,13 @@ class IapVerifier:
             raise ValueError("missing email claim")
         return email
 
-    def verify_google_oidc(self, token, audiences):
+    def verify_google_oidc(self, token, audiences, *, environ=None, root_audiences=None, now=None):
         """Verifies a Google-signed OIDC ID token (for example from Cloud Scheduler) for one of the
-        expected audiences. Returns the verified, lower-cased email claim or raises ValueError."""
+        expected audiences. Returns the verified, lower-cased email claim or raises ValueError.
+
+        When BOTH K_SERVICE is set AND CLOUD_RUN_INVOKER_IAM=true, accepts Cloud Run edge-verified tokens
+        whose signature segment was replaced with SIGNATURE_REMOVED_BY_GOOGLE after strict validation of
+        iss, exact root service URL aud, exp > now, sane iat, email_verified=True, and email."""
         audiences = [a for a in audiences or [] if a]
         if not audiences:
             raise ValueError("no audience configured")
@@ -203,6 +247,38 @@ class IapVerifier:
             raise ValueError("malformed token")
         if _unverified_header(token).get("alg") != "RS256":
             raise ValueError("unexpected algorithm")
+        sig = token.split(".")[2]
+        if sig == STRIPPED_SIGNATURE_SENTINEL:
+            if not cloud_run_invoker_iam_enabled(environ):
+                raise ValueError("stripped OIDC token rejected without Cloud Run Invoker IAM")
+            claims = _unverified_payload(token)
+            if not claims:
+                raise ValueError("malformed token payload")
+            if claims.get("iss") not in GOOGLE_ISSUERS:
+                raise ValueError("unexpected issuer")
+            allowed_roots = _root_service_urls(root_audiences if root_audiences is not None else audiences)
+            aud = claims.get("aud")
+            if not isinstance(aud, str) or aud not in allowed_roots:
+                raise ValueError("unexpected audience")
+            cur_time = time.time() if now is None else float(now)
+            exp = claims.get("exp")
+            if isinstance(exp, bool) or not isinstance(exp, (int, float)) or float(exp) <= cur_time:
+                raise ValueError("token expired")
+            iat = claims.get("iat")
+            if iat is not None:
+                if isinstance(iat, bool) or not isinstance(iat, (int, float)) or float(iat) > cur_time + 60 \
+                        or float(iat) > float(exp):
+                    raise ValueError("invalid iat claim")
+            nbf = claims.get("nbf")
+            if nbf is not None:
+                if isinstance(nbf, bool) or not isinstance(nbf, (int, float)) or float(nbf) > cur_time + 10:
+                    raise ValueError("token not yet valid")
+            if claims.get("email_verified") is not True:
+                raise ValueError("email not verified")
+            email = (claims.get("email") or "").strip().lower()
+            if not email or "@" not in email:
+                raise ValueError("missing email claim")
+            return email
         from google.oauth2 import id_token  # lazy import
         claims = id_token.verify_token(token, self._get_request(), audience=audiences,
                                        certs_url=GOOGLE_CERTS_URL, clock_skew_in_seconds=10)
@@ -254,16 +330,16 @@ def runtime_service_account(environ=None):
         return None
 
 
-def scheduler_identity(headers, settings, verifier, path):
+def scheduler_identity(headers, settings, verifier, path, environ=None):
     """Identity of a Cloud Scheduler call authenticated with a Google OIDC token (Authorization:
     Bearer). Service accounts in governance.antigravity.scheduler_invokers are accepted on every scheduler route;
     the deployment's own runtime service account is accepted on the maintenance routes (MAINTENANCE_PATHS) and on the
     Pub/Sub push routes (PUSH_PATHS). The token audience must be this deployment's public URL (with or without the
-    path)."""
+    path; root URL only for Cloud Run edge-verified SIGNATURE_REMOVED_BY_GOOGLE tokens)."""
     ag = (settings.get("governance") or {}).get("antigravity") or {}
     invokers = [str(e).strip().lower() for e in ag.get("scheduler_invokers") or []]
     if path in MAINTENANCE_PATHS or path in PUSH_PATHS:
-        own = runtime_service_account()
+        own = runtime_service_account(environ)
         if own and own not in invokers:
             invokers.append(own)
     base = ((settings.get("security") or {}).get("public_base_url") or "").rstrip("/")
@@ -272,7 +348,11 @@ def scheduler_identity(headers, settings, verifier, path):
     auth = headers.get("Authorization") or ""
     token = auth[7:].strip() if auth[:7].lower() == "bearer " else ""
     try:
-        email = verifier.verify_google_oidc(token, [base + path, base, base + "/"])
+        try:
+            email = verifier.verify_google_oidc(token, [base + path, base, base + "/"],
+                                                environ=environ, root_audiences=[base, base + "/"])
+        except TypeError:
+            email = verifier.verify_google_oidc(token, [base + path, base, base + "/"])
     except Exception as err:  # pylint: disable=broad-except
         LOG.warning("scheduler token rejected reason=%s", type(err).__name__)
         raise ApiError("unauthenticated", "Authentication is required.")
@@ -282,24 +362,33 @@ def scheduler_identity(headers, settings, verifier, path):
     return Identity(email, "admin", SCHEDULER_MODE, "scheduler:" + email)
 
 
-def client_key(headers, peer):
-    """Per-visitor key for rate limits. Behind Cloud Run the TCP peer is Google's front end, so the client is the
-    last X-Forwarded-For entry (appended by the front end; earlier entries come from the client and are ignored)."""
-    forwarded = (headers.get("X-Forwarded-For") or "").split(",")[-1].strip()
-    try:
-        return str(ipaddress.ip_address(forwarded))
-    except ValueError:
-        return peer or "unknown"
+def client_key(headers, peer, environ=None):
+    """Per-visitor key for rate limits. Coalesces duplicate X-Forwarded-For headers via get_all() and selects
+    the entry appended by TRUST_PROXY_HOPS trusted proxy hops (default 1: direct Cloud Run; 2 behind GLB)."""
+    raw = coalesce_header(headers, "X-Forwarded-For")
+    entries = [p.strip() for p in raw.split(",") if p.strip()]
+    if entries:
+        hops = trust_proxy_hops(environ)
+        candidate = entries[-hops] if len(entries) >= hops else entries[0]
+        try:
+            return str(ipaddress.ip_address(candidate))
+        except ValueError:
+            pass
+    return peer or "unknown"
 
 
 def anonymous_key(headers, peer, environ=None):
     """Rate-limit key of a caller without a session (sign-in page, password sign-in, OAuth start and callback). On
-    Cloud Run every connection comes from Google's front end, so the TCP peer is the same for all visitors: keyed by
-    it, one visitor could use up the sign-in budget of everybody. There the key is the address the front end appended
-    to X-Forwarded-For (client_key). Elsewhere the header comes from the client itself and is ignored."""
+    Cloud Run or when TRUST_PROXY_HOPS / TRUST_PROXY_HTTPS is configured, uses client_key(); elsewhere the
+    X-Forwarded-For header comes from the client itself and is ignored."""
     environ = os.environ if environ is None else environ
-    if environ.get("K_SERVICE"):
-        return client_key(headers, peer)
+    trust_proxy = bool(
+        environ.get("K_SERVICE")
+        or str(environ.get("TRUST_PROXY_HOPS") or "").strip()
+        or str(environ.get("TRUST_PROXY_HTTPS") or "").strip().lower() in ("1", "true", "yes", "on")
+    )
+    if trust_proxy:
+        return client_key(headers, peer, environ)
     return peer or "unknown"
 
 
@@ -521,8 +610,32 @@ class LoginThrottle:
 EMAIL_IN_TEXT_RE = re.compile(r"[A-Za-z0-9._%+\-']+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}")
 
 
-def uid_for(email):
-    return hashlib.sha256(((email or "").strip().lower() + UID_SALT).encode("utf-8")).hexdigest()[:16]
+def set_uid_secret(secret):
+    """Sets the deployment-scoped key used by uid_for() to compute HMAC-SHA256 user IDs (derived from
+    SESSION_SECRET in App.__init__). Pass None or empty value to clear (offline unit tests)."""
+    global _UID_SECRET  # pylint: disable=global-statement
+    if not secret:
+        key = None
+    else:
+        raw = secret.encode("utf-8") if isinstance(secret, str) else bytes(secret)
+        key = hmac.new(raw, b"control-plane/uid-v2", hashlib.sha256).digest()
+    with _UID_SECRET_LOCK:
+        _UID_SECRET = key
+
+
+def uid_for(email, secret=None):
+    """Stable 16-hex identifier for an identity. Uses deployment-scoped HMAC-SHA256 when a secret is
+    configured (preventing offline dictionary de-anonymization against the static fallback salt)."""
+    norm = (email or "").strip().lower()
+    if secret is not None:
+        raw = secret.encode("utf-8") if isinstance(secret, str) else bytes(secret)
+        key = hmac.new(raw, b"control-plane/uid-v2", hashlib.sha256).digest() if raw else None
+    else:
+        with _UID_SECRET_LOCK:
+            key = _UID_SECRET
+    if key is not None:
+        return hmac.new(key, norm.encode("utf-8"), hashlib.sha256).hexdigest()[:16]
+    return hashlib.sha256((norm + UID_SALT).encode("utf-8")).hexdigest()[:16]
 
 
 def is_service_account(principal):
@@ -571,9 +684,9 @@ def mask_ip(value):
     return ":".join(groups[:4] + ["x"])
 
 
-def mask_for_viewer(payload, restrict_keys=(), ip_keys=("callerIp",), null_keys=()):
-    """Returns a masked deep copy: emails masked in every string, IPs truncated,
-    restricted text fields replaced by null with restricted=true."""
+def mask_for_viewer(payload, restrict_keys=(), ip_keys=("callerIp",), null_keys=(), *, mask_emails=True):
+    """Returns a masked deep copy: emails masked in every string and dict key (when mask_emails=True),
+    IPs truncated, restricted text fields replaced by null with restricted=true, null_keys replaced by null."""
     restrict_keys = set(restrict_keys)
     ip_keys = set(ip_keys)
     null_keys = set(null_keys)
@@ -583,23 +696,29 @@ def mask_for_viewer(payload, restrict_keys=(), ip_keys=("callerIp",), null_keys=
             out = {}
             restricted = False
             for key, value in node.items():
+                out_key = mask_text_emails(key) if (mask_emails and isinstance(key, str)) else key
+                if out_key in out and isinstance(out_key, str) and out_key != key:
+                    i = 2
+                    while "%s (%d)" % (out_key, i) in out:
+                        i += 1
+                    out_key = "%s (%d)" % (out_key, i)
                 if key in restrict_keys:
                     if value is not None:
                         restricted = True
-                    out[key] = None
+                    out[out_key] = None
                 elif key in ip_keys:
-                    out[key] = mask_ip(value)
+                    out[out_key] = mask_ip(value)
                 elif key in null_keys:
-                    out[key] = None
+                    out[out_key] = None
                 else:
-                    out[key] = walk(value)
+                    out[out_key] = walk(value)
             if restricted:
                 out["restricted"] = True
             return out
         if isinstance(node, (list, tuple)):
             return [walk(v) for v in node]
         if isinstance(node, str):
-            return mask_text_emails(node)
+            return mask_text_emails(node) if mask_emails else node
         return node
 
     return walk(payload)

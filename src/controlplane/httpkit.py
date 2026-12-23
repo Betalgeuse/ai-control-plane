@@ -189,14 +189,55 @@ def security_headers(https, nonce=None):
     return headers
 
 
+def coalesce_header(headers, name):
+    """Returns all values of header `name` joined by ', ', using get_all() when available so duplicate
+    headers (such as multiple X-Forwarded-For or X-Forwarded-Proto headers) are never silently dropped."""
+    if headers is None:
+        return ""
+    get_all = getattr(headers, "get_all", None)
+    if callable(get_all):
+        values = get_all(name)
+        if values:
+            return ", ".join(str(v) for v in values if v is not None)
+        return ""
+    val = headers.get(name)
+    if val is None:
+        low = name.lower()
+        for k, v in headers.items():
+            if str(k).lower() == low:
+                val = v
+                break
+    if isinstance(val, (list, tuple)):
+        return ", ".join(str(v) for v in val if v is not None)
+    return str(val or "")
+
+
+def trust_proxy_hops(environ=None):
+    """Trusted reverse-proxy hop count appending to X-Forwarded-For (default 1: direct Cloud Run; set
+    TRUST_PROXY_HOPS=2 behind an External HTTPS Load Balancer -> Cloud Run Serverless NEG)."""
+    environ = os.environ if environ is None else environ
+    raw = str(environ.get("TRUST_PROXY_HOPS") or "").strip()
+    if not raw:
+        return 1
+    try:
+        hops = int(raw)
+    except ValueError:
+        return 1
+    return max(1, min(10, hops))
+
+
 def request_is_https(headers, environ=None, is_tls=False):
     if is_tls:
         return True
     environ = os.environ if environ is None else environ
-    if not environ.get("K_SERVICE"):
+    trust_https = str(environ.get("TRUST_PROXY_HTTPS") or "").strip().lower() in ("1", "true", "yes", "on")
+    public_https = str(environ.get("PUBLIC_BASE_URL") or "").strip().lower().startswith("https://")
+    if not (environ.get("K_SERVICE") or trust_https or public_https):
         return False
-    raw = headers.get("X-Forwarded-Proto") or ""
-    proto = raw.split(",")[-1].strip().lower() if raw else ""
+    raw = coalesce_header(headers, "X-Forwarded-Proto")
+    if not raw:
+        return bool(trust_https and not environ.get("K_SERVICE"))
+    proto = raw.split(",")[-1].strip().lower()
     return proto == "https"
 
 
@@ -597,6 +638,38 @@ class BaseHandler(BaseHTTPRequestHandler):
         if getattr(err, "details", None):
             payload["error"]["details"] = err.details
         self.send_json(err.status, payload, list(err.headers) + list(extra_headers))
+
+    def send_error(self, code, message=None, explain=None):  # pylint: disable=unused-argument
+        """Overrides BaseHTTPRequestHandler.send_error() so malformed requests failing inside parse_request()
+        still receive JSON and full security_headers() instead of stdlib HTML without security headers."""
+        if getattr(self, "_sent", False):
+            return
+        self._sent = True
+        self.close_connection = True
+        if getattr(self, "request_version", "") in ("", "HTTP/0.9"):
+            self.request_version = "HTTP/1.1"
+        status = int(code) if isinstance(code, int) and 400 <= code <= 599 else 400
+        err_code = "internal" if status >= 500 else "bad_request"
+        safe_msg = "An internal error occurred." if status >= 500 else "Malformed HTTP request."
+        body = json_bytes({"error": {"code": err_code, "message": safe_msg}})
+        try:
+            is_https = (self.is_https if getattr(self, "headers", None) is not None
+                        else isinstance(getattr(self, "connection", None), ssl.SSLSocket))
+        except Exception:  # pylint: disable=broad-except
+            is_https = False
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            for key, value in security_headers(is_https):
+                self.send_header(key, value)
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if getattr(self, "command", None) != "HEAD":
+                self.wfile.write(body)
+        except OSError:
+            pass
 
     def read_body_bytes(self, limit=MAX_BODY_BYTES, drain_max=0, too_large=None):
         """The request body (at most `limit` bytes). Over the limit: ApiError(bad_request, `too_large` or a generic

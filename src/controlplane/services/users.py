@@ -573,8 +573,12 @@ def find_email(ctx, uid, rng):
 
 def _hinted_email(ctx, uid):
     """The email the page sent with the uid (the row that was opened) when it is a valid address of exactly that uid.
+    Ignored for non-admin callers (viewers and guests) to prevent an email-existence oracle.
     It saves resolving the uid against every user's activity of the range (find_email), which used to run before any
     of this person's queries; detail() still answers 404 when the address has no trace at all."""
+    ident = getattr(ctx, "identity", None)
+    if ident is not None and not getattr(ident, "can_write", False):
+        return None
     raw = ctx.params.get("email")
     if not isinstance(raw, str):
         return None

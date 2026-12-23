@@ -6,7 +6,7 @@
 # carried in (reviewed, checksum-verified) and unpacked on the installing computer.
 #
 #   scripts/release_bundle.sh                 # archive of HEAD into ./dist
-#   scripts/release_bundle.sh --ref v2.11.1   # archive of that tag or commit
+#   scripts/release_bundle.sh --ref v2.11.2   # archive of that tag or commit
 #   scripts/release_bundle.sh --out /tmp/acp  # another output directory
 #
 # Output (NAME is ai-control-plane-<version of that ref>):

@@ -219,9 +219,25 @@ class BudgetAlertsTest(CapsBase):
         from controlplane.services import budget_alerts, budgets, governance, org_model
         posts = []
 
-        def post(url, json=None, timeout=None, allow_redirects=None):   # pylint: disable=redefined-outer-name
-            posts.append((url, json, allow_redirects))
-            return mock.Mock(status_code=post_status)
+        class _Resp:
+            def __init__(self, st):
+                self.status = st
+
+            def read(self, _n=None):
+                return b"ok"
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+        def pinned_post(url, method="POST", body=None, headers=None, timeout=None,
+                        allowed_hosts=None, allow_redirects=None, check_status=None):
+            import json as _json
+            posts.append((url, _json.loads(body.decode("utf-8")) if body else None, allow_redirects))
+            return _Resp(post_status)
+
         tree = mock.Mock(units={"u_sales": {}}, projects={})
         with mock.patch.object(budgets, "load", return_value=tree), \
                 mock.patch.object(governance, "_unit_budgets", return_value=({}, status)), \
@@ -229,7 +245,7 @@ class BudgetAlertsTest(CapsBase):
                 mock.patch.object(budgets, "alert_text",
                                   side_effect=lambda node, th, st, org: "Unit <!channel> reached %d%%." % th), \
                 mock.patch.object(governance, "write_audit", return_value=True), \
-                mock.patch("requests.post", side_effect=post):
+                mock.patch("controlplane.services.base.open_pinned_https", side_effect=pinned_post):
             return budget_alerts.run(ctx), posts
 
     def test_a_crossed_threshold_is_sent_once(self):

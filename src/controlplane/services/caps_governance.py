@@ -4441,15 +4441,111 @@ def redact_legacy_deny_warning(message):
     return _LEGACY_POLICY_WARN_RE.sub("A legacy deny policy that", message)
 
 
+def _mask_sa_email(value):
+    if not isinstance(value, str) or "@" not in value:
+        return None
+    local, _, domain = value.rpartition("@")
+    keep = local[:2] if len(local) > 2 else local[:1]
+    if domain.lower().endswith(".iam.gserviceaccount.com"):
+        return "%s***@***.iam.gserviceaccount.com" % keep
+    return "%s***@***" % keep
+
+
+def _redact_exception(exc):
+    if not isinstance(exc, dict):
+        return exc
+    out = dict(exc)
+    if "note" in out:
+        out["note"] = None
+    if "createdBy" in out:
+        out["createdBy"] = None
+    if out.get("principalType") == "service_account" and out.get("email"):
+        out["email"] = _mask_sa_email(out["email"])
+    return out
+
+
 def status_viewer_view(data):
-    """GET .../status for viewers and guests: redacts projectCoverage to summary counts without mutating cache."""
+    """GET .../status for viewers and guests: redacts projectCoverage, serviceAccounts emails/reasons/projects,
+    exceptions note/createdBy, groupsSummary googleGroup, iamGroups, reviewQueue, prerequisites.metadataLogging
+    locations, and per-user project details without mutating the cached payload."""
     if not isinstance(data, dict):
         return data
+    out = dict(data)
     cov = data.get("projectCoverage")
-    if not isinstance(cov, dict):
+    if isinstance(cov, dict):
+        out["projectCoverage"] = dict({key: cov.get(key) for key in COVERAGE_VIEWER_KEYS}, adminOnly=True)
+    if isinstance(data.get("serviceAccounts"), list):
+        redacted_sas = []
+        for sa in data["serviceAccounts"]:
+            if not isinstance(sa, dict):
+                continue
+            item = dict(sa)
+            item["email"] = _mask_sa_email(item.get("email"))
+            item["protectedReason"] = None
+            item["reason"] = None
+            item["heldProjects"] = []
+            item["projects"] = []
+            item["assignedProjects"] = []
+            if "exception" in item:
+                item["exception"] = _redact_exception(item["exception"])
+            redacted_sas.append(item)
+        out["serviceAccounts"] = redacted_sas
+    if isinstance(data.get("exceptions"), list):
+        out["exceptions"] = [_redact_exception(e) for e in data["exceptions"]]
+    if isinstance(data.get("groupsSummary"), dict):
+        gs = dict(data["groupsSummary"])
+        if isinstance(gs.get("items"), list):
+            gs["items"] = [
+                dict(it, googleGroup=None) if isinstance(it, dict) else it
+                for it in gs["items"]
+            ]
+        out["groupsSummary"] = gs
+    if "iamGroups" in data:
+        out["iamGroups"] = []
+    if "reviewQueue" in data and data["reviewQueue"] is not None:
+        out["reviewQueue"] = []
+    if isinstance(data.get("prerequisites"), dict):
+        prereq = dict(data["prerequisites"])
+        ml = prereq.get("metadataLogging")
+        if isinstance(ml, dict):
+            ml_clean = dict(ml)
+            ml_clean["locations"] = []
+            ml_clean["enabledLocations"] = []
+            ml_clean["missingLocations"] = []
+            prereq["metadataLogging"] = ml_clean
+        out["prerequisites"] = prereq
+    if isinstance(data.get("users"), list):
+        redacted_users = []
+        for u in data["users"]:
+            if not isinstance(u, dict):
+                redacted_users.append(u)
+                continue
+            item = dict(u)
+            if "byProject" in item:
+                item["byProject"] = []
+            if "projects" in item:
+                item["projects"] = []
+            if "assignedProjects" in item:
+                item["assignedProjects"] = []
+            if "exception" in item:
+                item["exception"] = _redact_exception(item["exception"])
+            redacted_users.append(item)
+        out["users"] = redacted_users
+    return out
+
+
+def usage_viewer_view(data):
+    """GET .../usage for viewers and guests: redacts per-project topology without mutating cache."""
+    if not isinstance(data, dict):
         return data
     out = dict(data)
-    out["projectCoverage"] = dict({key: cov.get(key) for key in COVERAGE_VIEWER_KEYS}, adminOnly=True)
+    if "byProject" in out:
+        out["byProject"] = []
+    if isinstance(data.get("users"), list):
+        out["users"] = [
+            dict(u, projects=[], byProject=[]) if isinstance(u, dict) else u
+            for u in data["users"]
+        ]
     return out
 
 

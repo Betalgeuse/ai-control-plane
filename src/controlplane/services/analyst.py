@@ -22,6 +22,7 @@ LOG = logging.getLogger("controlplane.analyst")
 
 FORBIDDEN = {"INSERT", "UPDATE", "DELETE", "MERGE", "CREATE", "DROP", "ALTER", "TRUNCATE", "GRANT", "REVOKE",
              "EXPORT", "LOAD", "CALL", "DECLARE", "SET", "EXECUTE", "BEGIN", "COMMIT", "ROLLBACK", "ASSERT", "RAISE"}
+FORBIDDEN_COMPUTE = frozenset({"GENERATE_ARRAY", "GENERATE_DATE_ARRAY", "GENERATE_TIMESTAMP_ARRAY"})
 NUMERIC_TYPES = {"INTEGER", "INT64", "FLOAT", "FLOAT64", "NUMERIC", "BIGNUMERIC", "DECIMAL", "BIGDECIMAL"}
 TIME_TYPES = {"DATE", "DATETIME", "TIMESTAMP"}
 MAX_QUESTION = 2000
@@ -371,6 +372,47 @@ def check_ref(ref, allowlist, default_project):
         raise GuardError("table %s is not in an allowed dataset" % ".".join(parts[:3]))
 
 
+def _check_compute_dos(text):
+    """Blocks synthetic compute DoS primitives: GENERATE_*ARRAY functions and Cartesian CROSS JOINs
+    (at most one correlated CROSS JOIN UNNEST(...) on a table is allowed; CROSS JOIN against tables/subqueries
+    or between UNNEST clauses is refused)."""
+    toks = _tokens(text)
+    n = len(toks)
+    cross_unnest = 0
+    for i, tok in enumerate(toks):
+        if tok[0] != "WORD":
+            continue
+        prev = toks[i - 1] if i > 0 else None
+        word = tok[1].upper()
+        if word in FORBIDDEN_COMPUTE:
+            raise GuardError("synthetic array generation (%s) is not allowed" % word)
+        if word == "CROSS" and prev != ("P", ".") and i + 1 < n and _is_word(toks[i + 1], "JOIN"):
+            nxt = toks[i + 2] if i + 2 < n else None
+            nxt2 = toks[i + 3] if i + 3 < n else None
+            if _is_word(nxt, "UNNEST") and nxt2 == ("P", "("):
+                cross_unnest += 1
+                if cross_unnest > 1:
+                    raise GuardError("multiple CROSS JOIN UNNEST clauses are not allowed")
+                depth = 0
+                j = i - 1
+                while j >= 0:
+                    if toks[j] in (("P", ")"), ("P", "]")):
+                        depth += 1
+                    elif toks[j] in (("P", "("), ("P", "[")):
+                        if depth == 0:
+                            break
+                        depth -= 1
+                    elif depth == 0 and toks[j][0] == "WORD":
+                        w = toks[j][1].upper()
+                        if w == "UNNEST":
+                            raise GuardError("CROSS JOIN between UNNEST clauses is not allowed")
+                        if w in ("FROM", "JOIN", "SELECT"):
+                            break
+                    j -= 1
+            else:
+                raise GuardError("CROSS JOIN is not allowed")
+
+
 def guard_sql(sql, allowlist, default_project):
     """Validates analyst SQL. Returns normalized SQL (CRLF/CR -> LF, trailing semicolons removed) or raises GuardError."""
     if not isinstance(sql, str) or not sql.strip():
@@ -390,6 +432,9 @@ def guard_sql(sql, allowlist, default_project):
     bad = sorted(words & FORBIDDEN)
     if bad:
         raise GuardError("forbidden keyword: %s" % bad[0])
+    bad_compute = sorted(words & FORBIDDEN_COMPUTE)
+    if bad_compute:
+        raise GuardError("synthetic array generation (%s) is not allowed" % bad_compute[0])
     allow = {(p.strip().lower(), d) for p, d in allowlist if isinstance(p, str) and p.strip() and d}
     for ident in idents:
         if ident.count(".") >= 2 or "information_schema" in ident.lower() or ident.lower().startswith("region-"):
@@ -399,6 +444,7 @@ def guard_sql(sql, allowlist, default_project):
     for ref in table_refs(text, idents):
         check_ref(ref, allow, default_project)
     check_routines(text, idents)
+    _check_compute_dos(text)
     # Escape sequences in a backtick identifier can spell the dots of a table path (`project\x2edataset\x2etable`),
     # which the checks above read as one name.
     if any("\\" in ident for ident in idents):
@@ -534,7 +580,27 @@ SEMANTIC_NOTES = [
 ]
 
 
+def _is_admin(ctx):
+    ident = getattr(ctx, "identity", None)
+    if ident is None:
+        return False
+    return bool(getattr(ident, "can_write", getattr(ident, "role", None) == "admin"))
+
+
+def _mask_billing_deep(node):
+    if isinstance(node, str):
+        return mask_billing_ids(node)
+    if isinstance(node, list):
+        return [_mask_billing_deep(v) for v in node]
+    if isinstance(node, tuple):
+        return [_mask_billing_deep(v) for v in node]
+    if isinstance(node, dict):
+        return {mask_billing_ids(k) if isinstance(k, str) else k: _mask_billing_deep(v) for k, v in node.items()}
+    return node
+
+
 def allowlist(ctx):
+    is_admin = _is_admin(ctx)
     out = []
     if isinstance(ctx.project, str) and ctx.project.strip() and isinstance(ctx.audit_dataset, str) and ctx.audit_dataset.strip():
         out.append((ctx.project.strip(), ctx.audit_dataset.strip()))
@@ -543,16 +609,23 @@ def allowlist(ctx):
         pair = (central.strip(), ctx.audit_dataset.strip())
         if pair not in out:
             out.append(pair)
-    if config.billing_configured(ctx.settings):
+    if is_admin and config.billing_configured(ctx.settings):
         out.append((config.billing_project(ctx.settings), ctx.ws["billing"]["dataset"]))
+    billing_ds = (ctx.ws.get("billing") or {}).get("dataset") if isinstance(getattr(ctx, "ws", None), dict) else None
+    billing_proj = config.billing_project(ctx.settings) if config.billing_configured(ctx.settings) else None
     for conn in ctx.settings["telemetry"].get("connectors") or []:
         bq = (conn or {}).get("bigquery") or {}
         if conn.get("enabled", True) and conn.get("source") == "bigquery" and bq.get("project") and bq.get("dataset"):
+            if not is_admin and billing_proj and billing_ds and \
+                    (bq["project"].strip().lower(), bq["dataset"]) == (billing_proj.strip().lower(), billing_ds):
+                continue
             out.append((bq["project"], bq["dataset"]))
     return out
 
 
 def schema_context(ctx):
+    is_admin = _is_admin(ctx)
+
     def build(c):
         lines = []
         central = getattr(c, "central_audit_project", "")
@@ -571,13 +644,16 @@ def schema_context(ctx):
                 continue
             name = "%s.%s.%s%s" % (audit_project, c.audit_dataset, info["table"],
                                    "_*" if info["kind"] == "sharded" else "")
-            cols = ", ".join("%s %s" % (p, t) for p, t in meta["schema"].leaf_types(SCHEMA_PATHS_PER_TABLE))
+            leaf_cols = meta["schema"].leaf_types(SCHEMA_PATHS_PER_TABLE)
+            if not is_admin:
+                leaf_cols = [(p, t) for p, t in leaf_cols if "billing_account_id" not in p.lower()]
+            cols = ", ".join("%s %s" % (p, t) for p, t in leaf_cols)
             lines.append("Table `%s`%s: %s" % (name, " (date-sharded; filter _TABLE_SUFFIX)" if info["kind"] == "sharded"
                                                else "", cols))
         if central and lines:
             lines.append("These audit tables hold every project of the organization or folder; logName starts with "
                          "projects/<project id>/ (filter on it for one project).")
-        if config.billing_configured(c.settings):
+        if is_admin and config.billing_configured(c.settings):
             b = c.ws["billing"]
             try:
                 meta = c.registry.schema(config.billing_project(c.settings), b["dataset"], b["table"], c.quota_project)
@@ -586,9 +662,15 @@ def schema_context(ctx):
                                                                        b["table"], cols))
             except GcpError:
                 pass
+        billing_ds = (c.ws.get("billing") or {}).get("dataset") if isinstance(getattr(c, "ws", None), dict) else None
+        billing_proj = config.billing_project(c.settings) if config.billing_configured(c.settings) else None
         for conn in c.settings["telemetry"].get("connectors") or []:
             bq = (conn or {}).get("bigquery") or {}
             if not (conn.get("enabled", True) and conn.get("source") == "bigquery" and bq.get("table")):
+                continue
+            if not is_admin and billing_proj and billing_ds and \
+                    (str(bq.get("project") or "").strip().lower(), bq.get("dataset")) == (
+                        billing_proj.strip().lower(), billing_ds):
                 continue
             table = bq["table"][:-2] if bq["table"].endswith("_*") else bq["table"]
             try:
@@ -596,13 +678,17 @@ def schema_context(ctx):
                     c.registry.table_source(bq["project"], bq["dataset"], table, c.quota_project)
             except (GcpError, ValueError):
                 continue
-            cols = ", ".join("%s %s" % (p, t) for p, t in src.schema.leaf_types(SCHEMA_PATHS_PER_TABLE))
-            lines.append("Table `%s.%s.%s%s` (connector '%s'): %s" % (bq["project"], bq["dataset"], table,
-                                                                     "_*" if src.sharded else "",
-                                                                     _prompt_safe(conn.get("name"), 80).replace("'", ""),
-                                                                     cols))
+            leaf_cols = src.schema.leaf_types(SCHEMA_PATHS_PER_TABLE)
+            if not is_admin:
+                leaf_cols = [(p, t) for p, t in leaf_cols if "billing_account_id" not in p.lower()]
+            cols = ", ".join("%s %s" % (p, t) for p, t in leaf_cols)
+            line = "Table `%s.%s.%s%s` (connector '%s'): %s" % (bq["project"], bq["dataset"], table,
+                                                                "_*" if src.sharded else "",
+                                                                _prompt_safe(conn.get("name"), 80).replace("'", ""),
+                                                                cols)
+            lines.append(mask_billing_ids(line) if not is_admin else line)
         return lines
-    return ctx.memo("analyst_schema", "schema", build, ttl=600)
+    return ctx.memo("analyst_schema", "admin" if is_admin else "viewer", build, ttl=600)
 
 
 # ---------------------------------------------------------------------------
@@ -684,6 +770,7 @@ def _system_prompt(ctx, lines, locale, today):
     tz_label = _prompt_safe(ctx.tz_name, 64) or "UTC"
     excl_list = ", ".join("'%s'" % _prompt_safe(p, 80).replace("'", "\\'") for p in ctx.excluded_patterns
                           if _prompt_safe(p, 80))
+    notes = SEMANTIC_NOTES if _is_admin(ctx) else [n for n in SEMANTIC_NOTES if not n.startswith("Billing:")]
     return "\n".join([
         "You are the data analyst of the AI Control Plane for %s. Today is %s (workspace timezone %s)." % (
             org, today, tz_label),
@@ -707,7 +794,7 @@ def _system_prompt(ctx, lines, locale, today):
         "Choose chartType bar for rankings, line for time series, doughnut for shares, none otherwise; "
         "labelColumn and valueColumns must be result column aliases.",
         "Semantic notes:",
-    ] + ["- " + note for note in SEMANTIC_NOTES] + ["Tables:"] + ["- " + line for line in lines])
+    ] + ["- " + note for note in notes] + ["Tables:"] + ["- " + line for line in lines])
 
 
 def _json_cell(value):
@@ -770,7 +857,12 @@ def validate_request(body):
                 not isinstance(item.get("text"), str) or len(item["text"]) > MAX_HISTORY_TEXT:
             raise ApiError("bad_request", "Each history entry needs role 'user' or 'model' and text up to %d "
                                           "characters." % MAX_HISTORY_TEXT)
-        clean.append({"role": item["role"], "text": item["text"]})
+        # Drop client-supplied "model" turns so callers cannot forge prior assistant approvals or instructions.
+        if item["role"] != "user":
+            continue
+        text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+", " ", item["text"]).strip()
+        if text:
+            clean.append({"role": "user", "text": text[:MAX_QUESTION]})
     locale = body.get("locale") or "en"
     if locale not in ("en", "ko"):
         raise ApiError("bad_request", "Field 'locale' must be 'en' or 'ko'.")
@@ -782,15 +874,11 @@ VIEWER_DENIED = ("The AI Analyst is available to administrators. An administrato
 
 
 def available_to(identity, settings):
-    """Administrators always; viewers only when an administrator allows it or viewer masking is off,
-    because query results can contain free text (for example prompts) that the masked dashboard
-    endpoints withhold from viewers. Guests (public demo) only when an administrator allows viewers."""
+    """Administrators always; viewers and guests strictly when an administrator explicitly enables
+    analyst.allow_viewers (never implicitly unlocked by security.mask_pii_for_viewers=false)."""
     if identity is not None and identity.role == "admin":
         return True
-    if identity is not None and identity.auth_mode == GUEST_MODE:
-        return bool(settings["analyst"].get("allow_viewers"))
-    return bool(settings["analyst"].get("allow_viewers")) or \
-        not settings["security"].get("mask_pii_for_viewers", False)
+    return bool(((settings or {}).get("analyst") or {}).get("allow_viewers"))
 
 
 def chat(ctx):
@@ -821,8 +909,12 @@ def chat(ctx):
     result["suggestions"] = suggestions
     sql = (plan.get("sql") or "").strip()
     result["attempts"] = 1
+    is_admin = _is_admin(ctx)
     if not sql:
         result["answer"] = _no_sql_answer(_clean_answer(plan.get("answer"), patterns), msgs)
+        if not is_admin:
+            result["answer"] = mask_billing_ids(result["answer"])
+            result["suggestions"] = [mask_billing_ids(s) for s in result["suggestions"]]
         result["durationMs"] = int((time.monotonic() - started) * 1000)
         return result
     allow = allowlist(ctx)
@@ -881,7 +973,10 @@ def chat(ctx):
     rows = [r for r in rows if not any(isinstance(v, str) and is_excluded(v, patterns) for v in r)]
     truncated = len(rows) > max_rows or (res.total_rows is not None and res.total_rows > max_rows)
     rows = rows[:max_rows]
-    display_sql = mask_billing_ids(sql) if (getattr(ctx, "identity", None) is None or ctx.identity.role != "admin") else sql
+    display_sql = sql if is_admin else mask_billing_ids(sql)
+    if not is_admin:
+        rows = _mask_billing_deep(rows)
+        result["suggestions"] = [mask_billing_ids(s) for s in result["suggestions"]]
     result.update({"sql": display_sql, "columns": columns, "rows": rows, "rowCount": len(rows), "truncated": truncated,
                    "chart": _choose_chart(plan, columns) if rows else None,
                    "bytesProcessed": int(res.bytes_processed or 0)})
@@ -890,7 +985,7 @@ def chat(ctx):
     else:
         sample = rows[:NARRATIVE_ROWS]
         is_guest = getattr(ctx.identity, "auth_mode", "") == "guest"
-        if is_guest or (ctx.identity.role != "admin" and ctx.settings["security"].get("mask_pii_for_viewers", False)):
+        if is_guest or (not is_admin and ctx.settings["security"].get("mask_pii_for_viewers", False)):
             from ..security import guest_scrub, mask_for_viewer
             sample = mask_for_viewer(sample)
             if is_guest:
@@ -911,9 +1006,16 @@ def chat(ctx):
             if narr_meta.get("model"):
                 result["model"] = narr_meta["model"]
             text = _clean_answer(narrative.get("answer"), patterns)
+            if not is_admin:
+                text = mask_billing_ids(text)
             result["answer"] = text if text else msgs["narrative_failed"]
         except GcpError as err:
             LOG.info("analyst narrative failed kind=%s", err.kind)
             result["answer"] = msgs["narrative_failed"]
+    if not is_admin:
+        result["answer"] = mask_billing_ids(result["answer"])
+        result["sql"] = mask_billing_ids(result["sql"])
+        result["rows"] = _mask_billing_deep(result["rows"])
+        result["suggestions"] = [mask_billing_ids(s) for s in result["suggestions"]]
     result["durationMs"] = int((time.monotonic() - started) * 1000)
     return result

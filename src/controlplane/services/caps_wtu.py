@@ -95,6 +95,28 @@ def pools(ctx):
     }
 
 
+def pools_viewer_view(data):
+    """GET /api/v1/governance/antigravity/wtu for viewers and guests: summary-only view that omits per-project
+    IDs, per-user lists, and anchorProject without mutating the cached payload."""
+    if not isinstance(data, dict):
+        return data
+    out = dict(data)
+    out["projects"] = []
+    out["adminOnly"] = True
+    summary = data.get("summary")
+    if isinstance(summary, dict):
+        out["summary"] = {
+            k: v for k, v in summary.items()
+            if k not in ("users", "projects", "by_project", "byProject", "anchor_project", "anchorProject")
+        }
+    policy = data.get("policy")
+    if isinstance(policy, dict):
+        pol = dict(policy)
+        pol["anchorProject"] = None
+        out["policy"] = pol
+    return out
+
+
 def quota_status(ctx):
     """GET /api/v1/governance/antigravity/quota-status?email="""
     client = caps_governance._require_client(ctx)  # pylint: disable=protected-access

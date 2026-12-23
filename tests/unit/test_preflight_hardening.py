@@ -1006,7 +1006,7 @@ class EndToEndPreflightTest(Harness):
 
     def test_constrained_environment_reports_every_blocker_in_one_run_and_changes_nothing(self):
         res, report = self.preflight(
-            "--region", "asia-northeast33", "--link-projects", "spoke-gone-proj",
+            "--region", "asia-northeast33", "--link-projects", "spoke-gone-proj", "--ingress", "all",
             FAKE_REGIONS=ProjectAndRegionTest.REGIONS,
             FAKE_RULES={"^billing projects describe": [0, "False\n", ""]},
             FAKE_PROJECTS={HUB: {"number": HUB_NUMBER}},

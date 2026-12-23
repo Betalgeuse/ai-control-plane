@@ -172,8 +172,8 @@ export function toCsv(columns, rows) {
   const esc = (v) => {
     if (v === null || v === undefined) return '';
     let str = typeof v === 'object' ? JSON.stringify(v) : String(v);
-    // Neutralise spreadsheet formula injection.
-    if (/^[=+\-@\t\r]/.test(str)) str = `'${str}`;
+    // Neutralise spreadsheet formula injection (including leading whitespace/newlines and pipe DDE).
+    if (/^[=+\-@|\t\r\n]/.test(str) || /^[\s\t\r\n]*[=+\-@|]/.test(str)) str = `'${str}`;
     return /[",\n\r]/.test(str) ? `"${str.replace(/"/g, '""')}"` : str;
   };
   const lines = [columns.map((c) => esc(c.label)).join(',')];

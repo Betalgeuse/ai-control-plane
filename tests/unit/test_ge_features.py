@@ -486,8 +486,14 @@ class FeatureManagementTest(unittest.TestCase):
 
     # -- AI developer tools & Antigravity authorized models (DevToolsConfig) -
     def test_dev_tools_inventory_parses_all_verified_fields_and_enums(self):
-        status, payload = self.call("GET", "/api/v1/gemini-enterprise/dev-tools", identity=VIEWER)
+        status, payload = self.call("GET", "/api/v1/gemini-enterprise/dev-tools", identity=ADMIN)
         self.assertEqual(status, 200, payload)
+        # Viewers must receive redacted MCP server IDs/allowlists and resourceName.
+        v_status, v_payload = self.call("GET", "/api/v1/gemini-enterprise/dev-tools", identity=VIEWER)
+        self.assertEqual(v_status, 200, v_payload)
+        v_by_key = {c["key"]: c for c in v_payload["data"]["configs"]}
+        self.assertEqual(v_by_key["demo-project/global"]["mcp"].get("localServerIds", []), [])
+        self.assertEqual(v_by_key["demo-project/global"]["mcp"].get("remoteServerIds", []), [])
         data = payload["data"]
         self.assertEqual(data["apiVersion"], "v1alpha")
         self.assertFalse(data["writeSupported"])
