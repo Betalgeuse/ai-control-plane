@@ -34,6 +34,7 @@ export const ROUTES = [
   { path: 'users', label: 'Users & Access', icon: 'users', module: 'users', group: 'Governance', range: true, load: () => import('./pages/users.js') },
   { path: 'antigravity', label: 'Antigravity Controls', icon: 'sliders', module: 'antigravity', group: 'Governance', range: false, load: () => import('./pages/antigravity.js') },
   { path: 'wtu', label: 'WTU Pools & Quota', icon: 'gauge', module: 'antigravity', group: 'Governance', range: false, load: () => import('./pages/wtu.js') },
+  { path: 'forecast', label: 'Quota Forecast', icon: 'trending-up', module: 'forecast', group: 'Governance', range: true, load: () => import('./pages/forecast.js') },
   { path: 'extensions', label: 'Telemetry Extensions', icon: 'plug', module: 'telemetry', group: 'Extend', range: true, load: () => import('./pages/telemetry.js') },
   { path: 'analyst', label: 'AI Analyst', icon: 'spark', module: 'analyst', group: 'Extend', range: false, load: () => import('./pages/analyst.js') },
   { path: 'settings', label: 'Settings', icon: 'settings', module: null, group: null, range: false, footer: true, load: () => import('./pages/settings.js') },
@@ -927,6 +928,7 @@ const PALETTE_KEYWORDS = {
   antigravity: ['antigravity', 'cap', 'caps', 'limit', 'limits', 'quota', 'block', 'suspend', 'budget', 'group', 'groups', 'hard cap',
     '안티그래비티', '한도', '상한', '캡', '차단', '중지', '정지', '예산', '그룹', '하드캡', '통제'],
   wtu: ['wtu', 'pool', 'quota', 'refill', 'reset', 'gemini enterprise quota', '풀', '쿼터', '리필', '리셋', '주간 쿼터'],
+  forecast: ['forecast', 'exhaustion', 'quota', 'brier', 'calibration', 'burn', '예측', '소진', '쿼터', '확률', '보정'],
   extensions: ['telemetry', 'log', 'logs', 'connector', 'bigquery', 'sink', '텔레메트리', '로그', '커넥터', '라우팅'],
   analyst: ['ai', 'analyst', 'ask', 'question', 'chat', '분석', '질문', '애널리스트'],
   settings: ['settings', 'config', 'configuration', 'preferences', '설정', '구성'],
@@ -1049,7 +1051,7 @@ function openPalette() {
 
 /* Keyboard shortcuts (Linear / GitHub style): Ctrl/Cmd+K or / opens search, ? lists shortcuts, G then a letter
    jumps to a page. Ignored while typing in a field or when a dialog is open. */
-const GO_KEYS = { o: 'overview', e: 'gemini-enterprise', n: 'notebooklm', w: 'gateway', r: 'registry', d: 'deployments', a: 'model-armor', m: 'models', f: 'finops', c: 'chargeback', u: 'users', g: 'antigravity', q: 'wtu', x: 'extensions', i: 'analyst', s: 'settings' };
+const GO_KEYS = { o: 'overview', e: 'gemini-enterprise', n: 'notebooklm', w: 'gateway', r: 'registry', d: 'deployments', a: 'model-armor', m: 'models', f: 'finops', c: 'chargeback', u: 'users', g: 'antigravity', q: 'wtu', p: 'forecast', x: 'extensions', i: 'analyst', s: 'settings' };
 let goPending = 0;
 
 function isTypingTarget(el) {
