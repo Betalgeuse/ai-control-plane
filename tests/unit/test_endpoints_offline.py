@@ -348,8 +348,12 @@ class OfflineEndpointsTest(unittest.TestCase):
                 self.assertEqual(status, 200, payload)
                 rows = payload["data"]["rows"]
                 self.assertEqual(sorted({r["method"] for r in rows}),
-                                 ["baseline", "montecarlo 7d", "montecarlo all history"])
-                self.assertEqual(len(rows), 9)
+                                 ["baseline", "montecarlo 7d", "montecarlo all history", "sre multiwindow"])
+                self.assertEqual(len(rows), 12)
+                for row in rows:
+                    for bucket in row["buckets"]:
+                        lo, hi = bucket["ci90"]
+                        self.assertTrue(0.0 <= lo < hi <= 1.0)
                 status, payload = self.get("/api/v1/forecast/caps")
                 self.assertEqual(status, 200, payload)
                 caps = payload["data"]

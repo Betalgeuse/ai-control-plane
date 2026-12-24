@@ -16,7 +16,7 @@ POOL_HOURS = 5
 STEP_HOURS = 6
 MIN_HISTORY = HOUR * WEEK_HOURS
 LIMITS = (("median", 0.5), ("p70", 0.7), ("p85", 0.85))
-METHODS = ("baseline", "montecarlo 7d", "montecarlo all history")
+METHODS = ("baseline", "montecarlo 7d", "montecarlo all history", "sre multiwindow")
 ALL_HISTORY_HOURS = 10**6
 
 
@@ -131,6 +131,8 @@ def run(hourly, n: int, seed: int, limit_mode: str = "fixed") -> list[dict]:
                     rows["baseline"].append((truth, 1.0 if base["at_risk"] else 0.0))
                     rows["montecarlo 7d"].append((truth, mc7["exhaust_prob_before_reset"]))
                     rows["montecarlo all history"].append((truth, mca["exhaust_prob_before_reset"]))
+                    alarm = fc.sre_multiwindow(hourly, now, limit, WEEK_HOURS if short == "weekly" else POOL_HOURS)
+                    rows["sre multiwindow"].append((truth, 1.0 if alarm else 0.0))
             lo, hi = (min(limits_used), max(limits_used)) if limits_used else (None, None)
             for m in METHODS:
                 results.append({"pool": kind, "limit_name": limit_name, "limit_lo": lo, "limit_hi": hi,

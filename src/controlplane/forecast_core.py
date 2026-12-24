@@ -229,13 +229,35 @@ def stability(hourly: Mapping[dt.datetime, float], now: dt.datetime) -> dict:
     return {"ratio": ratio, "label": label, "last_7d": last, "previous_7d": prev}
 
 
+def beta_quantile(k: int, n: int, q: float) -> float:
+    """Quantile ``q`` of Beta(1 + k, 1 + n - k): the posterior of a rate after ``k`` hits in ``n`` trials.
+
+    Uniform prior; our choice. Exact with the stdlib, no sampling: for integer a, b the Beta CDF is
+    ``I_x(a, b) = P(Binomial(a + b - 1, x) >= a)``. The quantile is found by bisection to 1e-6.
+    """
+    a, trials = 1 + k, n + 1
+
+    def cdf(x: float) -> float:
+        return sum(math.comb(trials, j) * x**j * (1 - x) ** (trials - j) for j in range(a, trials + 1))
+
+    lo, hi = 0.0, 1.0
+    while hi - lo > 1e-6:
+        mid = (lo + hi) / 2
+        if cdf(mid) < q:
+            lo = mid
+        else:
+            hi = mid
+    return (lo + hi) / 2
+
+
 def calibration(rows: Iterable[tuple[float | bool, bool]]) -> dict:
     """Brier score and a predicted-probability table for ``(probability, outcome)`` rows.
 
     A baseline boolean prediction counts as probability 1.0 (``True``) or 0.0 (``False``).
     ``brier`` is the mean squared error between probability and outcome (0 is perfect, 0.25 is
     what a constant 0.5 scores). Each bucket gives the mean predicted probability, the observed rate
-    and the count. Buckets are ``CALIBRATION_BINS`` equal-width bins (our choice); empty ones are
+    and the count, plus ``ci90``, the 5% and 95% quantiles of Beta(1 + k, 1 + n - k) for k observed hits
+    in n rows (uniform prior; our choice). Buckets are ``CALIBRATION_BINS`` equal-width bins (our choice); empty ones are
     left out.
     """
     pairs = []
@@ -259,6 +281,8 @@ def calibration(rows: Iterable[tuple[float | bool, bool]]) -> dict:
             "n": len(g),
             "predicted_mean": sum(p for p, _ in g) / len(g),
             "observed_rate": sum(o for _, o in g) / len(g),
+            "ci90": [beta_quantile(k := int(sum(o for _, o in g)), len(g), 0.05),
+                     beta_quantile(k, len(g), 0.95)],
         })
     return {"n": len(pairs), "brier": brier, "buckets": buckets}
 
@@ -311,3 +335,27 @@ def cost_per_outcome(
         }
         for week, (tokens, merged) in sorted(weeks.items())
     ]
+
+
+SRE_RULES = ((1, 14.4, None), (6, 6.0, None), (72, 1.0, 6))
+
+
+def sre_multiwindow(hourly, now: dt.datetime, limit: float, period_hours: int) -> bool:
+    """Alarm by the SRE multiwindow, multi-burn-rate method (SRE Workbook, "Alerting on SLOs").
+
+    Budget is the pool ``limit`` over ``period_hours`` (168 weekly, 5 rolling). The burn rate over the last
+    ``w`` hours is ``(usage in w hours / w) / (limit / period_hours)``. Alarm when any rule fires: burn rate
+    over 1h above 14.4; over 6h above 6; or over 72h above 1 together with over 6h above 1.
+
+    Weakened from the book: the data is hourly, so the 5-minute and 30-minute short windows are dropped.
+    The 6h window is the short window of the 72h rule (1/12 of 72h). The 1h and 6h rules fire alone.
+    """
+    if limit <= 0 or period_hours <= 0:
+        raise ValueError("limit and period_hours must be positive")
+    allowed = limit / period_hours
+
+    def burn(w: int) -> float:
+        used = sum(hourly.get(now - dt.timedelta(hours=i), 0.0) for i in range(1, w + 1))
+        return used / w / allowed
+
+    return any(burn(w) > rate and (short is None or burn(short) > 1.0) for w, rate, short in SRE_RULES)

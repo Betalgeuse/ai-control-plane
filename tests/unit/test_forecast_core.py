@@ -193,6 +193,53 @@ class CalibrationTest(unittest.TestCase):
             fc.calibration([(1.2, True)])
 
 
+class BetaIntervalTest(unittest.TestCase):
+    def test_uniform_posterior_quantiles(self):
+        self.assertAlmostEqual(fc.beta_quantile(0, 0, 0.05), 0.05, places=5)
+        self.assertAlmostEqual(fc.beta_quantile(0, 0, 0.95), 0.95, places=5)
+
+    def test_known_intervals(self):
+        for k, n, lo, hi in ((12, 17, 0.50, 0.84), (2, 5, 0.15, 0.73), (24, 86, 0.21, 0.37)):
+            with self.subTest(k=k, n=n):
+                got = fc.beta_quantile(k, n, 0.05), fc.beta_quantile(k, n, 0.95)
+                self.assertAlmostEqual(got[0], lo, delta=0.01)
+                self.assertAlmostEqual(got[1], hi, delta=0.01)
+
+    def test_every_bucket_has_ci90(self):
+        r = fc.calibration([(0.1, False), (0.15, True), (0.9, True), (1.0, True)])
+        for b in r["buckets"]:
+            lo, hi = b["ci90"]
+            self.assertTrue(0.0 <= lo < hi <= 1.0)
+
+
+class SreMultiwindowTest(unittest.TestCase):
+    NOW = T0 + dt.timedelta(hours=200)
+
+    def usage(self, per_hour_by_age):
+        return {self.NOW - dt.timedelta(hours=a): v for a, v in per_hour_by_age.items()}
+
+    def alarm(self, hourly):
+        return fc.sre_multiwindow(hourly, self.NOW, 168.0, 168)
+
+    def test_one_hour_rule(self):
+        self.assertTrue(self.alarm(self.usage({1: 15.0})))
+        self.assertFalse(self.alarm(self.usage({1: 14.0})))
+
+    def test_six_hour_rule(self):
+        self.assertTrue(self.alarm(self.usage({a: 6.5 for a in range(1, 7)})))
+        self.assertFalse(self.alarm(self.usage({a: 5.5 for a in range(1, 7)})))
+
+    def test_three_day_rule_needs_the_short_window(self):
+        self.assertTrue(self.alarm(self.usage({a: 1.1 for a in range(1, 73)})))
+        cooled = {a: 1.2 for a in range(7, 73)} | {a: 0.5 for a in range(1, 7)}
+        self.assertFalse(self.alarm(self.usage(cooled)))
+
+    def test_rolling_period_scales_the_allowed_rate(self):
+        hourly = self.usage({1: 15.0})
+        self.assertTrue(fc.sre_multiwindow(hourly, self.NOW, 5.0, 5))
+        self.assertFalse(fc.sre_multiwindow(hourly, self.NOW, 5000.0, 5))
+
+
 class CostPerOutcomeTest(unittest.TestCase):
     def test_cost_null_on_zero_merges(self):
         monday = dt.date(2026, 3, 2)

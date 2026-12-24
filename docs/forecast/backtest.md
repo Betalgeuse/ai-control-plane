@@ -17,21 +17,27 @@ Limit from all complete pools. Default mode.
 | weekly (Mon 00 UTC) | median | 311.5 | baseline | 0.78 | 0.224 | 30 | 0 | 134 | 7 |
 | weekly (Mon 00 UTC) | median | 311.5 | montecarlo 7d | 0.81 | 0.175 | 26 | 0 | 134 | 7 |
 | weekly (Mon 00 UTC) | median | 311.5 | montecarlo all history | 0.58 | 0.389 | 56 | 0 | 134 | 7 |
+| weekly (Mon 00 UTC) | median | 311.5 | sre multiwindow | 0.60 | 0.403 | 54 | 0 | 134 | 7 |
 | weekly (Mon 00 UTC) | p70 | 357.1 | baseline | 0.76 | 0.243 | 32 | 3 | 144 | 7 |
 | weekly (Mon 00 UTC) | p70 | 357.1 | montecarlo 7d | 0.76 | 0.208 | 28 | 6 | 144 | 7 |
 | weekly (Mon 00 UTC) | p70 | 357.1 | montecarlo all history | 0.65 | 0.315 | 50 | 0 | 144 | 7 |
+| weekly (Mon 00 UTC) | p70 | 357.1 | sre multiwindow | 0.67 | 0.326 | 45 | 2 | 144 | 7 |
 | weekly (Mon 00 UTC) | p85 | 361.2 | baseline | 0.83 | 0.174 | 15 | 10 | 144 | 7 |
 | weekly (Mon 00 UTC) | p85 | 361.2 | montecarlo 7d | 0.88 | 0.101 | 9 | 9 | 144 | 7 |
 | weekly (Mon 00 UTC) | p85 | 361.2 | montecarlo all history | 0.82 | 0.157 | 26 | 0 | 144 | 7 |
+| weekly (Mon 00 UTC) | p85 | 361.2 | sre multiwindow | 0.80 | 0.201 | 24 | 5 | 144 | 7 |
 | rolling 5h | median | 6.5 | baseline | 0.83 | 0.171 | 5 | 8 | 76 | 8 |
 | rolling 5h | median | 6.5 | montecarlo 7d | 0.86 | 0.102 | 6 | 5 | 76 | 8 |
 | rolling 5h | median | 6.5 | montecarlo all history | 0.82 | 0.134 | 14 | 0 | 76 | 8 |
+| rolling 5h | median | 6.5 | sre multiwindow | 0.79 | 0.211 | 12 | 4 | 76 | 8 |
 | rolling 5h | p70 | 13.0 | baseline | 0.87 | 0.131 | 7 | 6 | 99 | 8 |
 | rolling 5h | p70 | 13.0 | montecarlo 7d | 0.78 | 0.133 | 12 | 10 | 99 | 8 |
 | rolling 5h | p70 | 13.0 | montecarlo all history | 0.84 | 0.131 | 16 | 0 | 99 | 8 |
+| rolling 5h | p70 | 13.0 | sre multiwindow | 0.79 | 0.212 | 17 | 4 | 99 | 8 |
 | rolling 5h | p85 | 22.8 | baseline | 0.93 | 0.070 | 6 | 2 | 114 | 8 |
 | rolling 5h | p85 | 22.8 | montecarlo 7d | 0.88 | 0.095 | 13 | 1 | 114 | 8 |
 | rolling 5h | p85 | 22.8 | montecarlo all history | 0.88 | 0.113 | 14 | 0 | 114 | 8 |
+| rolling 5h | p85 | 22.8 | sre multiwindow | 0.89 | 0.114 | 13 | 0 | 114 | 8 |
 
 Winner by Brier score:
 
@@ -44,67 +50,67 @@ Winner by Brier score:
 | rolling 5h | p70 | baseline | 0.131 | 0.131 |
 | rolling 5h | p85 | baseline | 0.070 | 0.070 |
 
-Calibration of the 7-day Monte Carlo (bucket, mean predicted, observed rate, count):
+Calibration of the 7-day Monte Carlo (bucket, mean predicted, observed rate, 90% Beta interval with a uniform prior, count):
 
 **weekly (Mon 00 UTC), limit median**
 
-| Bucket | Mean predicted | Observed | n |
-|---|---:|---:|---:|
-| 0.0-0.2 | 0.01 | 0.28 | 86 |
-| 0.2-0.4 | 0.33 | 1.00 | 2 |
-| 0.4-0.6 | 0.54 | 1.00 | 2 |
-| 0.6-0.8 | 0.73 | 1.00 | 4 |
-| 0.8-1.0 | 0.98 | 1.00 | 40 |
+| Bucket | Mean predicted | Observed | 90% interval | n |
+|---|---:|---:|---:|---:|
+| 0.0-0.2 | 0.01 | 0.28 | 0.21-0.37 | 86 |
+| 0.2-0.4 | 0.33 | 1.00 | 0.37-0.98 | 2 |
+| 0.4-0.6 | 0.54 | 1.00 | 0.37-0.98 | 2 |
+| 0.6-0.8 | 0.73 | 1.00 | 0.55-0.99 | 4 |
+| 0.8-1.0 | 0.98 | 1.00 | 0.93-1.00 | 40 |
 
 **weekly (Mon 00 UTC), limit p70**
 
-| Bucket | Mean predicted | Observed | n |
-|---|---:|---:|---:|
-| 0.0-0.2 | 0.01 | 0.23 | 103 |
-| 0.2-0.4 | 0.34 | 1.00 | 3 |
-| 0.4-0.6 | 0.48 | 0.67 | 3 |
-| 0.6-0.8 | 0.74 | 0.71 | 7 |
-| 0.8-1.0 | 0.98 | 0.86 | 28 |
+| Bucket | Mean predicted | Observed | 90% interval | n |
+|---|---:|---:|---:|---:|
+| 0.0-0.2 | 0.01 | 0.23 | 0.17-0.31 | 103 |
+| 0.2-0.4 | 0.34 | 1.00 | 0.47-0.99 | 3 |
+| 0.4-0.6 | 0.48 | 0.67 | 0.25-0.90 | 3 |
+| 0.6-0.8 | 0.74 | 0.71 | 0.40-0.89 | 7 |
+| 0.8-1.0 | 0.98 | 0.86 | 0.71-0.93 | 28 |
 
 **weekly (Mon 00 UTC), limit p85**
 
-| Bucket | Mean predicted | Observed | n |
-|---|---:|---:|---:|
-| 0.0-0.2 | 0.00 | 0.06 | 103 |
-| 0.2-0.4 | 0.31 | 0.40 | 5 |
-| 0.4-0.6 | 0.48 | 0.67 | 3 |
-| 0.6-0.8 | 0.72 | 0.33 | 6 |
-| 0.8-1.0 | 0.98 | 0.81 | 27 |
+| Bucket | Mean predicted | Observed | 90% interval | n |
+|---|---:|---:|---:|---:|
+| 0.0-0.2 | 0.00 | 0.06 | 0.03-0.11 | 103 |
+| 0.2-0.4 | 0.31 | 0.40 | 0.15-0.73 | 5 |
+| 0.4-0.6 | 0.48 | 0.67 | 0.25-0.90 | 3 |
+| 0.6-0.8 | 0.72 | 0.33 | 0.13-0.66 | 6 |
+| 0.8-1.0 | 0.98 | 0.81 | 0.66-0.90 | 27 |
 
 **rolling 5h, limit median**
 
-| Bucket | Mean predicted | Observed | n |
-|---|---:|---:|---:|
-| 0.0-0.2 | 0.03 | 0.07 | 46 |
-| 0.2-0.4 | 0.30 | 0.33 | 9 |
-| 0.4-0.6 | 0.51 | 0.00 | 1 |
-| 0.6-0.8 | 0.69 | 0.60 | 5 |
-| 0.8-1.0 | 0.91 | 0.87 | 15 |
+| Bucket | Mean predicted | Observed | 90% interval | n |
+|---|---:|---:|---:|---:|
+| 0.0-0.2 | 0.03 | 0.07 | 0.03-0.16 | 46 |
+| 0.2-0.4 | 0.30 | 0.33 | 0.15-0.61 | 9 |
+| 0.4-0.6 | 0.51 | 0.00 | 0.03-0.78 | 1 |
+| 0.6-0.8 | 0.69 | 0.60 | 0.27-0.85 | 5 |
+| 0.8-1.0 | 0.91 | 0.87 | 0.66-0.95 | 15 |
 
 **rolling 5h, limit p70**
 
-| Bucket | Mean predicted | Observed | n |
-|---|---:|---:|---:|
-| 0.0-0.2 | 0.02 | 0.09 | 67 |
-| 0.2-0.4 | 0.31 | 0.38 | 8 |
-| 0.4-0.6 | 0.51 | 0.40 | 10 |
-| 0.6-0.8 | 0.63 | 0.40 | 5 |
-| 0.8-1.0 | 0.95 | 0.78 | 9 |
+| Bucket | Mean predicted | Observed | 90% interval | n |
+|---|---:|---:|---:|---:|
+| 0.0-0.2 | 0.02 | 0.09 | 0.05-0.17 | 67 |
+| 0.2-0.4 | 0.31 | 0.38 | 0.17-0.66 | 8 |
+| 0.4-0.6 | 0.51 | 0.40 | 0.20-0.65 | 10 |
+| 0.6-0.8 | 0.63 | 0.40 | 0.15-0.73 | 5 |
+| 0.8-1.0 | 0.95 | 0.78 | 0.49-0.91 | 9 |
 
 **rolling 5h, limit p85**
 
-| Bucket | Mean predicted | Observed | n |
-|---|---:|---:|---:|
-| 0.0-0.2 | 0.01 | 0.07 | 97 |
-| 0.2-0.4 | 0.30 | 0.50 | 8 |
-| 0.4-0.6 | 0.46 | 0.29 | 7 |
-| 0.6-0.8 | 0.76 | 1.00 | 1 |
-| 0.8-1.0 | 0.88 | 1.00 | 1 |
+| Bucket | Mean predicted | Observed | 90% interval | n |
+|---|---:|---:|---:|---:|
+| 0.0-0.2 | 0.01 | 0.07 | 0.04-0.13 | 97 |
+| 0.2-0.4 | 0.30 | 0.50 | 0.25-0.75 | 8 |
+| 0.4-0.6 | 0.46 | 0.29 | 0.11-0.60 | 7 |
+| 0.6-0.8 | 0.76 | 1.00 | 0.22-0.97 | 1 |
+| 0.8-1.0 | 0.88 | 1.00 | 0.22-0.97 | 1 |
 
 ## Result, prior-pools limit (out-of-sample)
 
@@ -115,21 +121,27 @@ Limit from the pools strictly before the scored pool; at least 3 required. A ran
 | weekly (Mon 00 UTC) | median | 36.0 to 85.6 | baseline | 1.00 | 0.000 | 0 | 0 | 2 | 1 |
 | weekly (Mon 00 UTC) | median | 36.0 to 85.6 | montecarlo 7d | 1.00 | 0.000 | 0 | 0 | 2 | 1 |
 | weekly (Mon 00 UTC) | median | 36.0 to 85.6 | montecarlo all history | 1.00 | 0.000 | 0 | 0 | 2 | 1 |
+| weekly (Mon 00 UTC) | median | 36.0 to 85.6 | sre multiwindow | 1.00 | 0.000 | 0 | 0 | 2 | 1 |
 | weekly (Mon 00 UTC) | p70 | 85.6 to 357.1 | baseline | 0.69 | 0.314 | 11 | 0 | 35 | 3 |
 | weekly (Mon 00 UTC) | p70 | 85.6 to 357.1 | montecarlo 7d | 0.83 | 0.118 | 6 | 0 | 35 | 3 |
 | weekly (Mon 00 UTC) | p70 | 85.6 to 357.1 | montecarlo all history | 0.29 | 0.662 | 25 | 0 | 35 | 3 |
+| weekly (Mon 00 UTC) | p70 | 85.6 to 357.1 | sre multiwindow | 0.37 | 0.629 | 22 | 0 | 35 | 3 |
 | weekly (Mon 00 UTC) | p85 | 85.6 to 361.2 | baseline | 0.83 | 0.167 | 0 | 10 | 60 | 4 |
 | weekly (Mon 00 UTC) | p85 | 85.6 to 361.2 | montecarlo 7d | 0.85 | 0.113 | 0 | 9 | 60 | 4 |
 | weekly (Mon 00 UTC) | p85 | 85.6 to 361.2 | montecarlo all history | 0.97 | 0.031 | 2 | 0 | 60 | 4 |
+| weekly (Mon 00 UTC) | p85 | 85.6 to 361.2 | sre multiwindow | 0.83 | 0.167 | 5 | 5 | 60 | 4 |
 | rolling 5h | median | 0.5 to 6.5 | baseline | 0.74 | 0.255 | 2 | 10 | 47 | 7 |
 | rolling 5h | median | 0.5 to 6.5 | montecarlo 7d | 0.77 | 0.171 | 5 | 6 | 47 | 7 |
 | rolling 5h | median | 0.5 to 6.5 | montecarlo all history | 0.77 | 0.169 | 9 | 2 | 47 | 7 |
+| rolling 5h | median | 0.5 to 6.5 | sre multiwindow | 0.74 | 0.255 | 7 | 5 | 47 | 7 |
 | rolling 5h | p70 | 0.8 to 13.0 | baseline | 0.80 | 0.198 | 6 | 10 | 81 | 8 |
 | rolling 5h | p70 | 0.8 to 13.0 | montecarlo 7d | 0.84 | 0.133 | 8 | 5 | 81 | 8 |
 | rolling 5h | p70 | 0.8 to 13.0 | montecarlo all history | 0.80 | 0.157 | 15 | 1 | 81 | 8 |
+| rolling 5h | p70 | 0.8 to 13.0 | sre multiwindow | 0.77 | 0.235 | 12 | 7 | 81 | 8 |
 | rolling 5h | p85 | 0.8 to 22.8 | baseline | 0.88 | 0.119 | 7 | 5 | 101 | 8 |
 | rolling 5h | p85 | 0.8 to 22.8 | montecarlo 7d | 0.83 | 0.128 | 12 | 5 | 101 | 8 |
 | rolling 5h | p85 | 0.8 to 22.8 | montecarlo all history | 0.79 | 0.151 | 21 | 0 | 101 | 8 |
+| rolling 5h | p85 | 0.8 to 22.8 | sre multiwindow | 0.81 | 0.188 | 18 | 1 | 101 | 8 |
 
 Winner by Brier score:
 
@@ -142,62 +154,62 @@ Winner by Brier score:
 | rolling 5h | p70 | montecarlo 7d | 0.133 | 0.198 |
 | rolling 5h | p85 | baseline | 0.119 | 0.119 |
 
-Calibration of the 7-day Monte Carlo (bucket, mean predicted, observed rate, count):
+Calibration of the 7-day Monte Carlo (bucket, mean predicted, observed rate, 90% Beta interval with a uniform prior, count):
 
 **weekly (Mon 00 UTC), limit median**
 
-| Bucket | Mean predicted | Observed | n |
-|---|---:|---:|---:|
-| 0.8-1.0 | 1.00 | 1.00 | 2 |
+| Bucket | Mean predicted | Observed | 90% interval | n |
+|---|---:|---:|---:|---:|
+| 0.8-1.0 | 1.00 | 1.00 | 0.37-0.98 | 2 |
 
 **weekly (Mon 00 UTC), limit p70**
 
-| Bucket | Mean predicted | Observed | n |
-|---|---:|---:|---:|
-| 0.0-0.2 | 0.08 | 1.00 | 3 |
-| 0.2-0.4 | 0.24 | 1.00 | 1 |
-| 0.4-0.6 | 0.49 | 1.00 | 3 |
-| 0.6-0.8 | 0.74 | 1.00 | 3 |
-| 0.8-1.0 | 0.98 | 1.00 | 25 |
+| Bucket | Mean predicted | Observed | 90% interval | n |
+|---|---:|---:|---:|---:|
+| 0.0-0.2 | 0.08 | 1.00 | 0.47-0.99 | 3 |
+| 0.2-0.4 | 0.24 | 1.00 | 0.22-0.97 | 1 |
+| 0.4-0.6 | 0.49 | 1.00 | 0.47-0.99 | 3 |
+| 0.6-0.8 | 0.74 | 1.00 | 0.47-0.99 | 3 |
+| 0.8-1.0 | 0.98 | 1.00 | 0.89-1.00 | 25 |
 
 **weekly (Mon 00 UTC), limit p85**
 
-| Bucket | Mean predicted | Observed | n |
-|---|---:|---:|---:|
-| 0.0-0.2 | 0.01 | 0.00 | 35 |
-| 0.2-0.4 | 0.30 | 0.00 | 4 |
-| 0.6-0.8 | 0.73 | 0.00 | 4 |
-| 0.8-1.0 | 0.98 | 0.71 | 17 |
+| Bucket | Mean predicted | Observed | 90% interval | n |
+|---|---:|---:|---:|---:|
+| 0.0-0.2 | 0.01 | 0.00 | 0.00-0.08 | 35 |
+| 0.2-0.4 | 0.30 | 0.00 | 0.01-0.45 | 4 |
+| 0.6-0.8 | 0.73 | 0.00 | 0.01-0.45 | 4 |
+| 0.8-1.0 | 0.98 | 0.71 | 0.50-0.84 | 17 |
 
 **rolling 5h, limit median**
 
-| Bucket | Mean predicted | Observed | n |
-|---|---:|---:|---:|
-| 0.0-0.2 | 0.13 | 0.00 | 11 |
-| 0.2-0.4 | 0.30 | 0.20 | 10 |
-| 0.4-0.6 | 0.46 | 0.50 | 8 |
-| 0.6-0.8 | 0.72 | 0.67 | 6 |
-| 0.8-1.0 | 0.92 | 0.67 | 12 |
+| Bucket | Mean predicted | Observed | 90% interval | n |
+|---|---:|---:|---:|---:|
+| 0.0-0.2 | 0.13 | 0.00 | 0.00-0.22 | 11 |
+| 0.2-0.4 | 0.30 | 0.20 | 0.08-0.47 | 10 |
+| 0.4-0.6 | 0.46 | 0.50 | 0.25-0.75 | 8 |
+| 0.6-0.8 | 0.72 | 0.67 | 0.34-0.87 | 6 |
+| 0.8-1.0 | 0.92 | 0.67 | 0.43-0.83 | 12 |
 
 **rolling 5h, limit p70**
 
-| Bucket | Mean predicted | Observed | n |
-|---|---:|---:|---:|
-| 0.0-0.2 | 0.08 | 0.10 | 42 |
-| 0.2-0.4 | 0.30 | 0.36 | 11 |
-| 0.4-0.6 | 0.49 | 0.17 | 6 |
-| 0.6-0.8 | 0.68 | 1.00 | 4 |
-| 0.8-1.0 | 0.95 | 0.83 | 18 |
+| Bucket | Mean predicted | Observed | 90% interval | n |
+|---|---:|---:|---:|---:|
+| 0.0-0.2 | 0.08 | 0.10 | 0.05-0.20 | 42 |
+| 0.2-0.4 | 0.30 | 0.36 | 0.18-0.61 | 11 |
+| 0.4-0.6 | 0.49 | 0.17 | 0.05-0.52 | 6 |
+| 0.6-0.8 | 0.68 | 1.00 | 0.55-0.99 | 4 |
+| 0.8-1.0 | 0.95 | 0.83 | 0.64-0.92 | 18 |
 
 **rolling 5h, limit p85**
 
-| Bucket | Mean predicted | Observed | n |
-|---|---:|---:|---:|
-| 0.0-0.2 | 0.02 | 0.08 | 71 |
-| 0.2-0.4 | 0.28 | 0.40 | 10 |
-| 0.4-0.6 | 0.52 | 0.45 | 11 |
-| 0.6-0.8 | 0.68 | 0.75 | 4 |
-| 0.8-1.0 | 0.93 | 0.80 | 5 |
+| Bucket | Mean predicted | Observed | 90% interval | n |
+|---|---:|---:|---:|---:|
+| 0.0-0.2 | 0.02 | 0.08 | 0.05-0.16 | 71 |
+| 0.2-0.4 | 0.28 | 0.40 | 0.20-0.65 | 10 |
+| 0.4-0.6 | 0.52 | 0.45 | 0.25-0.68 | 11 |
+| 0.6-0.8 | 0.68 | 0.75 | 0.34-0.92 | 4 |
+| 0.8-1.0 | 0.93 | 0.80 | 0.42-0.94 | 5 |
 
 ## Definitions
 
@@ -207,6 +219,7 @@ Calibration of the 7-day Monte Carlo (bucket, mean predicted, observed rate, cou
 - **Point.** One forecast made at one time in one pool. Points with at least the full limit already used are skipped, since every method is trivially right. Points with less than 7 days of earlier history are skipped, so all methods see the same data.
 - **Truth.** The pool's final total reached the limit.
 - **Baseline.** The straight line from the last 24 hours, as the Caps API draws it.
+- **SRE multiwindow burn rate.** Alarm (probability 0 or 1) by the SRE Workbook method, chapter "Alerting on SLOs". Budget is the pool limit over the pool length (168 hours weekly, 5 rolling). The burn rate over the last w hours is (usage in w hours / w) / (limit / pool hours). It alarms when the 1h burn rate is above 14.4, or the 6h rate above 6, or the 72h rate above 1 together with the 6h rate above 1. **Weakened:** the data is hourly, so the 5-minute and 30-minute short windows are dropped; the 6h window is the short window of the 72h rule (1/12 of 72h).
 - **Monte Carlo 7d / all history.** Each remaining hour is drawn from the same hour of day in the last 7 days or in all earlier history.
 - **Weekly totals** (M tokens, oldest first): 36, 30, 86, 361, 311, 357, 581. Usage grew a lot over the period, so the early weeks are far below the limit and history older than a week describes a different regime. That is the likely reason the all-history Monte Carlo scores worst on the weekly pool (an inference, not tested here).
 - **Caveats.** One data set from one person, a few weeks long. The weekly rows score few distinct weeks and their points within a week are correlated, so differences of a few hundredths in Brier score are not evidence.

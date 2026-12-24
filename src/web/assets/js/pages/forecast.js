@@ -19,6 +19,7 @@ const METHOD_LABELS = {
   baseline: 'Linear 24h baseline',
   'montecarlo 7d': 'Monte Carlo (7 days)',
   'montecarlo all history': 'Monte Carlo (all history)',
+  'sre multiwindow': 'SRE multiwindow burn rate',
 };
 
 const LIMIT_LABELS = { median: 'Median', p70: '70th percentile', p85: '85th percentile' };
@@ -118,8 +119,32 @@ function scorecardTable(sc) {
   });
 }
 
+const rangePct = (ci) => `${fmt.num(ci[0] * 100, 0)}\u2013${fmt.num(ci[1] * 100, 0)}%`;
+
+/** The chart library has no error bars, so each bucket's 90% interval is shown as text next to the chart. */
+function intervalsCard(rows) {
+  const scored = rows.filter((r) => r.limit === SCORE_LIMIT);
+  const cell = (r, lo) => {
+    const b = (r.buckets || []).find((x) => x.lo === lo);
+    return b && b.n > 0 && Array.isArray(b.ci90) ? `${rangePct(b.ci90)} (n=${fmt.int(b.n)})` : DASH;
+  };
+  const table = dataTable({
+    columns: [
+      { key: 'bin', label: t('Predicted probability'), render: (r) => r.bin },
+      ...scored.map((m) => ({ key: m.method, label: methodLabel(m.method), align: 'num', render: (r) => r[m.method] })),
+    ],
+    rows: BINS.map(([lo, hi]) => ({ bin: `${Math.round(lo * 100)}\u2013${Math.round(hi * 100)}%`, ...Object.fromEntries(scored.map((m) => [m.method, cell(m, lo)])) })),
+    searchable: false, pageSize: 5,
+  });
+  return card({
+    title: t('Observed rate: 90% interval'),
+    subtitle: t('Range the true rate of running out probably lies in, per predicted-probability bin (uniform prior). Few points give a wide range.'),
+    flush: true, body: table,
+  });
+}
+
 function calibrationCard(rows) {
-  const tones = [TONES.amber || '#E8A100', TONES.teal, TONES.violet];
+  const tones = [TONES.warning, TONES.teal, TONES.violet, TONES.info];
   const scored = rows.filter((r) => r.limit === SCORE_LIMIT);
   const series = scored.map((r, i) => {
     const byLo = new Map((r.buckets || []).map((b) => [b.lo, b]));
@@ -212,6 +237,7 @@ export default async function render(ctx) {
         const chart = h('div', { class: 'grid' });
         body.append(chart);
         mountCharts(chart, [calibrationCard(rows)]);
+        body.append(intervalsCard(rows));
       } else {
         body.append(card({ title: t('Scorecard'), body: emptyState({ icon: 'bar-chart', title: t('No scorecard available'), body: t('The scorecard needs hourly usage history.'), compact: true }) }));
       }

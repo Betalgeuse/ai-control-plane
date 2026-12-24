@@ -6,9 +6,9 @@
 <dir>/usage_hourly.json maps "YYYY-MM-DDTHH" (UTC) to tokens used in that hour. Offline, fixed
 seed, standard library only.
 
-Grid: limit (median, p70, p85 of per-pool totals) x pool (weekly, rolling 5h). Three methods are
-scored on identical points: the baseline, Monte Carlo with a 7-day lookback, and Monte Carlo over
-all prior history.
+Grid: limit (median, p70, p85 of per-pool totals) x pool (weekly, rolling 5h). Four methods are
+scored on identical points: the baseline, Monte Carlo with a 7-day lookback, Monte Carlo over
+all prior history and the SRE multiwindow burn-rate alarm.
 """
 
 from __future__ import annotations
@@ -59,14 +59,15 @@ def mode_section(results: list[dict], title: str, intro: str) -> list[str]:
         name = "tie with baseline" if tie else best["method"]
         lines.append(f"| {best['pool']} | {best['limit_name']} | {name} | {fmt(best['brier'], '.3f')} "
                      f"| {fmt(base['brier'], '.3f')} |")
-    lines += ["", "Calibration of the 7-day Monte Carlo (bucket, mean predicted, observed rate, count):", ""]
+    lines += ["", "Calibration of the 7-day Monte Carlo (bucket, mean predicted, observed rate, 90% Beta interval with a uniform prior, count):", ""]
     for r in results:
         if r["method"] != "montecarlo 7d" or not r["buckets"]:
             continue
         lines += [f"**{r['pool']}, limit {r['limit_name']}**", "",
-                  "| Bucket | Mean predicted | Observed | n |", "|---|---:|---:|---:|"]
+                  "| Bucket | Mean predicted | Observed | 90% interval | n |", "|---|---:|---:|---:|---:|"]
         for b in r["buckets"]:
-            lines.append(f"| {b['lo']:.1f}-{b['hi']:.1f} | {b['predicted_mean']:.2f} | {b['observed_rate']:.2f} | {b['n']} |")
+            lines.append(f"| {b['lo']:.1f}-{b['hi']:.1f} | {b['predicted_mean']:.2f} | {b['observed_rate']:.2f} | "
+                         f"{b['ci90'][0]:.2f}-{b['ci90'][1]:.2f} | {b['n']} |")
         lines.append("")
     return lines
 
@@ -126,6 +127,12 @@ def render(fixed: list[dict], prior: list[dict], n: int, seed: int, hourly) -> s
         "history are skipped, so all methods see the same data.",
         "- **Truth.** The pool's final total reached the limit.",
         "- **Baseline.** The straight line from the last 24 hours, as the Caps API draws it.",
+        "- **SRE multiwindow burn rate.** Alarm (probability 0 or 1) by the SRE Workbook method, chapter "
+        "\"Alerting on SLOs\". Budget is the pool limit over the pool length (168 hours weekly, 5 rolling). The "
+        "burn rate over the last w hours is (usage in w hours / w) / (limit / pool hours). It alarms when the "
+        "1h burn rate is above 14.4, or the 6h rate above 6, or the 72h rate above 1 together with the 6h rate "
+        "above 1. **Weakened:** the data is hourly, so the 5-minute and 30-minute short windows are dropped; "
+        "the 6h window is the short window of the 72h rule (1/12 of 72h).",
         "- **Monte Carlo 7d / all history.** Each remaining hour is drawn from the same hour of day in the last "
         "7 days or in all earlier history.",
         f"- **Weekly totals** (M tokens, oldest first): {weekly_totals}. Usage grew a lot over the period, "
